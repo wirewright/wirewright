@@ -18,6 +18,212 @@ module NeoRack
 
   alias NodeId = UInt32
 
+  # Node signatures are an optimization to speed up search for nodes in a tree
+  # of nodes. Node signatures are essentially bitsets for ground (`IGnd`) and
+  # group (`IGroup`) node class names.
+  #
+  # When we are searching for a node, in practice, we always know its class name.
+  # Using `NodeSignature`, we can descend only into nodes that definitely include
+  # the sought node.
+  #
+  # Instead of using e.g. a `Set` of class names, we use a bitset, to keep
+  # `Summary.union` and summarization in general dirt cheap and allocation-free.
+  # There is therefore the need to map node class names to node signatures.
+  # This is done in `NodeSignature.of`. At the moment, the mapping must be
+  # maintained manually.
+  @[::Flags]
+  enum NodeSignature : UInt64
+    SigGroup
+    SigCellEmpty
+    SigCellOccupied
+    SigFeedTransfer
+    SigFeedBroadcast
+    SigFeedAggregate
+    SigFeedDistribute
+    SigFeedParallelTransfer
+    SigDiscardUnconditional
+    SigDiscardConditional
+    SigReading
+    SigTransferOne
+    SigTransferMany
+    SigViewOne
+    SigViewOneOver
+    SigViewMany
+    SigViewManyOver
+    SigDelay
+    SigPartBackmap
+    SigPartBacksys
+    SigBacksysSingle
+    SigBacksysTemplate
+    SigChanges
+    SigFormLeaf
+    SigOutletEmpty
+    SigOutletOccupied
+    SigFieldEmpty
+    SigFieldOccupied
+    SigManipulable
+    SigSupervisor
+    SigParserTransfer
+    SigParserView
+    SigRewriterTransfer
+    SigRewriterView
+    SigRewriterVersionedView
+    SigRewriterAsymmetricVersionedView
+    SigRewriterRegimeTarget
+    SigRewriterRegimeTemplate
+    SigFs
+    SigSequencer
+    SigTicker
+    SigTimesource
+    SigLfo
+    SigPendingTimer
+    SigWaitingTimer
+    SigPendingCountdown
+    SigWaitingCountdown
+    SigClock
+    SigRule
+    SigSlotEmpty
+    SigSlotOccupied
+    SigTemplateLeaf
+
+    # Converts an `IGnd` or `IGroup` class name *cls* to the corresponding
+    # node signature.
+    def self.of(cls) : NodeSignature
+      case cls
+      in Group.class                             then SigGroup
+      in Cell.class                              then SigCellEmpty | SigCellOccupied
+      in Cell::Empty.class                       then SigCellEmpty
+      in Cell::Occupied.class                    then SigCellOccupied
+      in Feed::Transfer.class                    then SigFeedTransfer
+      in Feed::Broadcast.class                   then SigFeedBroadcast
+      in Feed::Aggregate.class                   then SigFeedAggregate
+      in Feed::Distribute.class                  then SigFeedDistribute
+      in Feed::ParallelTransfer.class            then SigFeedParallelTransfer
+      in Discard::Unconditional.class            then SigDiscardUnconditional
+      in Discard::Conditional.class              then SigDiscardConditional
+      in Reading.class                           then SigReading
+      in Transfer::One.class                     then SigTransferOne
+      in Transfer::Many.class                    then SigTransferMany
+      in View::One.class                         then SigViewOne
+      in View::Many.class                        then SigViewMany
+      in View::OneOver.class                     then SigViewOneOver
+      in View::ManyOver.class                    then SigViewManyOver
+      in Delay.class                             then SigDelay
+      in Part.class                              then SigPartBackmap | SigPartBacksys
+      in Part::Backmap.class                     then SigPartBackmap
+      in Part::Backsys.class                     then SigPartBacksys
+      in Backsys::Single.class                   then SigBacksysSingle
+      in Backsys::Template.class                 then SigBacksysTemplate
+      in Changes.class                           then SigChanges
+      in FormLeaf.class                          then SigFormLeaf
+      in Outlet.class                            then SigOutletEmpty | SigOutletOccupied
+      in Outlet::Empty.class                     then SigOutletEmpty
+      in Outlet::Occupied.class                  then SigOutletOccupied
+      in Field.class                             then SigFieldEmpty | SigFieldOccupied
+      in Field::Empty.class                      then SigFieldEmpty
+      in Field::Occupied.class                   then SigFieldOccupied
+      in Manipulable.class                       then SigManipulable
+      in Supervisor.class                        then SigSupervisor
+      in Parser::Transfer.class                  then SigParserTransfer
+      in Parser::View.class                      then SigParserView
+      in Rewriter::Transfer.class                then SigRewriterTransfer
+      in Rewriter::View.class                    then SigRewriterView
+      in Rewriter::VersionedView.class           then SigRewriterVersionedView
+      in Rewriter::AsymmetricVersionedView.class then SigRewriterAsymmetricVersionedView
+      in Rewriter::RegimeTarget.class            then SigRewriterRegimeTarget
+      in Rewriter::RegimeTemplate.class          then SigRewriterRegimeTemplate
+      in Fs.class                                then SigFs
+      in Timing::Sequencer.class                 then SigSequencer
+      in Timing::Ticker.class                    then SigTicker
+      in Timing::Timesource.class                then SigTimesource
+      in Timing::Lfo.class                       then SigLfo
+      in Timing::PendingTimer.class              then SigPendingTimer
+      in Timing::WaitingTimer.class              then SigWaitingTimer
+      in Timing::PendingCountdown.class          then SigPendingCountdown
+      in Timing::WaitingCountdown.class          then SigWaitingCountdown
+      in Timing::Clock.class                     then SigClock
+      in Rule.class                              then SigRule
+      in Slot::Empty.class                       then SigSlotEmpty
+      in Slot::Occupied.class                    then SigSlotOccupied
+      in TemplateLeaf.class                      then SigTemplateLeaf
+      end
+    end
+  end
+
+  struct NodeRoster
+    # :nodoc:
+    def initialize(@blks : UInt64[4])
+    end
+
+    # Constructs an empty node roster.
+    def self.new : NodeRoster
+      new(StaticArray[0u64, 0u64, 0u64, 0u64])
+    end
+
+    # :nodoc:
+    def set?(bit_index : UInt32) : Bool
+      blki = bit_index & 0b11u32
+      biti = bit_index >> 2
+      blk = @blks[blki]
+      (blk & (1u64 << biti)) > 0
+    end
+
+    # :nodoc:
+    def set(bit_index : UInt32) : NodeRoster
+      blki = bit_index & 0b11u32
+      biti = bit_index >> 2
+      blks = @blks
+      blks[blki] |= 1u64 << biti
+      NodeRoster.new(blks)
+    end
+
+    # Returns `true` if this roster contains a record saying that a node with
+    # the given *signature* is a member of *edge*. False positive results
+    # are possible.
+    def probably_includes?(signature : NodeSignature, edge : Term) : Bool
+      signature.each do |member|
+        digest = Int.mix(Int.mix(member.value), Term.hashcode(edge))
+        bit_index0 = (digest & 0xffu64).to_u32
+        bit_index1 = ((digest >> 8) & 0xffu64).to_u32
+        return true if set?(bit_index0) && set?(bit_index1)
+      end
+
+      false
+    end
+
+    # Returns the union of two node rosters.
+    def |(other : NodeRoster) : NodeRoster
+      NodeRoster.new(
+        StaticArray[
+          @blks[0] | other.@blks[0],
+          @blks[1] | other.@blks[1],
+          @blks[2] | other.@blks[2],
+          @blks[3] | other.@blks[3],
+        ]
+      )
+    end
+
+    # Adds a record that a node with the given *signature* is a member of *edge*.
+    def add(signature : NodeSignature, edge : Term) : NodeRoster
+      roster = self
+      signature.each do |member|
+        digest = Int.mix(Int.mix(member.value), Term.hashcode(edge))
+        bit_index0 = (digest & 0xffu64).to_u32
+        bit_index1 = ((digest >> 8) & 0xffu64).to_u32
+        roster = roster.set(bit_index0).set(bit_index1)
+      end
+      roster
+    end
+
+    def inspect(io)
+      io << "NodeRoster["
+      @blks.each do |blk|
+        blk.to_s(io, base: 2, precision: 64)
+      end
+      io << "]"
+    end
+  end
+
   alias Node = IInert | IGnd | Mixture | Scope | ICircuit | IGroup | IAutonomy | Guard
 
   # Represents an inert (data) node. Inert nodes are nodes not recognized by
@@ -30,115 +236,6 @@ module NeoRack
 
   # Represents an inert node, such as `(p "Hello World")` or `100`.
   defrecord Inert, original : Term, includes: {IInert}
-
-  @[::Flags]
-  enum NodeSignature : UInt64
-    Group
-    CellEmpty
-    CellOccupied
-    FeedTransfer
-    FeedBroadcast
-    FeedAggregate
-    FeedDistribute
-    FeedParallelTransfer
-    DiscardUnconditional
-    DiscardConditional
-    Reading
-    TransferOne
-    TransferMany
-    ViewOne
-    ViewOneOver
-    ViewMany
-    ViewManyOver
-    Delay
-    PartBackmap
-    PartBacksys
-    BacksysSingle
-    BacksysTemplate
-    Changes
-    FormLeaf
-    OutletEmpty
-    OutletOccupied
-    FieldEmpty
-    FieldOccupied
-    Manipulable
-    Supervisor
-    ParserTransfer
-    ParserView
-    RewriterTransfer
-    RewriterView
-    RewriterVersionedView
-    RewriterAsymmetricVersionedView
-    RewriterRegimeTarget
-    RewriterRegimeTemplate
-    Fs
-    Sequencer
-    Ticker
-    Timesource
-    Lfo
-    PendingTimer
-    WaitingTimer
-    PendingCountdown
-    WaitingCountdown
-    Clock
-
-    def self.of(cls) : NodeSignature
-      case cls
-      in NeoRack::Group.class                             then Group
-      in NeoRack::Cell.class                              then CellEmpty | CellOccupied
-      in NeoRack::Cell::Empty.class                       then CellEmpty
-      in NeoRack::Cell::Occupied.class                    then CellOccupied
-      in NeoRack::Feed::Transfer.class                    then FeedTransfer
-      in NeoRack::Feed::Broadcast.class                   then FeedBroadcast
-      in NeoRack::Feed::Aggregate.class                   then FeedAggregate
-      in NeoRack::Feed::Distribute.class                  then FeedDistribute
-      in NeoRack::Feed::ParallelTransfer.class            then FeedParallelTransfer
-      in NeoRack::Discard::Unconditional.class            then DiscardUnconditional
-      in NeoRack::Discard::Conditional.class              then DiscardConditional
-      in NeoRack::Reading.class                           then Reading
-      in NeoRack::Transfer::One.class                     then TransferOne
-      in NeoRack::Transfer::Many.class                    then TransferMany
-      in NeoRack::View::One.class                         then ViewOne
-      in NeoRack::View::Many.class                        then ViewMany
-      in NeoRack::View::OneOver.class                     then ViewOneOver
-      in NeoRack::View::ManyOver.class                    then ViewManyOver
-      in NeoRack::Delay.class                             then Delay
-      in NeoRack::Part.class                              then PartBackmap | PartBacksys
-      in NeoRack::Part::Backmap.class                     then PartBackmap
-      in NeoRack::Part::Backsys.class                     then PartBacksys
-      in NeoRack::Backsys::Single.class                   then BacksysSingle
-      in NeoRack::Backsys::Template.class                 then BacksysTemplate
-      in NeoRack::Changes.class                           then Changes
-      in NeoRack::FormLeaf.class                          then FormLeaf
-      in NeoRack::Outlet.class                            then OutletEmpty | OutletOccupied
-      in NeoRack::Outlet::Empty.class                     then OutletEmpty
-      in NeoRack::Outlet::Occupied.class                  then OutletOccupied
-      in NeoRack::Field.class                             then FieldEmpty | FieldOccupied
-      in NeoRack::Field::Empty.class                      then FieldEmpty
-      in NeoRack::Field::Occupied.class                   then FieldOccupied
-      in NeoRack::Manipulable.class                       then Manipulable
-      in NeoRack::Supervisor.class                        then Supervisor
-      in NeoRack::Parser::Transfer.class                  then ParserTransfer
-      in NeoRack::Parser::View.class                      then ParserView
-      in NeoRack::Rewriter::Transfer.class                then RewriterTransfer
-      in NeoRack::Rewriter::View.class                    then RewriterView
-      in NeoRack::Rewriter::VersionedView.class           then RewriterVersionedView
-      in NeoRack::Rewriter::AsymmetricVersionedView.class then RewriterAsymmetricVersionedView
-      in NeoRack::Rewriter::RegimeTarget.class            then RewriterRegimeTarget
-      in NeoRack::Rewriter::RegimeTemplate.class          then RewriterRegimeTemplate
-      in NeoRack::Fs.class                                then Fs
-      in NeoRack::Timing::Sequencer.class                 then Sequencer
-      in NeoRack::Timing::Ticker.class                    then Ticker
-      in NeoRack::Timing::Timesource.class                then Timesource
-      in NeoRack::Timing::Lfo.class                       then Lfo
-      in NeoRack::Timing::PendingTimer.class              then PendingTimer
-      in NeoRack::Timing::WaitingTimer.class              then WaitingTimer
-      in NeoRack::Timing::PendingCountdown.class          then PendingCountdown
-      in NeoRack::Timing::WaitingCountdown.class          then WaitingCountdown
-      in NeoRack::Timing::Clock.class                     then Clock
-      end
-    end
-  end
 
   # Ground nodes are nodes recognized by Rack or its extensions.
   module IGnd
@@ -177,10 +274,7 @@ module NeoRack
     # representation of. Notably, `children` and `range` must align with
     # this dictionary.
     abstract def original_dict : Term::Dict
-
-    abstract def children : Slice(Node)
-    abstract def children_summary : Summary
-    abstract def range : Range(UInt32, UInt32)
+    abstract def fanout : NodeFanout
     abstract def map(& : Node -> Node) : self
   end
 
@@ -197,21 +291,11 @@ module NeoRack
   end
 
   # The implementation of `rack.group`.
-  defcase Group,
-    children_summary : Summary,
-    original_dict : Term::Dict,
-    children : Slice(Node),
-    range : Range(UInt32, UInt32),
-    includes: {IGroup}
+  defcase Group, original_dict : Term::Dict, fanout : NodeFanout, includes: {IGroup}
 
   class Group
-    def self.new(original_dict : Term::Dict, children : Slice(Node), range : Range(UInt32, UInt32)) : Group
-      children_summary = NeoRack.summarize(children)
-      new(children_summary, original_dict, children, range)
-    end
-
     def map(& : Node -> Node) : Group
-      Group.new(@original_dict, @children.to_readonly_slice { |child| (yield child).as(Node) }, @range)
+      Group.new(@original_dict, @fanout.map { |child| yield child })
     end
   end
 
@@ -274,6 +358,48 @@ module NeoRack
           end
         end
       end
+    end
+  end
+
+  struct NodeFanout
+    include Indexable(Node)
+
+    getter summary : Summary
+
+    # :nodoc:
+    def initialize(@summary, @children : Slice(Node), @range : Range(UInt32, UInt32))
+      assert @children.size == @range.size
+    end
+
+    def self.new(children : Slice(Node), range : Range(UInt32, UInt32)) : NodeFanout
+      summary = NeoRack.summarize(children)
+      new(summary, children, range)
+    end
+
+    def size : Int
+      @children.size
+    end
+
+    def unsafe_fetch(index : Int) : Node
+      @children.unsafe_fetch(index)
+    end
+
+    def begin : UInt32
+      @range.begin
+    end
+
+    def end : UInt32
+      @range.end
+    end
+
+    def each_node_with_key(& : Node, UInt32 ->) : Nil
+      @children.zip(@range) do |child, key|
+        yield child, key
+      end
+    end
+
+    def map(& : Node -> Node) : NodeFanout
+      NodeFanout.new(@children.to_readonly_slice { |child| (yield child).as(Node) }, @range)
     end
   end
 
@@ -479,6 +605,16 @@ module NeoRack
       PutResult.new(place.write(Term.rep_of(dict.with(dict.uitemsize - 1, value))))
     end
 
+    # Returns the edge referenced by a source or destination *object*.
+    def self.edge(object : Src | Dst) : Term
+      case object
+      in RefCopy, RefOver
+        edge(object.ref)
+      in Edge, DictFront, DictBack
+        object.edge
+      end
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32) # exclusive
     end
@@ -601,6 +737,7 @@ module NeoRack
       dst : Term,
       pattern : M1::Op::Any,
       template : Alloy::CompiledTemplate,
+      nop : SyncLRU(Term::Str, Bool),
       includes: {View}
 
     class One
@@ -616,6 +753,7 @@ module NeoRack
       dst : Term,
       pattern : M1::Op::Any,
       template : Alloy::CompiledTemplate,
+      nop : SyncLRU(Term::Str, Bool),
       includes: {View}
 
     class OneOver
@@ -631,6 +769,7 @@ module NeoRack
       dst : Term,
       pattern : M1::Op::Any,
       template : Alloy::CompiledTemplate,
+      nop : SyncLRU(Term::Str, Bool),
       includes: {Transfer}
 
     class Many
@@ -646,6 +785,7 @@ module NeoRack
       dst : Term,
       pattern : M1::Op::Any,
       template : Alloy::CompiledTemplate,
+      nop : SyncLRU(Term::Str, Bool),
       includes: {Transfer}
 
     class ManyOver
@@ -676,44 +816,23 @@ module NeoRack
     end
   end
 
-  defcase Circuit,
-    children_summary : Summary,
-    original_dict : Term::Dict,
-    children : Slice(Node),
-    range : Range(UInt32, UInt32),
-    leaf : Node,
-    includes: {ICircuit}
+  defcase Circuit, original_dict : Term::Dict, fanout : NodeFanout, leaf : Node, includes: {ICircuit}
 
   class Circuit
-    def self.new(original_dict : Term::Dict, children : Slice(Node), range : Range(UInt32, UInt32), leaf : Node) : Node
-      children_summary = Summary.union(NeoRack.summarize(children), NeoRack.summarize(leaf))
-      new(children_summary, original_dict, children, range, leaf)
-    end
-
     def map(& : Node -> Node) : Circuit
-      Circuit.new(@original_dict, @children.to_readonly_slice { |child| (yield child).as(Node) }, @range, (yield @leaf).as(Node))
+      Circuit.new(@original_dict, @fanout.map { |child| yield child }, yield @leaf)
     end
   end
 
-  defcase Device,
-    children_summary : Summary,
-    original_dict : Term::Dict,
-    children : Slice(Node),
-    range : Range(UInt32, UInt32),
-    includes: {ICircuit}
+  defcase Device, original_dict : Term::Dict, fanout : NodeFanout, includes: {ICircuit}
 
   class Device
-    def self.new(original_dict : Term::Dict, children : Slice(Node), range : Range(UInt32, UInt32)) : Device
-      children_summary = NeoRack.summarize(children)
-      new(children_summary, original_dict, children, range)
-    end
-
     def leaf : Node
       Inert.new(original)
     end
 
     def map(& : Node -> Node) : Device
-      Device.new(@original_dict, @children.to_readonly_slice { |child| (yield child).as(Node) }, @range)
+      Device.new(@original_dict, @fanout.map { |child| yield child })
     end
   end
 
@@ -754,6 +873,7 @@ module NeoRack
       original : Term,
       edge : Term,
       backsys : Slice({M1::Op::Any, Term::Dict}),
+      nop : SyncLRU(Term::Str, Bool),
       includes: {Backsys}
 
     class Single
@@ -767,6 +887,7 @@ module NeoRack
       template : EdgeTemplate,
       template_dict : Term::Dict,
       backsys : Slice({M1::Op::Any, Term::Dict}),
+      nop : SyncLRU(Term::Str, Bool),
       includes: {Backsys}
 
     class Template
@@ -919,23 +1040,16 @@ module NeoRack
   end
 
   defcase Form,
-    children_summary : Summary,
     original_dict : Term::Dict,
     merge_policy : MergePolicy,
     edge : Term,
-    children : Slice(Node),
-    range : Range(UInt32, UInt32),
+    fanout : NodeFanout,
     uniform : Bool,
     includes: {ICircuit}
 
   class Form
-    def self.new(original_dict : Term::Dict, merge_policy : MergePolicy, edge : Term, children : Slice(Node), range : Range(UInt32, UInt32), uniform : Bool) : Form
-      children_summary = NeoRack.summarize(children)
-      new(children_summary, original_dict, merge_policy, edge, children, range, uniform)
-    end
-
     def map(& : Node -> Node) : Form
-      Form.new(@original_dict, @merge_policy, @edge, @children.to_readonly_slice { |child| yield child }, @range, @uniform)
+      Form.new(@original_dict, @merge_policy, @edge, @fanout.map { |child| yield child }, @uniform)
     end
 
     def leaf : FormLeaf
@@ -974,13 +1088,13 @@ module NeoRack
     private def self.scan(hg : Hypergraph, addr : NodeAddr, node : ICircuit, ordptr : UInt32*, fn)
       return if node.is_a?(Form) # Do not descend into nested forms.
 
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         scan(hg, addr.append(key), child, ordptr, fn)
       end
     end
 
     private def self.scan(hg : Hypergraph, addr : NodeAddr, node : IGroup, ordptr : UInt32*, fn)
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         scan(hg, addr.append(key), child, ordptr, fn)
       end
     end
@@ -1003,7 +1117,7 @@ module NeoRack
 
       # Skip the form itself because we'd immediately hit the "do not descend
       # into nested forms" branch above, thinking it's a nested form.
-      form.children.zip(form.range) do |child, key|
+      form.fanout.each_node_with_key do |child, key|
         scan(hg, NodeAddr[key], child, pointerof(ord), fn)
       end
     end
@@ -1167,7 +1281,7 @@ module NeoRack
 
     def each_edge(& : Term ->) : Nil
       yield tasks
-      yield pool
+      yield pool.edge
     end
 
     alias Pool = DevicePool | ModulePool
@@ -1737,7 +1851,7 @@ module NeoRack
 
     class RegimeTemplate
       def each_edge(& : Term ->) : Nil
-        template.each { |edge| yield edge }
+        template.each { |member| yield member.edge }
       end
     end
 
@@ -2554,29 +2668,51 @@ module NeoRack
     end
   end
 
+  module Slot
+    defcase Empty, original : Term, call : Term, includes: {IGnd}
+
+    class Empty
+      def merge_policy : MergePolicy
+        MergeDiff.new(0u32)
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
+
+    defcase Occupied, original_dict : Term::Dict, call : Term, fanout : NodeFanout, includes: {IGroup}
+
+    class Occupied
+      def map(& : Node -> Node) : Occupied
+        Occupied.new(@original_dict, @call, @fanout.map { |child| yield child })
+      end
+    end
+  end
+
+  defcase TemplateLeaf,
+    original : Term,
+    alloy : Alloy::CompiledTemplate,
+    includes: {IGnd}
+
+  class TemplateLeaf
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
   # Represents the toplevel circuit.
-  defcase Root,
-    original_dict : Term::Dict,
-    children : Slice(Node),
-    children_summary : Summary,
-    includes: {ICircuit}
+  defcase Root, original_dict : Term::Dict, fanout : NodeFanout, includes: {ICircuit}
 
   class Root
-    def self.new(original_dict : Term::Dict, children : Slice(Node)) : Root
-      children_summary = NeoRack.summarize(children)
-      new(original_dict, children, children_summary)
-    end
-
-    def range : Range(UInt32, UInt32)
-      0u32...original_dict.uitemsize
-    end
-
     def leaf : Node
       Inert.new(original)
     end
 
     def map(& : Node -> Node) : Root
-      Root.new(@original_dict, @children.to_readonly_slice { |child| (yield child).as(Node) })
+      Root.new(@original_dict, @fanout.map { |child| yield child })
     end
   end
 
@@ -2586,13 +2722,29 @@ module NeoRack
   defrecord Summary,
     maxlevel : UInt32,
     gnd_count : UInt32,
-    automaton_count : UInt32,
     content : NodeSignature,
+    roster : NodeRoster,
+    rule_digest : UInt64,
+    flags : Flags,
     copying: true
 
   struct Summary
+    @[::Flags]
+    enum Flags
+      HasScopedRule
+    end
+
+    alias RuleList = Slice(ScopedRule | Rule)
+
     def self.new : Summary
-      new(maxlevel: 0u32, gnd_count: 0u32, automaton_count: 0u32, content: NodeSignature::None)
+      new(
+        maxlevel: 0u32,
+        gnd_count: 0u32,
+        content: NodeSignature::None,
+        roster: NodeRoster.new,
+        rule_digest: 0u64,
+        flags: Flags::None,
+      )
     end
 
     def self.with(**kwargs) : Summary
@@ -2602,39 +2754,84 @@ module NeoRack
     def self.union(a : Summary, b : Summary) : Summary
       maxlevel = Math.max(a.maxlevel, b.maxlevel)
       gnd_count = a.gnd_count + b.gnd_count
-      automaton_count = a.automaton_count + b.automaton_count
       content = a.content | b.content
-      new(maxlevel, gnd_count, automaton_count, content)
+      roster = a.roster | b.roster
+      # NOTE: In theory we could combine with an unordered operator here, but I'm
+      # afraid the result isn't going to be particularly strong. We don't use strong
+      # hashes to begin with -- for now -- so using something commutative here is
+      # probably going to result in an incredibly low quality hash. Even though
+      # there are very few rules -- their number isn't predicted to exceed thousands --
+      # we still want to have an OK hash here.
+      rule_digest = Int.mix(a.rule_digest, b.rule_digest)
+      flags = a.flags | b.flags
+      new(maxlevel, gnd_count, content, roster, rule_digest, flags)
     end
 
     def includes?(cls : T.class) forall T
       !(@content & NodeSignature.of(T)).none?
     end
+
+    def probably_includes?(cls : T.class, edge : Term) forall T
+      signature = NodeSignature.of(T)
+      return false if (@content & signature).none?
+      return false unless @roster.probably_includes?(signature, edge)
+
+      true
+    end
   end
 
-  def summarize(node : IInert) : Summary
+  def summarize(node : IInert | IAutonomy) : Summary
     Summary.new
   end
 
-  def summarize(node : IGnd) : Summary
-    Summary.with(gnd_count: 1u32, content: NodeSignature.of(node.class))
+  def summarize(node : Rule) : Summary
+    signature = NodeSignature.of(node.class)
+    roster = NodeRoster.new # Rules don't participate in any edge
+
+    Summary.with(
+      gnd_count: 1u32,
+      content: signature,
+      roster: roster,
+      rule_digest: node.digest,
+    )
   end
 
-  def summarize(node : Mixture | Scope | Guard) : Summary
+  def summarize(node : IGnd) : Summary
+    signature = NodeSignature.of(node.class)
+
+    roster = NodeRoster.new
+    node.each_edge do |edge|
+      roster = roster.add(signature, edge)
+    end
+
+    Summary.with(
+      gnd_count: 1u32,
+      content: signature,
+      roster: roster,
+    )
+  end
+
+  def summarize(node : Mixture | Guard) : Summary
     summarize(node.successor)
   end
 
+  def summarize(node : Scope) : Summary
+    summary = summarize(node.successor)
+    unless summary.includes?(Rule)
+      return summary
+    end
+
+    # Scopes convert unscoped rules into scoped ones.
+    summary.copy_with(rule_digest: 0u64, flags: summary.flags | Summary::Flags::HasScopedRule)
+  end
+
   def summarize(node : ICircuit) : Summary
-    summary = node.children_summary
+    summary = Summary.union(node.fanout.summary, summarize(node.leaf))
     summary.copy_with(maxlevel: summary.maxlevel + 1)
   end
 
-  def summarize(node : IAutonomy) : Summary
-    Summary.with(automaton_count: 1u32)
-  end
-
   def summarize(node : IGroup) : Summary
-    summary = node.children_summary
+    summary = node.fanout.summary
     summary.copy_with(content: summary.content | NodeSignature.of(node.class))
   end
 
@@ -2647,9 +2844,9 @@ module NeoRack
   alias RecognizeCache = DependentCache(Term, Node)
   alias RecognizeProc = RecognizeCache, Term, RecognizeProc -> Node
 
-  def recognize(recognize_cache : RecognizeCache, original : Term) : Root | Inert
-    unless document = original.as_d?
-      return Inert.new(original)
+  def recognize(recognize_cache : RecognizeCache, world : Term) : Root | Inert
+    unless document = world.as_d?
+      return Inert.new(world)
     end
 
     rec = ->(recognize_cache : RecognizeCache, member : Term, this : RecognizeProc) do
@@ -2659,8 +2856,8 @@ module NeoRack
     children = document.items.to_readonly_slice do |node|
       recognize(recognize_cache, node, rec).as(Node)
     end
-
-    Root.new(document, children)
+    range = 0u32...document.uitemsize
+    Root.new(document, NodeFanout.new(children, range))
   end
 
   # :nodoc:
@@ -2977,14 +3174,17 @@ module NeoRack
       matchpi %{[group _*]} do
         childrenQ = original.items.move(1)
         children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
-        Group.new(original.as_d, children, 1u32...original.uitemsize)
+        range = 1u32...original.uitemsize
+        Group.new(original.as_d, NodeFanout.new(children, range))
       end
 
       matchpiT %{[module bindings_dict _*]} do
         scope = ScopeClosedExcept.new(bindings)
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
-        Scope.new(original, scope, Group.new(original.as_d, children, 2u32...original.uitemsize))
+        range = 2u32...original.uitemsize
+        group = Group.new(original.as_d, NodeFanout.new(children, range))
+        Scope.new(original, scope, group)
       end
 
       matchpi %{[locals localsQ←((%past @_ min: 0)) _*]} do
@@ -2992,7 +3192,9 @@ module NeoRack
         scope = ScopeOpenExcept.new(locals)
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
-        Scope.new(original, scope, Group.new(original.as_d, children, 2u32...original.uitemsize))
+        range = 2u32...original.uitemsize
+        group = Group.new(original.as_d, NodeFanout.new(children, range))
+        Scope.new(original, scope, group)
       end
 
       matchpi %{[transfer (@src_ patternQ_ @dst_) templateQ_]} do
@@ -3021,27 +3223,31 @@ module NeoRack
       matchpi %{[view (@src_ patternQ_ @dst_) templateQ_]} do
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
-        View::One.new(original, src, dst, pattern, template)
+        nops = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        View::One.new(original, src, dst, pattern, template, nops)
       end
 
       matchpi %{[view (srcsQ←((%past @_ min: 1)) patternQ_ @dst_) templateQ_]} do
         srcs = srcsQ.items.to_readonly_slice(&.itself)
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
-        View::Many.new(original, srcs, dst, pattern, template)
+        nops = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        View::Many.new(original, srcs, dst, pattern, template, nops)
       end
 
       matchpi %{[view (@src_ patternQ_ (over @dst_)) templateQ_]} do
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
-        View::OneOver.new(original, src, dst, pattern, template)
+        nops = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        View::OneOver.new(original, src, dst, pattern, template, nops)
       end
 
       matchpi %{[view (srcsQ←((%past @_ min: 1)) patternQ_ (over @dst_)) templateQ_]} do
         srcs = srcsQ.items.to_readonly_slice(&.itself)
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
-        View::ManyOver.new(original, srcs, dst, pattern, template)
+        nops = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        View::ManyOver.new(original, srcs, dst, pattern, template, nops)
       end
 
       matchpiT %{[delay countdown←(%number u32) successor_]} do
@@ -3051,7 +3257,8 @@ module NeoRack
       matchpi %{[device _*]} do
         childrenQ = original.items.move(1)
         children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
-        Device.new(original.as_d, children, 1u32...original.uitemsize)
+        range = 1u32...original.uitemsize
+        Device.new(original.as_d, NodeFanout.new(children, range))
       end
 
       matchpi(
@@ -3079,7 +3286,7 @@ module NeoRack
         children = children0.items.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
         range = 2u32...original.uitemsize
         leaf = Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
-        Circuit.new(original.as_d, children, range, leaf)
+        Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
       end
 
       matchpi %{[circuit (edge←(%'edge capture_) pattern_) children0_*]} do
@@ -3104,8 +3311,10 @@ module NeoRack
 
         children = children0.items.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
         range = 2u32...original.uitemsize
+
         leaf = Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
-        Circuit.new(original.as_d, children, range, leaf)
+
+        Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
       end
 
       matchpi %{[node @header_]}, %{[node header←(_symbol @_)]} do
@@ -3277,7 +3486,7 @@ module NeoRack
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
         range = 2u32...original.uitemsize
-        successor = Group.new(original.as_d, children, range)
+        successor = Group.new(original.as_d, NodeFanout.new(children, range))
         Guard::Empty.new(original, edge, successor)
       end
 
@@ -3286,7 +3495,7 @@ module NeoRack
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
         range = 2u32...original.uitemsize
-        successor = Group.new(original.as_d, children, range)
+        successor = Group.new(original.as_d, NodeFanout.new(children, range))
         Guard::Occupied.new(original, edge, pattern, successor)
       end
 
@@ -3313,7 +3522,8 @@ module NeoRack
           end
         end
 
-        Backsys::Single.new(original, target, backsys)
+        nop = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        Backsys::Single.new(original, target, backsys, nop)
       end
 
       matchpi %{[backsys [backmap _ _] _*]} do
@@ -3334,7 +3544,8 @@ module NeoRack
           end
         end
 
-        Backsys::Template.new(original, template, templateQ, backsys)
+        nop = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        Backsys::Template.new(original, template, templateQ, backsys, nop)
       end
 
       matchpiT %{[backsys templateQ_dict _*]} do
@@ -3346,7 +3557,8 @@ module NeoRack
           end
         end
 
-        Backsys::Template.new(original, template, templateQ, backsys)
+        nop = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        Backsys::Template.new(original, template, templateQ, backsys, nop)
       end
 
       matchpi %{[log (@edge_ ⍊ limit_: (%optional 10 (%number +i32))) _*]}, limit: Int32 do
@@ -3427,7 +3639,7 @@ module NeoRack
         children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
         range = 2u32...original.uitemsize
         uniform = fst != edge # @edge is not uniform, (@edge) is uniform
-        Form.new(original.as_d, policy, edge, children, range, uniform)
+        Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
       end
 
       matchpiT %{[form (policyQ_symbol fst←(%any° @edge_ (@edge_))) _*]} do
@@ -3437,7 +3649,7 @@ module NeoRack
         children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
         range = 2u32...original.uitemsize
         uniform = fst != edge # @edge is not uniform, (@edge) is uniform
-        Form.new(original.as_d, policy, edge, children, range, uniform)
+        Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
       end
 
       matchpi %{[outlet specQ_]} do
@@ -3721,6 +3933,51 @@ module NeoRack
         format = Time::Format.new(formatQ, location)
         Timing::Clock.new(original, rate, format, location)
       end
+
+      matchpi %{[rule patternQ_ body←[slot templateQ_]]} do
+        digest = Term.hashcode(Term.of(original.itemspart))
+        normal = M1.normal(patternQ)
+        specificity = M1.specificity(normal)
+        pattern = M1.operator(normal)
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        Rule.new(original, digest, pattern, specificity, Rule::CallTemplate.new(body, template))
+      end
+
+      matchpiT %{[rule patternQ_ body←[component bindings_dict _*]]} do
+        digest = Term.hashcode(Term.of(original.itemspart))
+        normal = M1.normal(patternQ)
+        specificity = M1.specificity(normal)
+        pattern = M1.operator(normal)
+        childrenQ = body.items.move(2)
+        children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
+        Rule.new(original, digest, pattern, specificity, Rule::ComponentTemplate.new(bindings, children))
+      end
+
+      matchpi %{[rule patternQ_ templateQ_]} do
+        digest = Term.hashcode(Term.of(original.itemspart))
+        normal = M1.normal(patternQ)
+        specificity = M1.specificity(normal)
+        pattern = M1.operator(normal)
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        Rule.new(original, digest, pattern, specificity, Rule::AlloyTemplate.new(template))
+      end
+
+      matchpi %{[slot call_]} do
+        Slot::Empty.new(original, call)
+      end
+
+      matchpi %{[slot call_ childQ_]} do
+        children = Slice[rec.call(recognize_cache, childQ, rec)]
+        range = 2u32...3u32
+        Slot::Occupied.new(original.as_d, call, NodeFanout.new(children, range))
+      end
+
+      matchpi %{[template _*]} do
+        templateQ = Term.morph(original, {0, :group})
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        TemplateLeaf.new(original, template)
+      end
+
       otherwise do
         Inert.new(original)
       end
@@ -3860,6 +4117,8 @@ module NeoRack
   end
 
   private def gather!(level, hg : Hypergraph, node : Guard, addr : NodeAddr, depth : UInt32) : Nil
+    summary = summarize(node)
+    return unless summary.maxlevel >= depth
     return unless node.passable?(hg, addr)
 
     gather!(level, hg, node.successor, addr, depth)
@@ -3871,13 +4130,19 @@ module NeoRack
       return
     end
 
-    node.children.zip(node.range) do |child, key|
+    summary = summarize(node)
+    return unless summary.maxlevel >= depth
+
+    node.fanout.each_node_with_key do |child, key|
       gather!(level, hg, child, addr.append(key), depth - 1)
     end
   end
 
   private def gather!(level, hg : Hypergraph, node : IGroup, addr : NodeAddr, depth : UInt32) : Nil
-    node.children.zip(node.range) do |child, key|
+    summary = summarize(node)
+    return unless summary.maxlevel >= depth
+
+    node.fanout.each_node_with_key do |child, key|
       gather!(level, hg, child, addr.append(key), depth)
     end
   end
@@ -4158,11 +4423,24 @@ module NeoRack
     {% end %}
   end
 
-  class Hypergraph
+  struct Hypergraph
     getter root : ICircuit
 
-    def initialize(@root : ICircuit)
+    def initialize(@id : UInt64, @root : ICircuit)
     end
+
+    @@seq = Atomic(UInt64).new(0u64)
+
+    def self.new(root : ICircuit)
+      id = @@seq.add(1, :relaxed)
+      new(id, root)
+    end
+
+    def same?(other : Hypergraph) : Bool
+      @id == other.@id
+    end
+
+    def_equals_and_hash @id
 
     def fetch(id : NodeId) : FetchResponse
       Hypergraph.fetch?(NodeAddr.empty, id, @root) || raise IndexError.new
@@ -4200,14 +4478,14 @@ module NeoRack
               scopes << {key_index, ScopeClosedExcept.new(Term[])}
             end
 
-            assert key >= node.range.begin
+            assert key >= node.fanout.begin
 
-            index = key - node.range.begin
-            unless 0 <= index < node.children.size
+            index = key - node.fanout.begin
+            unless 0 <= index < node.fanout.size
               raise KeyError.new
             end
 
-            node = node.children.unsafe_fetch(index)
+            node = node.fanout.unsafe_fetch(index)
           end
 
           break
@@ -4546,7 +4824,9 @@ module NeoRack
     end
 
     # :nodoc:
-    def scan(addr : NodeAddr, id : NodeId, node : Guard, fn) : Nil
+    def scan(addr : NodeAddr, id : NodeId, node : Guard, fn : NodeRef(T) ->) : Nil forall T
+      summary = NeoRack.summarize(node)
+      return unless summary.includes?(T)
       return unless node.passable?(self, addr)
 
       scan(addr, id, node.successor, fn)
@@ -4557,7 +4837,7 @@ module NeoRack
       summary = NeoRack.summarize(node)
       return unless summary.includes?(T)
 
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         scan(addr.append(key), id, child, fn)
         id += NeoRack.summarize(child).gnd_count
       end
@@ -4607,23 +4887,25 @@ module NeoRack
     # :nodoc:
     def scan_scope(addr : NodeAddr, id : NodeId, edge : Term, node : IParent, fn : NodeRef(T) ->) : Nil forall T
       summary = NeoRack.summarize(node)
-      return unless summary.includes?(T)
+      return unless summary.probably_includes?(T, edge)
 
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         scan_scope(addr.append(key), id, edge, child, fn)
         id += NeoRack.summarize(child).gnd_count
       end
     end
 
     # :nodoc:
-    def scan_scope(addr : NodeAddr, id : NodeId, edge : Term, node : Guard, fn) : Nil
+    def scan_scope(addr : NodeAddr, id : NodeId, edge : Term, node : Guard, fn : NodeRef(T) ->) : Nil forall T
+      summary = NeoRack.summarize(node)
+      return unless summary.probably_includes?(T, edge)
       return unless node.passable?(self, addr)
 
       scan_scope(addr, id, edge, node.successor, fn)
     end
   end
 
-  class Hypergraph
+  struct Hypergraph
     def self.descend?(node : Node, addr : NodeAddr) : {NodeId, Node}?
       id = NodeId.new(0)
 
@@ -4639,16 +4921,15 @@ module NeoRack
               id += NeoRack.summarize(node.leaf).gnd_count # Leave an id range reserved for the leaf
             end
 
-            offset = node.range.begin
+            offset = node.fanout.begin
             assert index >= offset
 
             # Do not forget to shift the id of the child by all prior ids.
-            prior = node.children.trim(index - offset)
-            prior.each do |child|
+            node.fanout.each(within: 0...index - offset) do |child|
               id += NeoRack.summarize(child).gnd_count
             end
 
-            node = node.children[index - offset]
+            node = node.fanout[index - offset]
             break
           end
         end
@@ -4675,7 +4956,7 @@ module NeoRack
     end
 
     def self.fetch?(addr : NodeAddr, id : NodeId, node : IParent) : FetchResponse?
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         stride = NeoRack.summarize(child).gnd_count
         if id < stride
           return fetch?(addr.append(key), id, child)
@@ -4713,13 +4994,17 @@ module NeoRack
     end
   end
 
-  def apply(node : IParent, router : NodeAddrRouter) : Term
-    apply_parent(node, router)
+  def apply(node : IGroup, router : NodeAddrRouter) : Term
+    router.value? || apply_parent(node, router)
   end
 
   private def apply_parent(node : IParent, router : NodeAddrRouter) : Term
+    unless router.has_children?
+      return node.original
+    end
+
     result = node.original_dict.transaction do |commit|
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         next unless successor = router.cd?(key)
 
         commit.with(key, apply(child, successor))
@@ -4788,7 +5073,7 @@ module NeoRack
     end
 
     result = node.original_dict.transaction do |commit|
-      node.children.zip(node.range) do |child, key|
+      node.fanout.each_node_with_key do |child, key|
         commit.with(key, broadcast(changes, child, depth))
       end
     end
@@ -5073,6 +5358,11 @@ module NeoRack
         next
       end
 
+      if dst.is_a?(Place::Occupied)
+        digest = Term.digest(src.value, dst.value)
+        next if view.node.nop.get?(digest) # unchanged
+      end
+
       # Clear the destination cell on pattern mismatch.
       unless env = M1.match?(Term[], view.node.pattern, src.value)
         patches << dst.write(Term.rep)
@@ -5080,7 +5370,21 @@ module NeoRack
       end
 
       instance_rep = Alloy.render_rep(view.node.template, locals: env)
-      patches << dst.write(instance_rep)
+
+      # Remember that nothing changed in case nothing did.
+      changed = true
+      pass do
+        next if digest.nil?
+        assert dst.is_a?(Place::Occupied)
+        next unless instance_rep == Term.rep(dst.value)
+
+        changed = false
+        view.node.nop.put(digest, true)
+      end
+
+      if changed
+        patches << dst.write(instance_rep)
+      end
     end
 
     hg.each(View::Many) do |view|
@@ -5100,6 +5404,11 @@ module NeoRack
         next
       end
 
+      if dst.is_a?(Place::Occupied)
+        digest = Term.digest(Term.of(row), dst.value)
+        next if view.node.nop.get?(digest) # unchanged
+      end
+
       # Clear the destination cell on pattern mismatch.
       unless env = M1.match?(Term[], view.node.pattern, Term.of(row))
         patches << dst.write(Term.rep)
@@ -5107,15 +5416,45 @@ module NeoRack
       end
 
       instance_rep = Alloy.render_rep(view.node.template, locals: env)
+
+      # Remember that nothing changed in case nothing did.
+      changed = true
+      pass do
+        next if digest.nil?
+        assert dst.is_a?(Place::Occupied)
+        next unless instance_rep == Term.rep(dst.value)
+
+        changed = false
+        view.node.nop.put(digest, true)
+      end
+
       patches << dst.write(instance_rep)
     end
 
     hg.each(View::OneOver) do |view|
       next unless src = hg.occupied_place?(view.addr, view.node.src)
-      next unless env = M1.match?(Term[], view.node.pattern, src.value)
       next unless dst = hg.place?(view.addr, view.node.dst)
 
+      if dst.is_a?(Place::Occupied)
+        digest = Term.digest(src.value, dst.value)
+        next if view.node.nop.get?(digest) # unchanged
+      end
+
+      next unless env = M1.match?(Term[], view.node.pattern, src.value)
+
       instance_rep = Alloy.render_rep(view.node.template, locals: env)
+
+      # Remember that nothing changed in case nothing did.
+      changed = true
+      pass do
+        next if digest.nil?
+        assert dst.is_a?(Place::Occupied)
+        next unless instance_rep == Term.rep(dst.value)
+
+        changed = false
+        view.node.nop.put(digest, true)
+      end
+
       patches << dst.write(instance_rep)
     end
 
@@ -5129,10 +5468,28 @@ module NeoRack
       end
 
       next unless row.size == view.node.srcs.size
-      next unless env = M1.match?(Term[], view.node.pattern, Term.of(row))
       next unless dst = hg.place?(view.addr, view.node.dst)
 
+      if dst.is_a?(Place::Occupied)
+        digest = Term.digest(Term.of(row), dst.value)
+        next if view.node.nop.get?(digest) # unchanged
+      end
+
+      next unless env = M1.match?(Term[], view.node.pattern, Term.of(row))
+
       instance_rep = Alloy.render_rep(view.node.template, locals: env)
+
+      # Remember that nothing changed in case nothing did.
+      changed = true
+      pass do
+        next if digest.nil?
+        assert dst.is_a?(Place::Occupied)
+        next unless instance_rep == Term.rep(dst.value)
+
+        changed = false
+        view.node.nop.put(digest, true)
+      end
+
       patches << dst.write(instance_rep)
     end
 
@@ -5147,8 +5504,16 @@ module NeoRack
 
     hg.each(Backsys::Single) do |backsys|
       next unless target = hg.occupied_place?(backsys.addr, backsys.node.edge)
+
+      digest = Term.digest(target.value)
+
+      next if backsys.node.nop.get?(digest)
       next unless rep = M1.backmapR?(backsys.node.backsys, target.value)
-      next if rep == Term.rep(target.value) # Unchanged, get out early to avoid hitting e.g. merge()
+
+      if rep == Term.rep(target.value) # Unchanged, get out early to avoid hitting e.g. merge()
+        backsys.node.nop.put(digest, true)
+        next
+      end
 
       patches << target.write(rep)
     end
@@ -5157,9 +5522,17 @@ module NeoRack
       next unless situated = EdgeTemplate.situate?(hg, backsys.addr, backsys.node.template)
 
       query = EdgeTemplate.render(backsys.node.template_dict, situated)
+
+      digest = Term.digest(query)
+      next if backsys.node.nop.get?(digest)
+
       next unless reply = M1.backmap?(backsys.node.backsys, Term.of(query))
       next unless reply = reply.as_d?
-      next if query == reply # unchanged
+
+      if query == reply # unchanged
+        backsys.node.nop.put(digest, true)
+        next
+      end
 
       patches << EdgeTemplate.writeback(hg, situated, reply)
     end
@@ -5626,17 +5999,32 @@ module NeoRack
     {history.to_unsafe_readonly_slice!, world}
   end
 
-  def step(recognize_cache : RecognizeCache, node : Inert, & : Hypergraph, Array(Patch) ->) : {Slice(Term), Term}
-    {Slice(Term).empty, node.original}
-  end
+  # Slots beyond this depth are ignored by the instantiation process.
+  # This limits infinite and deep recursion without forbidding practical
+  # recursion and deep slot instantiation. This is basically Rack's notion
+  # of a "call stack depth limit".
+  SAFE_SLOT_DEPTH = 256u32
 
-  def step(ctx : Context, recognize_cache : RecognizeCache, world : Term) : Slice(Term)
+  def step(ctx : Context, recognize_cache : RecognizeCache, pool : RulePool, library : Term, world : Term) : {RulePool, Slice(Term)}
+    library_root = recognize(recognize_cache, library)
+
+    # The only way a slot can create another slot is through deepening (i.e., it can
+    # create or contain a child slot). Slot expansion terminates at `SAFE_SLOT_DEPTH`.
+    # So we will need at most `SAFE_SLOT_DEPTH` expansion passes to reach the bottom,
+    # assuming each successive level grows down.
+    SAFE_SLOT_DEPTH.times do
+      pred = world
+      world_root = recognize(recognize_cache, world)
+      pool, world = assemble(pool, library_root, world_root)
+      break if pred == world
+    end
+
     ctx.epoch do |epoch|
       _, world = step(recognize_cache, world) { |hg, patches| repair(hg, patches) }
       history, world = step(recognize_cache, world) { |hg, patches| advance(epoch, hg, patches) }
       _, world = step(recognize_cache, world) { |hg, patches| repair(hg, patches) }
 
-      history.append(world)
+      {pool, history.append(world)}
     end
   end
 
@@ -5693,6 +6081,435 @@ module NeoRack
   # Shorthand that lets you list & merge multiple patches from the arguments.
   def txn(*objects : Patch) : Patch
     txn(objects)
+  end
+
+  class Rule
+    include IGnd
+
+    getter original : Term
+    getter digest : UInt64 # TODO: Use something stronger than Term.hashcode!
+    getter pattern : M1::Op::Any
+    getter specificity : M1::Specificity
+    getter template : Template
+
+    # :nodoc:
+    def initialize(@original, @digest, @pattern, @specificity, @template)
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+
+    def_equals_and_hash @digest
+
+    alias Template = AlloyTemplate | CallTemplate | ComponentTemplate
+
+    defrecord CallTemplate, original : Term, alloy : Alloy::CompiledTemplate
+    defrecord AlloyTemplate, alloy : Alloy::CompiledTemplate
+    defrecord ComponentTemplate, bindings : Term::Dict, children : Slice(Node)
+  end
+
+  class ScopedRule
+    getter rule : Rule
+    getter scope : NodeAddr
+
+    # :nodoc:
+    def initialize(@rule, @scope)
+    end
+
+    def self.new(rule : Rule) : ScopedRule
+      scope = NodeAddr.empty
+      new(rule, scope, rule.digest)
+    end
+
+    # Returns the specificity of the underlying rule.
+    def specificity : M1::Specificity
+      @rule.specificity
+    end
+
+    # Returns `true` if this rule is visible (applicable) at the given *address*.
+    def in_scope_at?(addr : NodeAddr) : Bool
+      return false unless @scope.size <= addr.size
+
+      # addr.starts_with?(@scope)
+      @scope.each_with_index do |id, index|
+        return false unless id == addr[index]
+      end
+
+      true
+    end
+
+    def_equals_and_hash @rule, @scope
+
+    alias Invalidation = Update | Clear
+
+    defrecord Update, rule : ScopedRule, rule_index : UInt32
+    defrecord Clear, rule : ScopedRule
+
+    def self.apply(circuit : ICircuit, pool : RulePool, invalidations : Indexable(Invalidation)) : Term
+      summary = NeoRack.summarize(circuit)
+      unless summary.includes?(Slot::Empty) || invalidations.present?
+        return circuit.original
+      end
+
+      schedule = NodeAddrRouter::Builder(Term).new
+
+      NeoRack.walk(circuit, Slot::Empty, depth_limit: SAFE_SLOT_DEPTH) do |slot, addr|
+        # Rules are sorted ascending, iterate in reverse to get the most specific
+        # rule first.
+        (0u32...pool.rules.size.to_u32).reverse_each do |rule_index|
+          scoped_rule = pool.rules[rule_index]
+          next unless scoped_rule.in_scope_at?(addr)
+          next unless env = M1.match?(Term[], scoped_rule.rule.pattern, slot.call)
+
+          path = Pf::UPath32[rule_index]
+          instance = RulePool.instantiate(pool, addr, path, scoped_rule.rule.template, env)
+          # (slot _ ⏏)
+          schedule[addr] = Term.morph(slot.original, {2, instance})
+          break
+        end
+
+        true # descend
+      end
+
+      if invalidations.present?
+        NeoRack.walk(circuit, Slot::Occupied, depth_limit: SAFE_SLOT_DEPTH) do |slot, addr|
+          descend = true
+
+          # Most specific go last.
+          invalidations.reverse_each do |invalidation|
+            scoped_rule = invalidation.rule
+            next unless scoped_rule.in_scope_at?(addr)
+
+            case invalidation
+            in Update
+              next unless env = M1.match?(Term[], scoped_rule.rule.pattern, slot.call)
+
+              path = Pf::UPath32[invalidation.rule_index]
+              instance = RulePool.instantiate(pool, addr, path, scoped_rule.rule.template, env)
+              # (slot _ ⏏)
+              schedule[addr] = Term.morph(slot.original, {2, instance})
+            in Clear
+              next unless M1.probe?(Term[], scoped_rule.rule.pattern, slot.call)
+
+              # (slot _ ⏏)
+              schedule[addr] = Term.morph(slot.original, {2, nil})
+            end
+
+            # Since we've replaced the contents of the slot there's no point in
+            # descending. We only descend into slots that we didn't invalidate.
+            descend = false
+            break
+          end
+
+          descend
+        end
+      end
+
+      NeoRack.apply(circuit, schedule.router)
+    end
+
+    def self.apply(circuit : Inert, pool : RulePool, invalidations : Indexable(Invalidation)) : Term
+      assert invalidations.empty?
+      circuit.original
+    end
+  end
+
+  struct RulePool
+    getter rules : Slice(ScopedRule)
+    getter? library_digest : UInt64?
+    getter? circuit_digest : UInt64?
+
+    def initialize(@rules, @library_digest, @circuit_digest)
+    end
+
+    def self.new : RulePool
+      new(Slice(ScopedRule).empty, nil, nil)
+    end
+
+    def self.collect(rules, hg : Hypergraph, scope : NodeAddr, addr : NodeAddr, node : Node) : Nil
+      if node.is_a?(Rule)
+        rules << ScopedRule.new(node, scope)
+        return
+      end
+
+      case node
+      in IInert, IGnd, IAutonomy
+      in Mixture
+        collect(rules, hg, scope, addr, node.successor)
+      in Scope
+        # Switch to addr as scope.
+        collect(rules, hg, addr, addr, node.successor)
+      in IParent
+        summary = NeoRack.summarize(node)
+        return unless summary.includes?(Rule)
+
+        node.fanout.each_node_with_key do |child, key|
+          collect(rules, hg, scope, addr.append(key), child)
+        end
+      in Guard
+        summary = NeoRack.summarize(node)
+        return unless summary.includes?(Rule)
+        return unless node.passable?(hg, addr)
+
+        collect(rules, hg, scope, addr, node.successor)
+      end
+    end
+
+    # Populates *rules* with `ScopedRule`s in *world*.
+    def self.collect(rules, world : ICircuit) : Nil
+      hg = Hypergraph.new(world)
+      scope = addr = NodeAddr.empty
+      collect(rules, hg, scope, addr, world)
+    end
+
+    # :ditto:
+    def self.collect(rules, world : Inert) : Nil
+    end
+
+    def self.invalidate(sink, old_pool : RulePool, new_pool : RulePool) : Nil
+      old_rules = old_pool.rules.to_set
+      new_rules = new_pool.rules.to_set
+
+      updated = new_rules - old_rules
+      retired = old_rules - new_rules
+
+      unless updated.empty?
+        # Since we have to know rule index, we have to iterate over new rules.
+        new_rules.zip(0u32...new_rules.size.to_u32) do |rule, rule_index|
+          next unless rule.in?(updated)
+
+          sink << ScopedRule::Update.new(rule, rule_index)
+        end
+      end
+
+      retired.each do |rule|
+        sink << ScopedRule::Clear.new(rule)
+      end
+    end
+
+    def self.instantiate(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, template : Rule::CallTemplate, env : Term::Dict) : Term
+      call = Term.collapse(render_rep(pool, addr, path, template.alloy, env))
+      instantiate_call?(pool, addr, path, call) || template.original
+    end
+
+    def self.instantiate(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, template : Rule::AlloyTemplate, env : Term::Dict) : Term
+      Term.collapse(render_rep(pool, addr, path, template.alloy, env))
+    end
+
+    def self.instantiate(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, template : Rule::ComponentTemplate, env : Term::Dict) : Term
+      interior = render_component_templates(pool, addr, path, template.children, env)
+
+      instance = Term::Dict.build do |commit|
+        # Components can be without a surface, such as:
+        #
+        #   (component
+        #     (cell @a 0)
+        #     (cell @b 0)
+        #     (template
+        #       (cell @c ^n)))
+        #
+        # This should be instantiated as (e.g., with n=123):
+        #
+        #   (module {}
+        #     (cell @a 0)
+        #     (cell @b 0)
+        #     (cell @c 123))
+        #
+        # If the user tries to confuse a component by giving it multiple surfaces,
+        # it, too, will have no surfaces, and will be instantiated like this.
+        commit << :module
+
+        bindings = Term::Dict.build do |commit|
+          template.bindings.each_entry do |capture, inner|
+            outer = env[capture]?
+            commit.with(inner, outer)
+          end
+        end
+
+        commit << bindings
+        commit.concat(interior)
+      end
+
+      Term.of(instance)
+    end
+
+    def self.instantiate_call?(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, call : Term) : Term?
+      # Rules are sorted ascending, iterate in reverse to get the most specific
+      # rule first.
+      (0u32...pool.rules.size.to_u32).reverse_each do |rule_index|
+        # Prevent infinite recursion by keeping track of the path. Whenever we revisit
+        # the same rule, we skip it. If no other rule matches, we emit `(slot ^call)` --
+        # which delays further recursion until the *next* tick. Such pathological
+        # recursion is forced to stop at the maximum recursion depth.
+        next if rule_index.in?(path)
+
+        scoped_rule = pool.rules[rule_index]
+        next unless scoped_rule.in_scope_at?(addr)
+        next unless env = M1.match?(Term[], scoped_rule.rule.pattern, call)
+
+        return instantiate(pool, addr, path.append(rule_index), scoped_rule.rule.template, env)
+      end
+    end
+
+    def self.render_rep(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, template : Alloy::CompiledTemplate, env : Term::Dict) : Term::Rep
+      Alloy.render_rep(template, locals: env, primitive: render_primitive_eval(pool, addr, path))
+    end
+
+    def self.render_component_templates(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, children : Slice(Node), env : Term::Dict) : Slice(Term)
+      children.to_readonly_slice do |child|
+        render_component_templates(pool, addr, path, child, env)
+      end
+    end
+
+    def self.render_component_templates(pool : RulePool, addr : NodeAddr, path : Pf::UPath32, node : Node, env : Term::Dict) : Term
+      schedule = NodeAddrRouter::Builder(Term).new
+
+      NeoRack.walk(node, TemplateLeaf) do |template, template_addr|
+        # TemplateLeaf templates are always the form:
+        #   (group ...)
+        rep = render_rep(pool, addr, path, template.alloy, env)
+        assert group = rep.single?
+
+        Term.case(group) do
+          # Collapse single-child groups.
+          matchpi %{(group child_)} do
+            # (group 100) -> 100
+            schedule[template_addr] = child
+          end
+
+          otherwise do
+            # (group)
+            # (group 100 200 300)
+            schedule[template_addr] = group
+          end
+        end
+
+        false # no descend
+      end
+
+      NeoRack.apply(node, schedule.router)
+    end
+
+    def self.render_primitive_eval(pool : RulePool, addr : NodeAddr, path : Pf::UPath32) : Nitrene::Eval
+      Nitrene::Eval.new do |it, vars, expr|
+        Term.case(expr) do
+          matchpi %{(embed call_)} do
+            instantiate_call?(pool, addr, path, call) || expr
+          end
+
+          otherwise do
+            Nitrene.inert
+          end
+        end
+      end
+    end
+  end
+
+  private def walk(hg : Hypergraph, addr : NodeAddr, node : Node, depth_limit : UInt32, fn : T, NodeAddr -> Bool) forall T
+    return if depth_limit.zero?
+
+    if node.is_a?(T)
+      return unless fn.call(node, addr)
+    end
+
+    case node
+    in IInert, IGnd, IAutonomy
+    in Mixture, Scope
+      walk(hg, addr, node.successor, depth_limit, fn)
+    in IParent
+      node.fanout.each_node_with_key do |child, key|
+        walk(hg, addr.append(key), child, depth_limit - 1, fn)
+      end
+    in Guard
+      summary = NeoRack.summarize(node)
+      return unless summary.includes?(T)
+      return unless node.passable?(hg, addr)
+
+      walk(hg, addr, node.successor, depth_limit, fn)
+    end
+  end
+
+  private def walk(addr : NodeAddr, node : Node, depth_limit : UInt32, fn : T, NodeAddr -> Bool) forall T
+    return if depth_limit.zero?
+
+    if node.is_a?(T)
+      return unless fn.call(node, addr)
+    end
+
+    case node
+    in IInert, IGnd, IAutonomy
+    in Mixture, Scope
+      walk(addr, node.successor, depth_limit, fn)
+    in IParent
+      node.fanout.each_node_with_key do |child, key|
+        walk(addr.append(key), child, depth_limit - 1, fn)
+      end
+    in Guard
+      walk(addr, node.successor, depth_limit, fn)
+    end
+  end
+
+  def walk(circuit : ICircuit, cls : T.class, depth_limit : UInt32 = UInt32::MAX, &fn : T, NodeAddr -> Bool) forall T
+    hg = Hypergraph.new(circuit)
+    addr = NodeAddr.empty
+    walk(hg, addr, circuit, depth_limit, fn)
+  end
+
+  def walk(circuit : Node, cls : T.class, depth_limit : UInt32 = UInt32::MAX, &fn : T, NodeAddr -> Bool) forall T
+    addr = NodeAddr.empty
+    walk(addr, circuit, depth_limit, fn)
+  end
+
+  def assemble(old_pool : RulePool, library : ICircuit | Inert, circuit : ICircuit | Inert) : {RulePool, Term}
+    library_summary = summarize(library)
+    circuit_summary = summarize(circuit)
+
+    changed = true
+    pass do
+      next unless old_pool.library_digest? == library_summary.rule_digest
+      next unless old_pool.circuit_digest? == circuit_summary.rule_digest
+
+      # NOTE: Right now we're going the easy way and doing the full scan in case there
+      # are scoped rules. This is OK because the typical case is this: library did not
+      # change, circuit did not change, no scoped rules in both library and circuit. So
+      # we can afford to wait a bit until rule scans caused by scoped rules become
+      # a slowdown.
+      next if library_summary.flags.has_scoped_rule?
+      next if circuit_summary.flags.has_scoped_rule?
+
+      changed = false
+    end
+
+    new_pool = old_pool
+    invalidations = Pf::Kit.stack_array(ScopedRule::Invalidation)
+
+    pass do
+      next unless changed
+
+      rules = Pf::Kit.stack_array(ScopedRule)
+      RulePool.collect(rules, library)
+      RulePool.collect(rules, circuit)
+      # Sort rules *ascending* by specificity.
+      rules.sort_by!(&.specificity)
+
+      new_pool = RulePool.new(
+        rules.to_unsafe_readonly_slice!,
+        library_summary.rule_digest,
+        circuit_summary.rule_digest,
+      )
+
+      RulePool.invalidate(invalidations, old_pool, new_pool)
+
+      # Sort invalidations *ascending* by specificity.
+      invalidations.sort_by!(&.rule.specificity)
+    end
+
+    world = ScopedRule.apply(circuit, new_pool, invalidations)
+    {new_pool, world}
   end
 end
 
@@ -5820,26 +6637,66 @@ end
 #    {¦ ±x} <> {x: ^(+ x 1)}
 #    {¦ ±y} <> {y: ^(- y 1)})
 #  (discard @change)
+#
+# TODO: add test:
+#  (Button @x_ msg_)
+# => (component {@:x}
+#         (cell @foo 100)
+#         (cell @bar 200)
+#         (template ^msg)
+#         (group
+#           (template ^a)
+#           (template ^msg)
+#           (template ^msg ^msg)))
+#
+#  (node @mod
+#    (module {}
+#      X => 100))
+#
+#  (backsys @mod
+#    M←(module _ rule_) <> {M: ^rule}
+#    M←(rule _ _) <> {M: (module {} ^M)})
+#
+#  Y => 200
+#  (Z a_) => (slot A)
+#
+#  (slot X)
+#  (slot Y)
+#  (slot A)
+#  (slot B)
+#  ($Z 100)
+#  ($Button @foo 100)
+#   library:
+#  A => 100
+#  B => 200
+#
+# TODO: add test:
+# (cell @x 100)
+# (cell @y)
+# (group
+#   (backsys {@:x, @:y}
+#     {¦ x_ ⋮y} <> {y: ^x}))
+# (delay 1000 x)
 
 circuit = ML.document(<<-'WWML')
-(timer (2 s) start)
+(cell @x 0)
+(cell @y)
+(feed @x @y @x)
 WWML
 
-# - (hard) assembler: slot, rule
-#   - prevent infinite recursion when instantiating call template, depth limit
-#   - refactors. how to do less in Summary, esp. in terms of memory allocation?
-#
-# - (med) include bloom filter of edges in summary (128 bits?), use during traversal
-# - (med) include bloom filter of {head, edge} pairs in summary (256 or 512 bits?), use during traversal
-#
 # --- Move to src/wirewright/future/rack (?)
 #
-# - Try running all the rack tests we can
+# - Try running all the rack tests we can, fix bugs
+#     -Drack_future (?)
 #
 # --- Try to implement MxRack on top of NeoRack. I'm especially interested in Automaton
 #     since it's the buggiest part of the current MxRack impl. See if there's a way to
 #     improve anything. How to implement/step() nested automata? How to deliver events
 #     to them? How to consume them during Automaton step? How to put the circuit in the loop? ---
+#       idea: automata have two node children: present : Node? and draft : Node. Evolution must
+#       descend into draft : Node, whereas window stuff should descend into present || draft.
+#       idea: hitareas must not be identified by nodeaddrs because then automata are out. Instead
+#       we can use Slice(Term) or smth. for now.
 #
 # - (med) tspace: sensor
 # - (med) tspace: sensor many
@@ -5856,20 +6713,26 @@ WWML
 #
 # --- all of Rack complete, all examples and tests should run ---
 #
-# - (med) use finger tree with Summary instead of children : Slice(Node)
+# - (med) use finger tree with Summary instead of children : Slice(Node) in Fanout
 
 signal = BlockingSignal.new
 ctx = NeoRack::Context.new(signal)
 recognize_cache = NeoRack::RecognizeCache.new
+library = ML.document(<<-'WWML')
+A => 100
+B => 200
+WWML
+pool = NeoRack::RulePool.new
 
 # Benchmark.ips do |x|
 #   x.report("step") do
-#     subframes = NeoRack.step(ctx, recognize_cache, circuit)
+#     pool, subframes = NeoRack.step(ctx, recognize_cache, pool, library, circuit)
 #     circuit = subframes.last
 #     recognize_cache.sweep
 #   end
 # end
 
+# {% skip_file %}
 printed = nil
 epoch = 0u64
 loop do
@@ -5880,11 +6743,16 @@ loop do
     printed = circuit
   end
 
-  subframes = NeoRack.step(ctx, recognize_cache, circuit)
+  # Step physics.
+  pool, subframes = NeoRack.step(ctx, recognize_cache, pool, library, circuit)
   circuit = subframes.last
+
   recognize_cache.sweep
 
-  next unless pred == circuit
+  unless pred == circuit
+    sleep 1.second
+    next
+  end
 
   if deadline = ctx.deadline?
     epoch = signal.wait_until(epoch, timeout: deadline - Time.instant)
