@@ -351,6 +351,17 @@
     (slot (Bar "John")))
 
   (frame
+    (delay 3
+      (node @rule (Foo n_) => ^n))
+    (delay 5
+      (discard @rule))
+    (Bar name_) => ^"Kaixo ⸢name⸣"
+    (slot (Foo 0))
+    (slot (Foo 1))
+    (slot (Foo 2))
+    (slot (Bar "John") "Kaixo John"))
+
+  (frame
     (delay 2
       (node @rule (Foo n_) => ^n))
     (delay 4

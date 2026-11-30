@@ -87,95 +87,189 @@ module Testtool
 
   defrecord RackTest, seed : Term, frames : Array(Term)
 
-  def run(test : RackTest, assets, stat, complaints) : Nil
-    automaton = Rack::Automaton.new
+  {% if flag?(:neorack) %}
+    def run(test : RackTest, assets, stat, complaints) : Nil
+      simulator = Rack::Simulator.new
 
-    seed : Term = test.seed
-    before : Term? = seed
+      seed : Term = test.seed
+      before : Term? = seed
 
-    test.frames.each do |after|
-      if before.nil?
-        complaints << complaint("Rack stopped producing frames but a frame was expected", expected: after)
-        break
-      end
+      test.frames.each do |after|
+        if before.nil?
+          complaints << complaint("Rack stopped producing frames but a frame was expected", expected: after)
+          break
+        end
 
-      success = false
+        success = false
 
-      if after.in?(Term.of(:wait), Term.of(:"wait-deadline"))
-        loop do
-          seed, action = automaton.next(seed)
+        if after.in?(Term.of(:wait), Term.of(:"wait-deadline"))
+          loop do
+            seed, effect = simulator.next(seed)
 
-          case action
-          in Rack::Automaton::DisplaySubframe
-            next # Skip subframes
-          in Rack::Automaton::DisplayFrame
-            complaints << complaint("Rack produced frames but indefinite wait was expected",
-              before: before.as(Term),
-              after: after,
-              got: action.content,
-            )
-          in Rack::Automaton::Wait
-            if after == Term.of(:"wait-deadline")
-              unless action.deadline?
-                complaints << complaint("A deadline wait was expected but got an indefinite wait",
-                  before: before.as(Term),
-                  after: after,
-                )
+            case effect
+            in Rack::Simulator::Display
+              complaints << complaint("Rack produced frames but indefinite wait was expected",
+                before: before.as(Term),
+                after: after,
+                got: effect.frame,
+              )
+            in Rack::Simulator::Wait
+              if after == Term.of(:"wait-deadline")
+                unless effect.deadline?
+                  complaints << complaint("A deadline wait was expected but got an indefinite wait",
+                    before: before.as(Term),
+                    after: after,
+                  )
+                end
+
+                success = true
+              else
+                if effect.deadline?
+                  simulator.suspend(effect)
+                  next
+                end
+
+                success = true
               end
-
-              success = true
-            else
-              if deadline = action.deadline?
-                automaton.wait(deadline)
-                next
-              end
-
-              success = true
+            in Rack::Simulator::Halt
+              complaints << complaint("An indefinite wait was expected but Rack produced `end`",
+                before: before.as(Term),
+                after: after,
+                got: Term.of(:end),
+              )
             end
-          in Rack::Automaton::End
-            complaints << complaint("An indefinite wait was expected but Rack produced `end`",
-              before: before.as(Term),
-              after: after,
-              got: Term.of(:end),
-            )
+
+            break
           end
 
-          break
+          break unless success
+          next
+        end
+
+        loop do
+          seed, effect = measure(stat) { simulator.blocking_next(seed) }
+
+          case effect
+          in Rack::Simulator::Display
+            actual = effect.frame
+          in Rack::Simulator::Halt
+          end
+
+          case rack_compare(after, actual)
+          in .match?
+            before = actual
+            success = true
+            break
+          in .mismatch?
+            complaints << complaint("Rack frame mismatch",
+              before: before.as(Term),
+              after: after,
+              got: actual.as?(Term) || Term.of(:end),
+            )
+            break
+          in .more?
+            before = actual
+          end
         end
 
         break unless success
-        next
       end
 
-      loop do
-        seed, actual = measure(stat) { automaton.next_frame(seed) }
+      # Teardown by passing empty circuit.
+      simulator.blocking_next(Term.of)
+      simulator.sync
+    end
+  {% else %}
+    def run(test : RackTest, assets, stat, complaints) : Nil
+      automaton = Rack::Automaton.new
 
-        case rack_compare(after, actual)
-        in .match?
-          before = actual
-          success = true
+      seed : Term = test.seed
+      before : Term? = seed
+
+      test.frames.each do |after|
+        if before.nil?
+          complaints << complaint("Rack stopped producing frames but a frame was expected", expected: after)
           break
-        in .mismatch?
-          complaints << complaint("Rack frame mismatch",
-            before: before.as(Term),
-            after: after,
-            got: actual.as?(Term) || Term.of(:end),
-          )
-          break
-        in .more?
-          before = actual
         end
+
+        success = false
+
+        if after.in?(Term.of(:wait), Term.of(:"wait-deadline"))
+          loop do
+            seed, action = automaton.next(seed)
+
+            case action
+            in Rack::Automaton::DisplaySubframe
+              next # Skip subframes
+            in Rack::Automaton::DisplayFrame
+              complaints << complaint("Rack produced frames but indefinite wait was expected",
+                before: before.as(Term),
+                after: after,
+                got: action.content,
+              )
+            in Rack::Automaton::Wait
+              if after == Term.of(:"wait-deadline")
+                unless action.deadline?
+                  complaints << complaint("A deadline wait was expected but got an indefinite wait",
+                    before: before.as(Term),
+                    after: after,
+                  )
+                end
+
+                success = true
+              else
+                if deadline = action.deadline?
+                  automaton.wait(deadline)
+                  next
+                end
+
+                success = true
+              end
+            in Rack::Automaton::End
+              complaints << complaint("An indefinite wait was expected but Rack produced `end`",
+                before: before.as(Term),
+                after: after,
+                got: Term.of(:end),
+              )
+            end
+
+            break
+          end
+
+          break unless success
+          next
+        end
+
+        loop do
+          seed, actual = measure(stat) { automaton.next_frame(seed) }
+
+          case rack_compare(after, actual)
+          in .match?
+            before = actual
+            success = true
+            break
+          in .mismatch?
+            complaints << complaint("Rack frame mismatch",
+              before: before.as(Term),
+              after: after,
+              got: actual.as?(Term) || Term.of(:end),
+            )
+            break
+          in .more?
+            before = actual
+          end
+        end
+
+        break unless success
       end
 
-      break unless success
+      # Teardown by passing empty circuit.
+      loop do
+        automaton.blocking_next(Term.of)
+        break unless automaton.pending?
+      end
     end
-
-    # Teardown by passing empty circuit.
-    loop do
-      automaton.blocking_next(Term.of)
-      break unless automaton.pending?
-    end
-  end
+  {% end %}
 
   defrecord AlloyTest, vars : Term::Dict, template : Term, expansion : Term
 

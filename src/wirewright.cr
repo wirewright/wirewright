@@ -11,6 +11,7 @@ require "digest"
 require "sqlite3"
 require "colorize"
 require "permafrost"
+require "file_utils"
 require "wait_group"
 require "compress/gzip"
 require "semantic_version"
@@ -66,12 +67,19 @@ require "./wirewright/parse_kit"
   require "../libtermbox2"
 {% end %}
 
-require "./wirewright/d7"
+{% unless flag?(:neorack) %}
+  require "./wirewright/d7"
+{% end %}
 
 require "./wirewright/alloy"
 require "./wirewright/harmony"
-require "./wirewright/rack"
-require "./wirewright/mxrack"
+
+{% if flag?(:neorack) %}
+  require "./wirewright/future/rack"
+{% else %}
+  require "./wirewright/rack"
+  require "./wirewright/mxrack"
+{% end %}
 
 Log.setup_from_env(
   default_level: :warn,

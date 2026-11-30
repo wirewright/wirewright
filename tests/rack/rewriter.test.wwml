@@ -447,11 +447,9 @@
   (frame
     (cell @in ((x y) (a b)))
     (cell @out)
-    (cell @rewriter
-      (chainR
-        (ascR (rulesetR phase: fst))
-        (descR (rulesetR phase: snd))))
-    (rewriter (@in -> @rewriter -> @out)
+    (rewriter (@in -> (chainR
+                        (ascR (rulesetR phase: fst))
+                        (descR (rulesetR phase: snd))) -> @out)
       (fst x) => 100
       (fst y) => 200
       (fst (±a ±b)) => ^(+ a b)
@@ -466,11 +464,9 @@
   (frame
     (cell @in ((a b) (c d)))
     (cell @out)
-    (cell @rewriter
-      (chainR
-        (ascR (rulesetR phase: fst))
-        (descR (rulesetR phase: snd))))
-    (rewriter (@in -> @rewriter -> @out)
+    (rewriter (@in -> (chainR
+                        (ascR (rulesetR phase: fst))
+                        (descR (rulesetR phase: snd))) -> @out)
       (fst x) => 100
       (fst y) => 200
       (fst (±a ±b)) => ^(+ a b)
@@ -485,11 +481,9 @@
   (frame
     (cell @in ((x y) c))
     (cell @out)
-    (cell @rewriter
-      (chainR
-        (ascR (rulesetR phase: fst))
-        (descR (rulesetR phase: snd))))
-    (rewriter (@in -> @rewriter -> @out)
+    (rewriter (@in -> (chainR
+                        (ascR (rulesetR phase: fst))
+                        (descR (rulesetR phase: snd))) -> @out)
       (fst x) => 100
       (fst y) => 200
       (fst (±a ±b)) => ^(+ a b)
@@ -881,14 +875,16 @@
       (cell @version)
       (backsys
         {¦ rwspec_: noR} <> {rwspec: rulesetR})
-      (rewriter ((@in @version) - @rwspec - @out)
-        (+ a_ b_) => ^(+ a b))
-      (cell @rwspec noR)
+      (node (@rwspec (rewriter (_ - rwspec_ - _) _*))
+        (rewriter ((@in @version) - noR - @out)
+          (+ a_ b_) => ^(+ a b)))
       (cell @in (+ 1 2))
       (cell @out))
 
     (frame/tail
-      (cell @rwspec rulesetR)
+      (node (@rwspec (rewriter (_ - rwspec_ - _) _*))
+        (rewriter ((@in @version) - rulesetR - @out)
+          (+ a_ b_) => ^(+ a b)))
       (cell @in (+ 1 2))
       (cell @out (+ 1 2)))
 
@@ -904,14 +900,16 @@
       (backsys
         {¦ rwspec_: noR} <> {rwspec: rulesetR}
         {¦ -in_ out_: (+ _ _)} <> {in: ^out})
-      (rewriter ((@in @version) -> @rwspec - @out)
-        (+ a_ b_) => ^(+ a b))
-      (cell @rwspec noR)
+      (node (@rwspec (rewriter (_ -> rwspec_ - _) _*))
+        (rewriter ((@in @version) -> noR - @out)
+          (+ a_ b_) => ^(+ a b)))
       (cell @in (+ 1 2))
       (cell @out))
 
     (frame/tail
-      (cell @rwspec rulesetR)
+      (node (@rwspec (rewriter (_ -> rwspec_ - _) _*))
+        (rewriter ((@in @version) -> rulesetR - @out)
+          (+ a_ b_) => ^(+ a b)))
       (cell @in)
       (cell @out (+ 1 2)))
 

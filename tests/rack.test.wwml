@@ -2136,6 +2136,7 @@
           (feed @x @y)))
       (cell @in "Hello World")
       (feed @in @x))
+
     (frame
       (circuit (@x ⟪(cell @_ `x ⍊ x)⟫)
         (group
@@ -2147,6 +2148,7 @@
           (feed @x @y)))
       (cell @in)
       (feed @in @x))
+
     end)
 
   ;; Queue using filtered circuit
@@ -2214,7 +2216,7 @@
       (discard @bar))
     end))
 
-;; frag vs. circuit
+;; node vs. circuit
 (group
   (rack
     (frame
@@ -2299,7 +2301,7 @@
       (view (@x x_ @snd) (seen ^x ^^fst ^^snd)))
     end))
 
-;; Frag
+;; node
 (group
   (rack
     (frame
@@ -2587,40 +2589,9 @@
       (cell @a)
       (feed @a (over @x)))
 
-    end)
+    end))
 
-  ;; From docs
-  (rack
-    (frame
-      (node (@count (appearance _ count_))
-        (appearance local 0))
-      (backsys @count
-        ±n <> {n: ^(+ n 1)})
-      (sensor (view local _number)))
-
-    (frame
-      (node (@count (appearance _ count_))
-        (appearance local 1))
-      (backsys @count
-        ±n <> {n: ^(+ n 1)})
-      (sensor (view local _number) 0))
-
-    (frame
-      (node (@count (appearance _ count_))
-        (appearance local 2))
-      (backsys @count
-        ±n <> {n: ^(+ n 1)})
-      (sensor (view local _number) 1))
-
-    (frame
-      (node (@count (appearance _ count_))
-        (appearance local 3))
-      (backsys @count
-        ±n <> {n: ^(+ n 1)})
-      (sensor (view local _number) 2))))
-    ;; ...
-
-;; Frag splice
+;; node splice
 (group
   (rack
     (frame
@@ -2988,18 +2959,6 @@
 (group
   (rack
     (frame
-      (cell @spec (rulesetR))
-      (cell @n 0)
-      (rewriter (@spec - {@:n})
-        {¦ ±n} <> {n: ^(+ n 1)}))
-    (frame pattern: true
-      ⟨(cell @n 1)⟩)
-    (frame pattern: true
-      ⟨(cell @n 2)⟩))
-    ;; ...
-
-  (rack
-    (frame
       (cell @n 0)
       (rewriter ((rulesetR) - {@:n})
         {¦ ±n} <> {n: ^(+ n 1)}))
@@ -3062,6 +3021,7 @@
       (cell @counter (counter 0))
       (part (@counter @count) (counter ±count))
       (backsys @count ±n <> {n: ^(+ n 1)})))
+
   (frame
     (feed (copy @count-parent) (over @dbg))
     (cell @dbg 0)
@@ -5815,7 +5775,7 @@
 
   end)
 
-;; Make sure frag policy overloads work.
+;; Make sure node policy overloads work.
 (rack
   (frame
     (feed @a (@xs back))

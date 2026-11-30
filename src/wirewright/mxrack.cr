@@ -39,7 +39,8 @@ module Ww::MxRack
   #
   # EXPERIMENTAL: This is by no means a general three-way merge or diff, nor is it
   # expected to handle all edge cases properly. Use with care. The algorithm can be
-  # considered "fuzzy" in the sense that its heuristic may misinterpret things.
+  # considered "fuzzy" in the sense that its heuristics may misinterpret things
+  # and be stricter than expected (preferring *remote* over merging with *local*).
   def merge3?(reference : Term, local : Term, remote : Term) : Term?
     # Fast paths.
     return remote if local == reference

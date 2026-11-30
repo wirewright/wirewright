@@ -1101,3 +1101,34 @@
         (appearance local))
       (backsys {@:in, @:out}
         {¦ ±in -out_ } <> {(in): (), out: (c ^(+ in 1))}))))
+
+;; From node docs
+(rack
+  (frame
+    (node (@count (appearance _ count_))
+      (appearance local 0))
+    (backsys @count
+      ±n <> {n: ^(+ n 1)})
+    (sensor (view local _number)))
+
+  (frame
+    (node (@count (appearance _ count_))
+      (appearance local 1))
+    (backsys @count
+      ±n <> {n: ^(+ n 1)})
+    (sensor (view local _number) 0))
+
+  (frame
+    (node (@count (appearance _ count_))
+      (appearance local 2))
+    (backsys @count
+      ±n <> {n: ^(+ n 1)})
+    (sensor (view local _number) 1))
+
+  (frame
+    (node (@count (appearance _ count_))
+      (appearance local 3))
+    (backsys @count
+      ±n <> {n: ^(+ n 1)})
+    (sensor (view local _number) 2))))
+  ;; ...

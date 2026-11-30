@@ -112,7 +112,7 @@
     (supervisor (@xs @x (key_ _) - @pool)
       (cell @state 0)
       (backsys
-        ;; Make sure we have read-only access to the item.
+        ;; Make sure we have bidi access to the item.
         {¦ x: (_ ±n)} <> {n: ^(+ n 1)}
         ;; Make sure we can modify internal state.
         {¦ ±state} <> {state: ^(+ state 1)}))

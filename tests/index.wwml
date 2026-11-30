@@ -45,23 +45,23 @@ uiR: {codex: "../runtime/codices/uiR.codex.wwml"}
 
 (test "rack.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-essential))
+  tags: (d7 delta7 rack rack-future rack-essential))
 
 (test "rack/part.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-part))
+  tags: (d7 delta7 rack rack-future rack-part))
 
 (test "rack/form.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-form))
+  tags: (d7 delta7 rack rack-future rack-form))
 
 (test "rack/assembler.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-assembler))
+  tags: (d7 delta7 rack rack-future rack-assembler))
 
 (test "rack/rewriter.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-rewriter))
+  tags: (d7 delta7 rack rack-future rack-rewriter))
 
 (test "rack/tspace.test.wwml"
   color: (oklch 0.7 0.1 violet)
@@ -69,7 +69,7 @@ uiR: {codex: "../runtime/codices/uiR.codex.wwml"}
 
 (test "rack/supervisor.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-supervisor))
+  tags: (d7 delta7 rack rack-future rack-supervisor))
 
 (test "rack/fs.test.wwml"
   color: (oklch 0.7 0.1 violet)
@@ -89,19 +89,19 @@ uiR: {codex: "../runtime/codices/uiR.codex.wwml"}
 
 (test "rack/guides/guide0.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-guides))
+  tags: (d7 delta7 rack rack-future rack-guides))
 
 (test "rack/guides/guide1.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-guides))
+  tags: (d7 delta7 rack rack-future rack-guides))
 
 (test "rack/guides/guide2.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-guides))
+  tags: (d7 delta7 rack rack-future rack-guides))
 
 (test "rack/guides/guide3.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-guides))
+  tags: (d7 delta7 rack rack-future rack-guides))
 
 (test "editR.test.wwml"
   color: (oklch 0.7 0.1 indigo)

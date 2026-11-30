@@ -186,7 +186,7 @@ module ::Ww::Rack::Timekeeper
 
           deadline = deadline_ns.nanoseconds
 
-          # If epoch does not match, we re-seed the timer node with `now`.
+          # If epoch does not match, go back to the "resting" state.
           unless epoch == EPOCH.hash
             next D7.patch(node, {2, nil})
           end

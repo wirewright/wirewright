@@ -2808,6 +2808,14 @@ class BlockingSignal
   end
 end
 
+class Sync::Mutex
+  def inspect(io)
+    io << "#<Sync::Mutex:0x"
+    object_id.to_s(io, base: 16)
+    io << " ...>"
+  end
+end
+
 class BlockingSlot(T)
   defrecord Empty
   defrecord Nonempty(T), object : T
