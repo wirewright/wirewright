@@ -1929,7 +1929,7 @@ module Ww::M1
     # by hand (e.g. by staging). The search here is really just a gesture of
     # last resort: us really wanting the client to get *some* result even if there
     # are conflicts.
-    private def backmap?(agents : Indexable(Agent), disabled : Pf::USet32, matchee : Term) : Term::Rep?
+    def backmap?(agents : Indexable(Agent), disabled : Pf::USet32, matchee : Term) : Term::Rep?
       result = backmap(agents, disabled, matchee)
       if result.is_a?(Term::Rep)
         return result # ok

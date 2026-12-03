@@ -524,10 +524,15 @@
     (backsys @r ±n <> {n: ^(* n 2)})
     (feed @l @bin)
     (discard @bin)
-    (cell @x (foo (+ 1 2) 3))
-    (cell @bin))
+    (cell @bin)
+    (cell @x (foo (+ 1 2) 3)))
 
-  end)
+  (frame/tail
+    (cell @x (foo (+ 1 2) 6)))
+
+  (frame/tail
+    (cell @x (foo (+ 1 2) 12))))
+  ;; ...
 
 ;; Conflict if root is modified
 (group
@@ -608,33 +613,6 @@
   (frame/tail (cell @root y_number))
 
   end)
-
-;; Integration with tspace, manipulator node
-(rack
-  (frame
-    (cell @expr (+ 1 2))
-    (part (@expr @x) (+ x_ _))
-    (backsys @x  ±n <> {n: ^(+ n 1)})
-    (manipulator (@x -> (appearance _ `x) (appearance _ x_))
-      (appearance local))
-    (sensor (view local x_)))
-
-  (frame pattern: true
-    ⟨& (cell @expr (+ 1 2))
-       (sensor _ 1)⟩)
-
-  (frame pattern: true
-    ⟨& (cell @expr (+ 2 2))
-       (sensor _ 1)⟩)
-
-  (frame pattern: true
-    ⟨& (cell @expr (+ 3 2))
-       (sensor _ 2)⟩)
-
-  (frame pattern: true
-    ⟨& (cell @expr (+ 4 2))
-       (sensor _ 3)⟩))
-  ;; ...
 
 ;; Different exclusive parts on the same edge
 (rack

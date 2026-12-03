@@ -1,6 +1,24 @@
 require "./src/wirewright"
 require "benchmark"
 
+# txns = [] of Q::Txn
+
+# txns << Q.txn(
+#   Q.replace(1u32, Term.of(:+, 1, 2)),
+#   Q.replace(1u32, Term.of(:*, 3, 4)),
+#   Q.replace(2u32, Term.of(:/, 5, 6)),
+# )
+
+# txns << Q.txn(
+#   Q.replace(1u32, Term.of(:+, 1, 3)),
+#   Q.replace(1u32, Term.of(:*, 10, 20)),
+#   Q.replace(2u32, Term.of(:/, 100, 200)),
+# )
+
+# pp! Q.flatten(txns)
+
+# {% skip_file %}
+
 # TODO: add test:
 #   (cell (space @data) {x: 100, y: 200})
 #   (part (@data @x) {¦ ±x})
@@ -172,29 +190,7 @@ require "benchmark"
 #   (cell @count 0))
 
 # - Try running all rack tests we can, fix bugs
-#     rack-future failures: 36 35 30 19 11 10 9
-#
-# - There's a critical failure in the implementation of `part`. I've failed
-#   to capture the "tree" nature of parts. Instead, parts are currently independent
-#   "strands" or "paths" that propose competing modifications to the same root. This
-#   causes either an unspecified modification to win (if the same node, e.g. backsys,
-#   proposed both modifications), or it causes conflicts (if different nodes proposed
-#   the values). This shouldn't happen. Parts ultimately form trees. Parent nodes
-#   must be aware of all of their children, and "merge" their proposed changes up, and
-#   ultimately the root must "absorb" changes from all of its children. There is currently
-#   no way to fix this blunder of mine easily.
-#      However, there seems to be one medium-difficulty way to solve this.
-#      Patch tables can start accepting {NodeId, M1::TraceList} keys or smth. beside
-#      NodeId keys. We can then (somehow) resolve these during/before merging.
-#      This seems to be a path worth exploring. However, I'm not sure how easy
-#      it'd be to merge things this way, and so on. Maybe better ways exist. I certainly
-#      want to avoid prepasses -- they raise many ugly ordering and patch merging
-#      questions and are ideally implemented as fixpoint rewrites of the tree, which
-#      is basically bringing in even more complexity. There must be a better way!!!
-#         ? parts replaced by something (e.g. a special kind of cell, maybe PartCell, idk,
-#           with backreference to Part?)
-#         -> then walk starting from root cells, avoiding cycles, recursively, merging
-#            through backmaps on unwind?
+#     rack-future failures: 36 35 30 19 11 10 9 | 25 20 13
 #
 # - Add tests from above
 #
@@ -222,14 +218,45 @@ require "benchmark"
 #
 # --- all of Rack complete, all examples and tests should run ---
 #
-# - (med) use finger tree with Summary instead of children : Slice(Node) in Fanout
+# - (med) use finger tree with Summary instead of children : Slice(Node) in NodeFanout
 
 seed = ML.document(<<-'WWML')
-(part (@xs @x)
-  {| xs: (x_ _*) -x: >x} <> {>x: ^x} ;; |
-  {| xs_ x} <> {(xs): ()}) ;; |
-(backsys @x ±n <> {n: ^(+ n 1)})
-(cell @xs (1 2 3))
+(part (@x @a) (+ a_ _))
+(part (@x @b) (+ b_ _))
+(part (@x @c) (+ _ c_))
+(backsys @a ±n <> {n: ^(+ n 1)})
+(backsys @b ±n <> {n: ^(+ n 2)}) ;; <<  notice the 2, so @a and @b propose diff values
+(backsys @c ±n <> {n: ^(+ n 1)})
+(cell (arena @x) (+ 1 2))
+
+;;(cell @root (1 2 3 4))
+;;(part (@root @x) ⟨±x⟩°)
+;;(discard @x)
+
+;;(cell @root {x: 100, y: 200})
+;;(part (@root @x) {¦ x_})
+;;(view (@x ±n @x) ^(+ x 1))
+
+;; (cell @input 0)
+;; (cell @output)
+;; (transfer (@input ±n @output) ^n)
+;;
+;; (cell @root
+;;   {xs: (1 2 3),
+;;    y: 4,
+;;    zs: ({a: 5, b: 6} {a: 7, b: 8}),
+;;    responses: ()})
+;; (part (@root @xs) {¦ xs_})
+;; (part (@root @y) {¦ y_})
+;; (part (@root @zs) {¦ zs_})
+;; (part (@root @responses) {¦ responses_})
+;; (part (@xs @x) (x_ _*))
+;; (part (@zs @z) (z_ _*))
+;; (part (@z @a) {¦ a_})
+;; (part (@z @b) {¦ b_})
+;; (backsys {@:x @:y @:a @:b @:responses}
+;;   {¦ ±x ±y ±a ±b responses: (_* `back)}
+;;     <> {(x): (), back: {^:x ^:y ^:a ^:b}})
 WWML
 
 signal = BlockingSignal.new

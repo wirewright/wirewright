@@ -1132,3 +1132,30 @@
       ±n <> {n: ^(+ n 1)})
     (sensor (view local _number) 2))))
   ;; ...
+
+;; part integration with tspace, manipulator node
+(rack
+  (frame
+    (cell @expr (+ 1 2))
+    (part (@expr @x) (+ x_ _))
+    (backsys @x  ±n <> {n: ^(+ n 1)})
+    (manipulator (@x -> (appearance _ `x) (appearance _ x_))
+      (appearance local))
+    (sensor (view local x_)))
+
+  (frame pattern: true
+    ⟨& (cell @expr (+ 1 2))
+       (sensor _ 1)⟩)
+
+  (frame pattern: true
+    ⟨& (cell @expr (+ 2 2))
+       (sensor _ 1)⟩)
+
+  (frame pattern: true
+    ⟨& (cell @expr (+ 3 2))
+       (sensor _ 2)⟩)
+
+  (frame pattern: true
+    ⟨& (cell @expr (+ 4 2))
+       (sensor _ 3)⟩))
+  ;; ...
