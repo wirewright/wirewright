@@ -20,34 +20,55 @@
 
 (rack
   (frame
+    (cell @x 100)
+    (feed @x @xf)
+    (form @xf (outlet @x))
+    (reading @xf))
+
+  (frame
+    (cell @x)
+    (feed @x @xf)
+    (form @xf (outlet @x 100))
+    (reading @xf))
+
+  (frame
+    (cell @x)
+    (feed @x @xf)
+    (form @xf (outlet @x 100))
+    (reading @xf 100))
+
+  end)
+
+(rack
+  (frame
     (part (@form @x) (x_ _ _))
     (part (@form @y) (y_ _))
     (part (@form @z) (z_))
     (discard @x)
     (delay 1 (discard @y))
     (delay 2 (discard @z))
-    (form @form
+    (form (@form)
       (group
         (outlet @a 100)
         (outlet @b 200))
       (outlet @c 300)))
 
   (frame/tail
-    (form @form
+    (form (@form)
       (group
         (outlet @a)
         (outlet @b 200))
       (outlet @c 300)))
 
   (frame/tail
-    (form @form
+    (form (@form)
       (group
         (outlet @a)
         (outlet @b))
       (outlet @c 300)))
 
   (frame/tail
-    (form @form
+    (form (@form)
       (group
         (outlet @a)
         (outlet @b))
@@ -353,7 +374,7 @@
 
 (rack
   (frame
-    (form ((invalid-policy @xf))
+    (form (invalid-policy (@xf))
       (cell @x 0)
       (cell @y)
       (feed @x @y)))
@@ -793,13 +814,13 @@
   (frame
     (backsys @xf ((±n _)) <> {n: ^(+ n 1)})
     (backsys @xf ((_ ±m)) <> {m: ^(+ m 1)})
-    (form ((space @xf)) (outlet @x (100 200))))
+    (form (space (@xf)) (outlet @x (100 200))))
 
   (frame/tail
-    (form ((space @xf)) (outlet @x (101 201))))
+    (form (space (@xf)) (outlet @x (101 201))))
 
   (frame/tail
-    (form ((space @xf)) (outlet @x (102 202)))))
+    (form (space (@xf)) (outlet @x (102 202)))))
   ;; ...
 
 (rack
@@ -1260,6 +1281,27 @@
       (part (@xs @x) (x_ _*))
       (reading @x 1))
 
+    end)
+
+  (rack
+    (frame
+      (form (space @xf)
+        (field @x 100)
+        (field @y 200))
+      (part (@xf @x) {¦ ±x})
+      (part (@xf @y) {¦ ±y})
+      (discard @x)
+      (discard @y))
+
+    (frame
+      (form (space @xf)
+        (field @x)
+        (field @y))
+      (part (@xf @x) {¦ ±x})
+      (part (@xf @y) {¦ ±y})
+      (discard @x)
+      (discard @y))
+
     end))
 
 ;; Fields and outlets must pass through circuits on their way to an enclosing form.
@@ -1274,3 +1316,183 @@
     (reading @xf 100))
 
   end)
+
+;; Interop with changes (sync)
+(rack
+  (frame
+    (form @xf
+      (field @x 100)
+      (field @y 200))
+    (changes (sync @xf limit: 3))
+    (backsys @xf
+      {¦ ±x} <> {x: ^(+ x 1)}
+      {¦ ±y} <> {y: ^(- y 1)}))
+
+  (frame
+    (form @xf
+      (field @x 101)
+      (field @y 199))
+    (changes (sync @xf limit: 3)
+      (txn (assoc (x) 101) (assoc (y) 199)))
+    (backsys @xf
+      {¦ ±x} <> {x: ^(+ x 1)}
+      {¦ ±y} <> {y: ^(- y 1)}))
+
+  end)
+
+(rack
+  (frame
+    (form @xf
+      (field @x 100)
+      (field @y 200))
+    (node (@change (changes _ change_ _*))
+      (changes (sync @xf limit: 3)))
+    (backsys @xf
+      {¦ ±x} <> {x: ^(+ x 1)}
+      {¦ ±y} <> {y: ^(- y 1)})
+    (discard @change))
+
+  (frame
+    (form @xf
+      (field @x 101)
+      (field @y 199))
+    (node (@change (changes _ change_ _*))
+      (changes (sync @xf limit: 3)
+        (txn (assoc (x) 101) (assoc (y) 199))))
+    (backsys @xf
+      {¦ ±x} <> {x: ^(+ x 1)}
+      {¦ ±y} <> {y: ^(- y 1)})
+    (discard @change))
+
+  (frame
+    (form @xf
+      (field @x 101)
+      (field @y 199))
+    (node (@change (changes _ change_ _*))
+      (changes (sync @xf limit: 3)))
+    (backsys @xf
+      {¦ ±x} <> {x: ^(+ x 1)}
+      {¦ ±y} <> {y: ^(- y 1)})
+    (discard @change))
+
+  (frame
+    (form @xf
+      (field @x 102)
+      (field @y 198))
+    (node (@change (changes _ change_ _*))
+      (changes (sync @xf limit: 3)
+        (txn (assoc (x) 102) (assoc (y) 198))))
+    (backsys @xf
+      {¦ ±x} <> {x: ^(+ x 1)}
+      {¦ ±y} <> {y: ^(- y 1)})
+    (discard @change)))
+  ;; ...
+
+(rack
+  (frame
+    (form @xf
+      (outlet @x)
+      (outlet @y)
+      (outlet @z))
+    (cell @xs (1 2 3))
+    (feed (@xs back) (@xf front))) ;; clogs
+
+  end)
+
+(rack
+  (frame
+    (form @xf
+      (outlet @x)
+      (outlet @y)
+      (outlet @z))
+    (cell @xs (1 2 3))
+    (feed (@xs back) (@xf back)))
+
+  (frame
+    (form @xf
+      (outlet @x 3)
+      (outlet @y)
+      (outlet @z))
+    (cell @xs (1 2))
+    (feed (@xs back) (@xf back)))
+
+  (frame
+    (form @xf
+      (outlet @x 3)
+      (outlet @y 2)
+      (outlet @z))
+    (cell @xs (1))
+    (feed (@xs back) (@xf back)))
+
+  (frame
+    (form @xf
+      (outlet @x 3)
+      (outlet @y 2)
+      (outlet @z 1))
+    (cell @xs ())
+    (feed (@xs back) (@xf back)))
+
+  end)
+
+(rack
+  (frame
+    (form @xf
+      (group
+        (outlet @x)
+        (outlet (readonly (space @y))))
+      (outlet @z))
+
+    (cell @xs (1 2 3))
+    (feed (@xs front) (@xf back)))
+
+  end)
+
+(rack
+  (frame
+    (form @xf
+      (outlet @x 100)
+      (outlet @y 200)
+      (outlet @z 300)
+      (field @foo 100)
+      (field @bar 200))
+    (reading @xf)
+    (backsys @xf
+      [±n _ _] <> {n: ^(+ n 1)}
+      [_ m_ _] <> {(m): ()}
+      [_ `m _] <> {m: 200}
+      {¦ ±foo} <> {foo: ^(+ foo 1)}
+      {¦ bar_} <> {(bar): ()}
+      (±n _* ⍊ -bar_) <> {bar: ^n}))
+
+  (frame
+    (form @xf
+      (outlet @x 101)
+      (outlet @y)
+      (outlet @z 300)
+      (field @foo 101)
+      (field @bar))
+    (reading @xf (100 200 300 foo: 100 bar: 200))
+    (backsys @xf
+      [±n _ _] <> {n: ^(+ n 1)}
+      [_ m_ _] <> {(m): ()}
+      [_ `m _] <> {m: 200}
+      {¦ ±foo} <> {foo: ^(+ foo 1)}
+      {¦ bar_} <> {(bar): ()}
+      (±n _* ⍊ -bar_) <> {bar: ^n}))
+
+  (frame
+    (form @xf
+      (outlet @x 101)
+      (outlet @y 200)
+      (outlet @z 300)
+      (field @foo 101)
+      (field @bar 101))
+    (reading @xf (100 200 300 foo: 100 bar: 200))
+    (backsys @xf
+      [±n _ _] <> {n: ^(+ n 1)}
+      [_ m_ _] <> {(m): ()}
+      [_ `m _] <> {m: 200}
+      {¦ ±foo} <> {foo: ^(+ foo 1)}
+      {¦ bar_} <> {(bar): ()}
+      (±n _* ⍊ -bar_) <> {bar: ^n})))
+  ;; ...

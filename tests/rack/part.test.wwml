@@ -174,53 +174,84 @@
 
   end)
 
-;; Feedback loop is a noop
+;; Basic loop
 (rack
   (frame
-    (cell @top (foo 0))
     (part (@top @a) (_ a_))
     (part (@a @b) b_)
     (part (@b @a) a_)
-    (backsys @b ±n <> {n: ^(+ n 1)}))
+    (backsys @b ±n <> {n: ^(+ n 1)})
+    (cell @top (foo 0)))
 
-  end)
+  ;; cyclic path:  @b -> @a -> @b
+  ;; ok path:      @b -> @a -> @top
+  (frame/tail
+    (cell @top (foo 1))))
+  ;; ...
 
-;; Loop with branch is a noop
+;; Loop with branch
 ;;
 ;;            +-----+
 ;;            v     |
 ;;   @top -> @a -> @b -> @c
-;;
+;;  <----------------------
+;;      this straight path contains no cycles
 (rack
   (frame
-    (cell @top (foo 0))
     (part (@top @a) (_ a_))
     (part (@a @b) b_)
     (part (@b @a) a_)
     (part (@b @c) c_)
-    (backsys @c ±n <> {n: ^(+ n 1)}))
+    (backsys @c ±n <> {n: ^(+ n 1)})
+    (cell @top (foo 0)))
 
-  end)
+  (frame/tail
+    (cell @top (foo 1)))
 
-;; Loop with branches is a noop
+  (frame/tail
+    (cell @top (foo 2))))
+  ;; ...
+
+(rack
+  (frame
+    (part (@top @a) (_ a_))
+    (part (@a @x) (x_ _))
+    (part (@a @y) (_ y_))
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (backsys @y ±n <> {n: ^(+ n 1)})
+    (cell @top (foo (1 2))))
+
+  (frame/tail
+    (cell @top (foo (2 3))))
+
+  (frame/tail
+    (cell @top (foo (3 4)))))
+
+;; Loop with branches
 ;;
 ;;            +-----+
 ;;            v     |
 ;;   @top -> @a -> @b -> @x
 ;;                  \
 ;;                   +-> @y
+;;
 (rack
   (frame
-    (cell @top (foo (1 2)))
     (part (@top @a) (_ a_))
     (part (@a @b) b_)
     (part (@b @a) a_)
     (part (@b @x) (x_ _))
     (part (@b @y) (_ y_))
     (backsys @x ±n <> {n: ^(+ n 1)})
-    (backsys @y ±n <> {n: ^(+ n 1)}))
+    (backsys @y ±n <> {n: ^(+ n 1)})
+    (cell @top (foo (1 2))))
 
-  end)
+  (frame/tail
+    (cell @top (foo (2 3))))
+
+  (frame/tail
+    (cell @top (foo (3 4)))))
+  ;; ...
 
 ;; Legacy: Dyn mismatch manipulate
 (rack
@@ -864,3 +895,104 @@
     (frame/tail
       (cell @xs (1 (4) 3)))))
     ;; ...
+
+(rack
+  (frame
+    (cell (space @data) {x: 100, y: 200})
+    (part (@data @x) {¦ ±x})
+    (backsys @data {¦ ±y} <> {y: ^(* y 2)})
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (changes (async @data limit: 3))
+    (changes (async @x limit: 3)))
+
+  (frame
+    (cell (space @data) {x: 101, y: 400})
+    (part (@data @x) {¦ ±x})
+    (backsys @data {¦ ±y} <> {y: ^(* y 2)})
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (changes (async @data limit: 3)
+      (assoc (y) 400))
+    (changes (async @x limit: 3)
+      (set 101)))
+
+  (frame
+    (cell (space @data) {x: 102, y: 800})
+    (part (@data @x) {¦ ±x})
+    (backsys @data {¦ ±y} <> {y: ^(* y 2)})
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (changes (async @data limit: 3)
+      (assoc (y) 400)
+      (assoc (y) 800))
+    (changes (async @x limit: 3)
+      (set 101)
+      (set 102)))
+
+  (frame
+    (cell (space @data) {x: 103, y: 1600})
+    (part (@data @x) {¦ ±x})
+    (backsys @data {¦ ±y} <> {y: ^(* y 2)})
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (changes (async @data limit: 3)
+      (assoc (y) 400)
+      (assoc (y) 800)
+      (assoc (y) 1600))
+    (changes (async @x limit: 3)
+      (set 101)
+      (set 102)
+      (set 103)))
+
+  (frame
+    (cell (space @data) {x: 104, y: 3200})
+    (part (@data @x) {¦ ±x})
+    (backsys @data {¦ ±y} <> {y: ^(* y 2)})
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (changes (async @data limit: 3)
+      (assoc (y) 800)
+      (assoc (y) 1600)
+      (assoc (y) 3200))
+    (changes (async @x limit: 3)
+      (set 102)
+      (set 103)
+      (set 104))))
+  ;; ...
+
+(rack
+  (frame
+    (part (@workspace @people) {¦ people_})
+    (part (@people @jane) ⟨jane←{¦ name: "Jane"}⟩)
+    (part (@people @busy) ⟨{¦ -busy_}⟩°)
+    (part (@jane @age) {¦ ±age})
+
+    (backsys @jane {¦ busy_} <> {(busy): ()})
+    (backsys @age ±n <> {n: ^(+ n 1)})
+    (backsys {¦ -busy_} <> {busy: true})
+
+    (cell (space @workspace)
+      {people:
+        ({name: "Jane", age: 25}
+         {name: "John", age: 30}
+         {name: "Barbara", age: 35})}))
+
+  (frame/tail
+    (cell (space @workspace)
+      {people:
+        ({name: "Jane", age: 26, busy: true}
+         {name: "John", age: 30, busy: true}
+         {name: "Barbara", age: 35, busy: true})}))
+
+  (frame/tail
+    (cell (space @workspace)
+      {people:
+        ({name: "Jane", age: 27}
+         {name: "John", age: 30, busy: true}
+         {name: "Barbara", age: 35, busy: true})}))
+
+  (frame/tail
+    (cell (space @workspace)
+      {people:
+        ({name: "Jane", age: 28, busy: true}
+         {name: "John", age: 30, busy: true}
+         {name: "Barbara", age: 35, busy: true})})))
+  ;; ...
+
+;; TODO: the same test as above with `changes` on all edges

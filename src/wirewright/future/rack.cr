@@ -1862,7 +1862,7 @@ module Rack
       case node
       when Outlet::Empty
         key = Term.of(ordptr.value)
-        ordptr.value += 1
+        # ordptr.value += 1
         fn.call(OutletEntry.new(addr, node.original, key, nil, node.readonly?))
       when Outlet::Occupied
         key = Term.of(ordptr.value)
@@ -1941,7 +1941,6 @@ module Rack
     end
 
     def self.schedule?(entries : Indexable(Form::Entry), view0 : Term, view1 : Term) : NodeAddrRouter(Term?)?
-      # Figure out what changed.
       return unless changes = Term.diff?(view0, view1, depth_limit: 1u32)
 
       schedule = NodeAddrRouter::Builder(Term?).new
@@ -1950,38 +1949,46 @@ module Rack
       changes.each do |action|
         assert action.prefix.empty?
 
-        next unless entry_index = entries.index { |entry| entry.key == Term.of(action.key) }
-        entry = entries[entry_index]
-
-        pass do
-          next unless action.is_a?(Term::Diff::InsertItem)
-          next unless entry.is_a?(Form::OutletEntry) && entry.value
-
-          needle = nil
-
-          (0...entry_index).reverse_each do |candidate_index|
-            candidate = entries[candidate_index]
-            break unless candidate.is_a?(Form::OutletEntry)
-            break unless candidate.value.nil? # we want an empty outlet
-            next if candidate.readonly        # we want a writable one
-
-            needle = candidate
-            break
-          end
-
-          if needle.nil?
-            accepted = false
-            next
-          end
-
-          entry = needle
-        end
-        break unless accepted
-
-        if entry.readonly
+        if action.is_a?(Term::Diff::InsertItem)
           accepted = false
           break
         end
+
+        entry = entries.find do |entry|
+          next unless entry.key == Term.of(action.key)
+
+          # Ignore outlet entries without a value.
+          entry.is_a?(FieldEntry) || !entry.value.nil?
+        end
+        next if entry.nil? || entry.readonly
+
+        # next unless entry_index = entries.index { |entry| entry.key == Term.of(action.key) }
+        # entry = entries[entry_index]
+
+        # pass do
+        #   next unless action.is_a?(Term::Diff::InsertItem)
+        #   next unless entry.is_a?(Form::OutletEntry) && entry.value
+
+        #   needle = nil
+
+        #   (0...entry_index).reverse_each do |candidate_index|
+        #     candidate = entries[candidate_index]
+        #     break unless candidate.is_a?(Form::OutletEntry)
+        #     break unless candidate.value.nil? # we want an empty outlet
+        #     next if candidate.readonly        # we want a writable one
+
+        #     needle = candidate
+        #     break
+        #   end
+
+        #   if needle.nil?
+        #     accepted = false
+        #     next
+        #   end
+
+        #   entry = needle
+        # end
+        # break unless accepted
 
         case action
         in Term::Diff::WithItem, Term::Diff::InsertItem
@@ -4548,12 +4555,18 @@ module Rack
             uniform = true
           end
 
-          matchpi %{(_symbol @_)} do
+          # Validate policy. If it is invalid, abort processing the `form`.
+          matchpiT %{(policyQ_symbol @_)} do
+            next if merge_policy?(policyQ).nil?
+
             target = spec
           end
 
-          matchpi %{(policy_symbol (@edge_))} do
-            target = Term.of(policy, edge)
+          # Ditto.
+          matchpiT %{(policyQ_symbol (@edge_))} do
+            next if merge_policy?(policyQ).nil?
+
+            target = Term.of(policyQ, edge)
             uniform = true
           end
 
@@ -4575,6 +4588,10 @@ module Rack
           form_defn = Term.of(:cell, target, outlet.value)
 
           fold = ->(mix : Term) do
+            if outlet.readonly
+              return original
+            end
+
             Term.case(mix) do
               # Clear outlet.
               matchpi %{(cell _)} do
@@ -4603,6 +4620,8 @@ module Rack
                 schedule = NodeAddrRouter::Builder(Term?).new
                 # Clear all entries.
                 form_entries.each do |entry|
+                  next if entry.readonly
+
                   schedule[entry.addr] = nil
                 end
 
@@ -5263,11 +5282,11 @@ module Rack
 
       getter upstream : Occupied
       getter changes : Slice(NodeRef(Changes))
-      getter part_addr : NodeAddr
+      getter addr : NodeAddr
       getter capture : Term
       getter matches : M1::EnvTraceList
 
-      def initialize(@upstream, @changes, @part_addr, @capture, @matches)
+      def initialize(@upstream, @changes, @addr, @capture, @matches)
       end
 
       def value? : Term?
@@ -5280,11 +5299,11 @@ module Rack
       getter upstream : Occupied
       getter changes : Slice(NodeRef(Changes))
       getter value : Term
-      getter part_addr : NodeAddr
+      getter addr : NodeAddr
       getter capture : Term
       getter matches : M1::EnvTraceList
 
-      def initialize(@upstream, @changes, @part_addr, @capture, @matches, @value)
+      def initialize(@upstream, @changes, @addr, @capture, @matches, @value)
       end
 
       def value? : Term?
@@ -5297,10 +5316,10 @@ module Rack
 
       getter upstream : Occupied
       getter changes : Slice(NodeRef(Changes))
-      getter part_addr : NodeAddr
+      getter addr : NodeAddr
       getter node : ::Rack::Part::Backsys
 
-      def initialize(@upstream, @changes, @part_addr, @node)
+      def initialize(@upstream, @changes, @addr, @node)
       end
 
       def value? : Term?
@@ -5312,11 +5331,11 @@ module Rack
 
       getter upstream : Occupied
       getter changes : Slice(NodeRef(Changes))
-      getter part_addr : NodeAddr
+      getter addr : NodeAddr
       getter node : ::Rack::Part::Backsys
       getter value : Term
 
-      def initialize(@upstream, @changes, @part_addr, @node, @value)
+      def initialize(@upstream, @changes, @addr, @node, @value)
       end
 
       def value? : Term?
@@ -5743,7 +5762,6 @@ module Rack
         when Cell::Occupied, Outlet::Occupied, Field::Occupied
           places << Place::OccupiedCell.new(member.addr, node.original, node.value, changes)
         when Part::Backmap, Part::Backsys
-          next unless seen.add?(member.addr) # cycle
           # (Re-wrap it in NodeRef with a more specific type.)
           next unless place = part_place?(NodeRef.new(member.addr, node), changes, seen)
           places << place
@@ -5784,6 +5802,7 @@ module Rack
     end
 
     private def part_place?(ref : NodeRef(Part::Backmap), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
+      return unless seen.add?(ref.addr)
       return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
 
       env_trace_lists = M1.matches_and_traces(Term[], ref.node.pattern, upstream.value)
@@ -5826,6 +5845,7 @@ module Rack
     end
 
     private def part_place?(ref : NodeRef(Part::Backsys), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
+      return unless seen.add?(ref.addr)
       return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
 
       query = Term.of(Term[].with(ref.node.whole, upstream.value))
@@ -8363,40 +8383,41 @@ module Rack
 
   defrecord MergeCommit, txn_ids : Pf::USet32, term : Term
 
-  private def part_graph(graph : Hash, ceil : Array, place : Place::Part)
+  private def part_graph(graph : Hash, roots : Array, place : Place::Part)
     case up = place.upstream
     in Place::OccupiedPart
-      root = part_graph(graph, ceil, up)
-      adjacent = graph.put_if_absent(up) { [] of Place::Part }
+      src = part_graph(graph, roots, up)
+      adjacent = graph.put_if_absent(up.addr) { [] of Place::Part }
       adjacent << place
-      root
+      src
     in Place::OccupiedCell
-      ceil << place
+      # FIXME: Us joining on .addr looks really edgy here...
+      unless roots.any? { |part| part.addr == place.addr }
+        roots << place
+      end
       up
     end
   end
 
   private def part_graph(mutations : Enumerable(PartMutation))
-    ceil = [] of Place::Part
+    roots = [] of Place::Part
+    graph = {} of NodeAddr => Array(Place::Part)
 
-    graph = {} of Place::OccupiedPart => Array(Place::Part)
-    graph.compare_by_identity
-
-    root = nil
+    src = nil
     mutations.each do |mutation|
       leaf = mutation.leaf_part
 
-      proposed_root = part_graph(graph, ceil, leaf)
-      if root.nil?
-        root = proposed_root
+      proposed_src = part_graph(graph, roots, leaf)
+      if src.nil?
+        src = proposed_src
         next
       end
 
       # Throw in a sanity check just to be sure.
-      assert root.cell_addr == proposed_root.cell_addr
+      assert src.cell_addr == proposed_src.cell_addr
     end
 
-    {graph, ceil, root || raise ArgumentError.new}
+    {graph, roots, src || raise ArgumentError.new}
   end
 
   defrecord AbsorbBackmap, matches : M1::EnvTraceList, backspec : Term::Dict
@@ -8404,13 +8425,13 @@ module Rack
   private def absorb_backspec(capture : Term, rep : Term::Rep) : Term::Dict
     # Having an empty rep should remove `1`:
     #
-    #   (cell @root (+ 1 2))
-    #   (part (@root @a) (+ a_ _))
+    #   (cell @src (+ 1 2))
+    #   (part (@src @a) (+ a_ _))
     #   (discard @a)
     #
     # like so:
     #
-    #   (cell @root (+ 2))
+    #   (cell @src (+ 2))
     unless goal = rep.single?
       verbatim = Term::Dict.build do |commit|
         commit << :"^verbatim"
@@ -8461,7 +8482,7 @@ module Rack
   end
 
   private def absorb_parts(graph : Hash, proposals : Hash, part : Place::EmptyPart) : {AbsorbBackmap?, Pf::USet32, Pf::USet32}
-    unless proposal = proposals[part]?
+    unless proposal = proposals[part.addr]?
       return nil, Pf::USet32[], Pf::USet32[]
     end
 
@@ -8496,14 +8517,12 @@ module Rack
       end
 
       assert txns_accepted.empty?
-      assert txns_declined.empty?
-      return rep, Pf::USet32[txn_id], Pf::USet32[]
+      return rep, Pf::USet32[txn_id], txns_declined
     end
 
     if agents.empty?
       assert txns_accepted.empty?
-      assert txns_declined.empty?
-      return nil, Pf::USet32[], Pf::USet32[]
+      return nil, Pf::USet32[], txns_declined
     end
 
     agents_disabled = Pf::USet32[]
@@ -8530,14 +8549,14 @@ module Rack
   end
 
   private def absorb_parts(graph : Hash, proposals : Hash, part : Place::OccupiedPart) : {AbsorbBackmap?, Pf::USet32, Pf::USet32}
-    rep, accepted, declined = absorb_parts(graph, proposals, part.value, proposals[part]?, graph[part]?)
+    rep, accepted, declined = absorb_parts(graph, proposals, part.value, proposals[part.addr]?, graph[part.addr]?)
     {rep ? absorb_backmap(part, rep) : nil, accepted, declined}
   end
 
-  private def absorb_parts(graph : Hash, proposals : Hash, root : Place::Occupied, children : Array(Place::Part)) : {Term::Rep, Pf::USet32}
+  private def absorb_parts(graph : Hash, proposals : Hash, src : Place::Occupied, children : Array(Place::Part)) : {Term::Rep, Pf::USet32}
     proposal = nil
-    rep, _, declined = absorb_parts(graph, proposals, root.value, proposal, children)
-    {rep || Term.rep(root.value), declined}
+    rep, _, declined = absorb_parts(graph, proposals, src.value, proposal, children)
+    {rep || Term.rep(src.value), declined}
   end
 
   # Lowers `Mutation`s to `ReplaceMutation`. The result is a *merge table*, which
@@ -8567,30 +8586,28 @@ module Rack
       if parts.present?
         # Collect proposals.
         # FIXME: can one part have more than one replacement?
-        proposals = {} of Place::Part => {Term::Rep, UInt32}
-        proposals.compare_by_identity
+        proposals = {} of NodeAddr => {Term::Rep, UInt32}
         parts.zip(part_txn_ids) do |mutation, txn_id|
-          assert proposals.put?(mutation.leaf_part, {mutation.rep, txn_id})
+          assert proposals.put?(mutation.leaf_part.addr, {mutation.rep, txn_id})
         end
 
         # Remember that we need to convert part mutations to replace mutations. Parts
         # are currently in "inverted" form. For example:
         #
-        #  p  [ part - grandpart - great-grandpart - root (node_id)
+        #  p  [ part - grandpart - great-grandpart - src (node_id)
         #  a  [ part - grandpart /                 /
         #  r  [ part /                            /
         #  t  [ part - grandpart - great-grandpart
         #  s
         #
-        # Each part stores its upstream part and so forth, up to root. We need to
-        # "invert" this structure so that we start at root and the root has children,
+        # Each part stores its upstream part and so forth, up to source. We need to
+        # "invert" this structure so that we start at source and the source has children,
         # the children have children and so on. This way, we'd be able to backmap
         # things properly.
-        graph, ceil, root = part_graph(parts)
-
-        rep, declined = absorb_parts(graph, proposals, root, ceil)
+        graph, roots, src = part_graph(parts)
+        rep, declined = absorb_parts(graph, proposals, src, roots)
         txns_declined += declined
-        replace_mutation = root.replace(rep)
+        replace_mutation = src.replace(rep)
         merge_commits = mergetab.put_if_absent(addr) { [] of MergeCommit }
         merge_commits << MergeCommit.new(part_txn_id_set, replace_mutation.term)
       end
@@ -8749,6 +8766,23 @@ module Rack
     survivors.sort_by! { |commit, _| commit.term }
 
     CompositeMergeCommit.new(survivors)
+  end
+
+  def commits2mergetab(commits : CommitTable) : MergeTable
+    mergetab = {} of NodeAddr => Array(MergeCommit)
+
+    commits.each do |addr, bucket|
+      bucket.each do |commit|
+        case mutation = commit.mutation
+        in ReplaceMutation
+          merge_commits = mergetab.put_if_absent(addr) { [] of MergeCommit }
+          merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.term)
+        in PartMutation
+        end
+      end
+    end
+
+    mergetab
   end
 
   def merge(hg : Hypergraph, txns : Indexable(Txn)) : ReplacementTable

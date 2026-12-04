@@ -417,3 +417,44 @@
          (%unquote (module {:@choice} _*))))))
 
   end)
+
+(rack
+  (frame
+    (cell @tasks (1 x y 2 3 z))
+    (cell @amount 1)
+    (supervisor (@tasks @task ±n - @pool {:@amount})
+      (backsys
+        {¦ ±task ±amount} <> {task: ^(+ task amount)}))
+    (nodes @pool
+      a
+      b
+      c))
+
+  (frame pattern: true
+   (%'(cell @tasks (2 x y 3 4 z))
+     %'(cell @amount 1)
+     %'(supervisor (@tasks @task ±n - @pool {:@amount})
+         (backsys
+           {¦ ±task ±amount} <> {task: ^(+ task amount)}))
+     (nodes @pool
+       a
+       b
+       c
+       (module _*)
+       (module _*)
+       (module _*))))
+
+  (frame pattern: true
+    (%'(cell @tasks (3 x y 4 5 z))
+     %'(cell @amount 1)
+     %'(supervisor (@tasks @task ±n - @pool {:@amount})
+         (backsys
+           {¦ ±task ±amount} <> {task: ^(+ task amount)}))
+     (nodes @pool
+       a
+       b
+       c
+       (module {:@amount} _*)
+       (module {:@amount} _*)
+       (module {:@amount} _*)))))
+  ;; ...

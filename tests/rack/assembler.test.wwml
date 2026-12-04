@@ -647,3 +647,100 @@
           (d 100)))))
 
   end)
+
+(rack
+  (frame
+    (Button @x_ msg_)
+      => (component {@:x}
+           (cell @foo 100)
+           (cell @bar 200)
+           (template ^msg)
+           (group
+             (template ^a)
+             (template ^msg)
+             (template ^msg ^msg)))
+
+    (backsys @mod
+      M←(module _ rule_) <> {M: ^rule}
+      M←(rule _ _) <> {M: (module {} ^M)})
+
+    Y => 200
+    (Z a_) => (slot Y)
+
+    (node @mod
+      (module {}
+        X => 100))
+
+    (slot X)
+    (slot Y)
+    ($Z 100)
+    ($Button @foo 100))
+
+  (frame/tail
+    (node @mod
+      (module {} X => 100))
+
+    (slot X)
+    (slot Y 200)
+    (slot (Z 100) 200)
+    (slot (Button @foo 100)
+      (module {@x: @foo}
+        (cell @foo 100)
+        (cell @bar 200)
+        100
+        (group
+          (group)
+          100
+          (group 100 100)))))
+
+  (frame/tail
+    (node @mod
+      X => 100)
+
+    (slot X)
+    (slot Y 200)
+    (slot (Z 100) 200)
+    (slot (Button @foo 100)
+      (module {@x: @foo}
+        (cell @foo 100)
+        (cell @bar 200)
+        100
+        (group
+          (group)
+          100
+          (group 100 100)))))
+
+  (frame/tail
+    (node @mod
+      (module {} X => 100))
+
+    (slot X 100)
+    (slot Y 200)
+    (slot (Z 100) 200)
+    (slot (Button @foo 100)
+      (module {@x: @foo}
+        (cell @foo 100)
+        (cell @bar 200)
+        100
+        (group
+          (group)
+          100
+          (group 100 100)))))
+
+  (frame/tail
+    (node @mod
+      X => 100)
+
+    (slot X)
+    (slot Y 200)
+    (slot (Z 100) 200)
+    (slot (Button @foo 100)
+      (module {@x: @foo}
+        (cell @foo 100)
+        (cell @bar 200)
+        100
+        (group
+          (group)
+          100
+          (group 100 100))))))
+  ;; ...

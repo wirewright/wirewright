@@ -19,180 +19,30 @@ require "benchmark"
 
 # {% skip_file %}
 
-# TODO: add test:
-#   (cell (space @data) {x: 100, y: 200})
-#   (part (@data @x) {¦ ±x})
-#   (backsys @data {¦ ±y} <> {y: ^(* y 2)})
-#   (backsys @x ±n <> {n: ^(+ n 1)})
-#   (changes (async @data limit: 3))
-#   (changes (async @x limit: 3))
-#
-# TODO: add test:
-#   (part (@workspace @people) {¦ people_})
-#   (part (@people @jane) ⟨jane←{¦ name: "Jane"}⟩)
-#   (part (@jane @age) {¦ ±age})
-#   (backsys @age ±n <> {n: ^(+ n 1)})
-#   (backsys @jane {¦ busy_} <> {(busy): ()})
-#
-#   (part (@people @busy) ⟨{¦ -busy_}⟩°)
-#   (backsys {@:busy}
-#     {¦ -busy_} <> {busy: true})
-#
-#   (cell (space @workspace)
-#     {people:
-#       ({name: "Jane", age: 25}
-#        {name: "John", age: 30}
-#        {name: "Barbara", age: 35})})
-#
-#   (changes (async @age))
-#   (changes (async @jane))
-#   (changes (async @people))
-#   (changes (async @workspace))
-#
-# TODO: add test:
-#   (form @xf
-#     (outlet @x 100)
-#     (outlet @y 200)
-#     (outlet @z 300)
-#     (field @foo 100)
-#     (field @bar 200))
-#
-#   (reading @xf)
-#   (backsys @xf
-#     [±n _ _] <> {n: ^(+ n 1)}
-#     [_ m_ _] <> {(m): ()}
-#     [_ `m _] <> {m: 200}
-#     {¦ ±foo} <> {foo: ^(+ foo 1)}
-#     {¦ bar_} <> {(bar): ()}
-#     (±n _* ⍊ -bar_) <> {bar: ^n})
-#
-# TODO: add test:
-#   (form @xf
-#     (outlet @x)
-#     (outlet @y)
-#     (outlet @z))
-#
-#   (cell @xs (1 2 3))
-#   (feed (@xs back) (@xf front)) ;; clogs, vs. @xf back, which must work
-#
-# TODO: add test:
-#  (form @xf
-#    (group
-#      (outlet @x)
-#      (outlet (readonly (space @y))))
-#    (outlet @z))
-#
-#  (cell @xs (1 2 3))
-#  (feed (@xs front) (@xf back))
-#  ;; Right now this clogs at the readonly outlet. I don't know how this should
-#  ;; behave. Clogging seems fine.
-#
-# TODO: add test:
-#   (form (space @xf)
-#     (field @x 100)
-#     (field @y 200))
-#
-#   (part (@xf @x) {¦ ±x})
-#   (part (@xf @y) {¦ ±y})
-#   (discard @x)
-#   (discard @y)
-#
-# TODO: add to tests:
-#   (cell @tasks (1 x y 2 3 z))
-#   (cell @amount 1)
-#   (supervisor (@tasks @task ±n - @pool {:@amount})
-#     (backsys
-#       {¦ ±task ±amount} <> {task: ^(+ task amount)}))
-#   (nodes @pool
-#     a
-#     b
-#     c)
-#
-# TODO: add to tests:
-#   (cell @x 100)
-#   (feed @x @xf)
-#   (form @xf
-#     (outlet @x))
-#   (reading @xf)
-#
-# TODO: add to tests
-#   (form @xf
-#     (field @x 100)
-#     (field @y 200))
-#   (changes (sync @xf limit: 3))
-#   (backsys @xf
-#     {¦ ±x} <> {x: ^(+ x 1)}
-#     {¦ ±y} <> {y: ^(- y 1)})
-#
-# TODO: add to tests:
-#   (form @xf
-#     (field @x 100)
-#     (field @y 200))
-#   (changes (sync @xf limit: 3))
-#   (backsys @xf
-#     {¦ ±x} <> {x: ^(+ x 1)}
-#     {¦ ±y} <> {y: ^(- y 1)})
-#
-# TODO: add to tests:
-#  (form @xf
-#    (field @x 100)
-#    (field @y 200))
-#  (node (@change (changes _ change_ _*))
-#    (changes (sync @xf limit: 3)))
-#  (backsys @xf
-#    {¦ ±x} <> {x: ^(+ x 1)}
-#    {¦ ±y} <> {y: ^(- y 1)})
-#  (discard @change)
-#
-# TODO: add test:
-#  (Button @x_ msg_)
-# => (component {@:x}
-#         (cell @foo 100)
-#         (cell @bar 200)
-#         (template ^msg)
-#         (group
-#           (template ^a)
-#           (template ^msg)
-#           (template ^msg ^msg)))
-#
-#  (node @mod
-#    (module {}
-#      X => 100))
-#
-#  (backsys @mod
-#    M←(module _ rule_) <> {M: ^rule}
-#    M←(rule _ _) <> {M: (module {} ^M)})
-#
-#  Y => 200
-#  (Z a_) => (slot A)
-#
-#  (slot X)
-#  (slot Y)
-#  (slot A)
-#  (slot B)
-#  ($Z 100)
-#  ($Button @foo 100)
-#   library:
-#  A => 100
-#  B => 200
-#
-# TODO: add test:
-# (cell @x 100)
-# (cell @y)
-# (group
-#   (backsys {@:x, @:y}
-#     {¦ x_ ⋮y} <> {y: ^x}))
-# (delay 1000 x)
-#
-# TODO: add test:
-# (reading @count-parent)
-# (module {@count: @count-parent}
-#   (cell @count 0))
-
 # - Try running all rack tests we can, fix bugs
-#     rack-future failures: 36 35 30 19 11 10 9 | 25 20 13
+#     rack-future failures: 36 35 30 19 11 10 9 | 25 20 13 11 2 [preliminary] | 7 11
 #
-# - Add tests from above
+#   - We desperately need a simpler `form` implementation and a simpler `part`
+#     implementation (and `changes` as well!) I liked the previous ones far more.
+#     But they don't merge nicely. Neither does the current one, though. It's a really,
+#     really bad impl that happens to pass most tests. I think we're almost required
+#     to use the diff algorithm on both parts and forms. Forms basically worked
+#     the old way, with small caveats, but I wrecked that with the current part impl.
+#     Its push() and related make forms really hard to implement. It is unclear how
+#     to implement parts using the old Place::... approach and Place#write(Rep) even
+#     if we allow Term.diff, though, because the main problem was lack of trees, not
+#     diffing. Any write to a part produced the entire root value. Merging such root
+#     values is too expensive (versus merging, say, at each `part`, which is only a
+#     relatively cheap depth: 1 merge). Similarly, the main problem with the old form
+#     impl was that it similarly produced the entire subtree.
+#
+#     I am already considering bringing back prepasses because they *did* solve the problem.
+#     However, there is quite a number of rough edges there. Performance is one, but
+#     mainly, again, I want the simplest possible solution. Prepasses tend toward simplicity
+#     but I'm not sure how a complete prepass impl. of part, with NeoRack, will look like --
+#     and how simple it'll be. I'm also quite bored with all this part-form-changes stuff.
+#
+# - Think about running assembler during repair() because, in a sense, it is repair...
 #
 # --- Try to implement MxRack on top of NeoRack. I'm especially interested in Automaton
 #     since it's the buggiest part of the current MxRack impl. See if there's a way to
@@ -221,13 +71,13 @@ require "benchmark"
 # - (med) use finger tree with Summary instead of children : Slice(Node) in NodeFanout
 
 seed = ML.document(<<-'WWML')
-(part (@x @a) (+ a_ _))
-(part (@x @b) (+ b_ _))
-(part (@x @c) (+ _ c_))
-(backsys @a ±n <> {n: ^(+ n 1)})
-(backsys @b ±n <> {n: ^(+ n 2)}) ;; <<  notice the 2, so @a and @b propose diff values
-(backsys @c ±n <> {n: ^(+ n 1)})
-(cell (arena @x) (+ 1 2))
+(form (arena @xf)
+  (outlet (readonly @x) 100)
+  (outlet @y 200))
+(feed (@xf front) @y)
+(feed (@xf back) @z)
+(cell @y)
+(cell @z)
 
 ;;(cell @root (1 2 3 4))
 ;;(part (@root @x) ⟨±x⟩°)

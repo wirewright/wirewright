@@ -5625,6 +5625,19 @@
 
   (rack
     (frame
+      (reading @count-parent)
+      (module {@count: @count-parent}
+        (cell @count 0)))
+
+    (frame
+      (reading @count-parent 0)
+      (module {@count: @count-parent}
+        (cell @count 0)))
+
+    end)
+
+  (rack
+    (frame
       (backsys @x ±n <> {n: ^(+ n 1)})
       (cell @x 100)
       (reading @x))
@@ -6823,4 +6836,30 @@
     (view ((@x @y) (±a ±b) (over @z)) ^(+ a b)))
 
   end)
+
+(rack
+  (frame
+    (cell @x 100)
+    (cell @y)
+    (group
+      (backsys {@:x, @:y}
+        {¦ x_ ⋮y} <> {y: ^x}))
+    (delay 1000 x))
+
+  (frame
+    (cell @x 100)
+    (cell @y 100)
+    (group
+      (backsys {@:x, @:y}
+        {¦ x_ ⋮y} <> {y: ^x}))
+    (delay 999 x))
+
+  (frame
+    (cell @x 100)
+    (cell @y 100)
+    (group
+      (backsys {@:x, @:y}
+        {¦ x_ ⋮y} <> {y: ^x}))
+    (delay 998 x)))
+  ;; ...
 
