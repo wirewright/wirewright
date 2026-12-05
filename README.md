@@ -185,9 +185,9 @@ Wirewright is an *ecosystem*. The major components of this ecosystem are:
 
 So what is Wirewright? Good question. As a software project (as opposed to a philosophical endeavor of mine), [my definition of Wirewright](https://youtu.be/rkWXB-3ReV0) is an ecosystem of components which together support a particular "style" of symbolic computation -- one that is heavily inspired by physics. I call this "style" *symbolic physics*.
 
-At the foundation of Wirewright are **terms**. All terms are immutable. There are six types of terms: numbers, strings, booleans, symbols, dictionaries, and blobs (for binary data). Dictionaries are of most interest. Conceptually, a dictionary is a list of *entries*, where each entry is the pair `(key, value)`, and keys are unique. An entry can be an *item* (its key is 0 or a successor of an item key), or a *pair* (all other entries). Items therefore form a chain called the *itemspart* (e.g., keys 0, 1, 2, etc.) The rest of entries form the dictionary's *pairspart*.
+At the foundation of Wirewright are **terms**. All terms are immutable. There are six types of terms: numbers, strings, booleans, symbols, dictionaries, and blobs (for binary data). Dictionaries are of most interest. Conceptually, a dictionary is a list of *entries*, where each entry is the pair `(key, value)`, and keys are unique. An entry can be an *item* (its key is 0 or a successor of an item key), or a *pair* (all other entries). Items therefore form a chain called the *itemspart* (i.e., keys 0, 1, 2, etc.). The rest of entries form the dictionary's *pairspart*.
 
-A term is an abstract object, a kind of "Platonic" entity. The machine represents them with bits and bytes and trees in memory, but for a human, a *text* representation would be much more useful. Wirewright Main Language, WwML for short (and if you want it even shorter, ML), is such a representation.
+A term is an abstract object, a kind of "Platonic" entity. The machine represents them with bits and bytes and trees in memory, but for a human, a *text* representation is much more useful. Wirewright Main Language, WwML for short (and if you want it even shorter, ML), is such a representation.
 
 **WwML** started as S-expressions extended with key-value pairs, e.g. `(/ 1 2 precision: 3)`. Over time, it evolved into a notation with *a lot* of shorthands, so much so that sometimes it stops looking like S-expressions at all:
 
@@ -196,9 +196,9 @@ A term is an abstract object, a kind of "Platonic" entity. The machine represent
   <> {λ: ^(⟦max,min⟧ ⟦min,max⟧-w⫽h λ), ◇: true}
 ```
 
-Much of WwML doesn't look like this, though; this is an exaggeration to prove my point about shorthands. It looks like a normal language, even if a little bit *weird*. See the examples below for how "normal" stuff looks like, as well as the `examples/` directory, `runtime/`, and `tests/`. These directories are full of WwML code so you can acquaint yourself with it "in its natural habitat".
+Much of WwML doesn't look like this, though; this is an exaggeration to prove my point about shorthands. It looks like a normal language, even if a little bit unconventional. See the examples below for how "normal" stuff looks like, as well as the `examples/` directory, `runtime/`, and `tests/`. These directories are full of WwML code so you can acquaint yourself with it "in its natural habitat".
 
-Terms can be matched and transformed using M1, a pattern matching and *backmapping* engine. If Wirewright was an organism, M1 would be its sensory organ.
+Terms can be matched and transformed using **M1**, a pattern matching and *backmapping* engine. If Wirewright was an organism, M1 would be its sensory organ.
 
 **Alloy** is a structural templating language. Structural templating is like Lisp's `quote`, `unquote`, `quasiquote`. It can also be compared with something like JSX. Alloy looks roughly like this:
 
@@ -234,7 +234,7 @@ Here, things starting with `^` pertain to Alloy.
 
 **Scenery** is a vector graphics and layout engine. Microfold is lowered to Scenery, emitting descriptions of the UI containing things like `img`s, `svg`s, `text` nodes, `x-stack`s and `y-wrap`s. Scenery is then tasked with converting those descriptions to arrays of pixels.
 
-**Rack** is a specimen of *symbolic physics* defined using Delta7, D7 for short. The latter is related to Rack in the same way a trigonometry or integration library is related to a physics engine. Rack introduces concepts like `cell`s, `backsys`tems (a system of backmaps) and so on. Rack is one of the central components of Wirewright. In fact, in many descriptions of Wirewright (such as the one in the very beginning of this readme), we are actually talking about Rack.
+**Rack** is a specimen of *symbolic physics*. In fact, at times, it is closer to being a meta-physics. Rack introduces concepts like `cell`s, `backsys`tems (think simultaneous rewrite laws) and so on. The "meta" aspect is from the fact that most of Rack is concerned with the definition of rules, rule application, rewriting, and so forth. Rack is one of the central components of Wirewright. In fact, in many descriptions of Wirewright (such as the one in the very beginning of this readme), we are actually talking about Rack.
 
 **Harmony** is the thing managing servers, clients, and other kinds of IO for Rack — restarting them and so on
 
