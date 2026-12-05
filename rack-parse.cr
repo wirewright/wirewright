@@ -19,30 +19,9 @@ require "benchmark"
 
 # {% skip_file %}
 
+# - Think about running assembler during repair() because, in a sense, it *is* doing repair...
 # - Try running all rack tests we can, fix bugs
-#     rack-future failures: 36 35 30 19 11 10 9 | 25 20 13 11 2 [preliminary] | 7 11
-#
-#   - We desperately need a simpler `form` implementation and a simpler `part`
-#     implementation (and `changes` as well!) I liked the previous ones far more.
-#     But they don't merge nicely. Neither does the current one, though. It's a really,
-#     really bad impl that happens to pass most tests. I think we're almost required
-#     to use the diff algorithm on both parts and forms. Forms basically worked
-#     the old way, with small caveats, but I wrecked that with the current part impl.
-#     Its push() and related make forms really hard to implement. It is unclear how
-#     to implement parts using the old Place::... approach and Place#write(Rep) even
-#     if we allow Term.diff, though, because the main problem was lack of trees, not
-#     diffing. Any write to a part produced the entire root value. Merging such root
-#     values is too expensive (versus merging, say, at each `part`, which is only a
-#     relatively cheap depth: 1 merge). Similarly, the main problem with the old form
-#     impl was that it similarly produced the entire subtree.
-#
-#     I am already considering bringing back prepasses because they *did* solve the problem.
-#     However, there is quite a number of rough edges there. Performance is one, but
-#     mainly, again, I want the simplest possible solution. Prepasses tend toward simplicity
-#     but I'm not sure how a complete prepass impl. of part, with NeoRack, will look like --
-#     and how simple it'll be. I'm also quite bored with all this part-form-changes stuff.
-#
-# - Think about running assembler during repair() because, in a sense, it is repair...
+#     rack-future failures: 36 35 30 19 11 10 9 | 25 20 13 11 2 [preliminary] | 7 11 | 71 35 29 2 [preliminary]
 #
 # --- Try to implement MxRack on top of NeoRack. I'm especially interested in Automaton
 #     since it's the buggiest part of the current MxRack impl. See if there's a way to
@@ -71,13 +50,22 @@ require "benchmark"
 # - (med) use finger tree with Summary instead of children : Slice(Node) in NodeFanout
 
 seed = ML.document(<<-'WWML')
-(form (arena @xf)
-  (outlet (readonly @x) 100)
-  (outlet @y 200))
-(feed (@xf front) @y)
-(feed (@xf back) @z)
-(cell @y)
-(cell @z)
+(form @xf
+  (group
+    (outlet @x 1)
+    (outlet (readonly (space @y))))
+  (outlet @z 2))
+
+(cell @xs (3))
+(feed (@xs front) (@xf back))
+
+;; (form (arena @xf)
+;;   (outlet (readonly @x) 100)
+;;   (outlet @y 200))
+;; (feed (@xf front) @y)
+;; (feed (@xf back) @z)
+;; (cell @y)
+;; (cell @z)
 
 ;;(cell @root (1 2 3 4))
 ;;(part (@root @x) ⟨±x⟩°)
@@ -87,26 +75,26 @@ seed = ML.document(<<-'WWML')
 ;;(part (@root @x) {¦ x_})
 ;;(view (@x ±n @x) ^(+ x 1))
 
-;; (cell @input 0)
-;; (cell @output)
-;; (transfer (@input ±n @output) ^n)
-;;
-;; (cell @root
-;;   {xs: (1 2 3),
-;;    y: 4,
-;;    zs: ({a: 5, b: 6} {a: 7, b: 8}),
-;;    responses: ()})
-;; (part (@root @xs) {¦ xs_})
-;; (part (@root @y) {¦ y_})
-;; (part (@root @zs) {¦ zs_})
-;; (part (@root @responses) {¦ responses_})
-;; (part (@xs @x) (x_ _*))
-;; (part (@zs @z) (z_ _*))
-;; (part (@z @a) {¦ a_})
-;; (part (@z @b) {¦ b_})
-;; (backsys {@:x @:y @:a @:b @:responses}
-;;   {¦ ±x ±y ±a ±b responses: (_* `back)}
-;;     <> {(x): (), back: {^:x ^:y ^:a ^:b}})
+ ;; (cell @input 0)
+ ;; (cell @output)
+ ;; (transfer (@input ±n @output) ^n)
+
+ ;; (cell @root
+ ;;   {xs: (1 2 3),
+ ;;    y: 4,
+ ;;    zs: ({a: 5, b: 6} {a: 7, b: 8}),
+ ;;    responses: ()})
+ ;; (part (@root @xs) {¦ xs_})
+ ;; (part (@root @y) {¦ y_})
+ ;; (part (@root @zs) {¦ zs_})
+ ;; (part (@root @responses) {¦ responses_})
+ ;; (part (@xs @x) (x_ _*))
+ ;; (part (@zs @z) (z_ _*))
+ ;; (part (@z @a) {¦ a_})
+ ;; (part (@z @b) {¦ b_})
+ ;; (backsys {@:x @:y @:a @:b @:responses}
+ ;;   {¦ ±x ±y ±a ±b responses: (_* `back)}
+ ;;     <> {(x): (), back: {^:x ^:y ^:a ^:b}})
 WWML
 
 signal = BlockingSignal.new

@@ -521,10 +521,10 @@
     (backsys @a ±n <> {n: ^(+ n 1)})
     (backsys @b ±n <> {n: ^(+ n 2)}) ;; <<  notice the 2, so @a and @b propose diff values
     (backsys @c ±n <> {n: ^(+ n 1)})
-    (cell (arena @x) (+ 1 2)))
+    (cell @x (+ 1 2)))
 
   (frame/tail
-    (cell (arena @x) (+ 1 3))))
+    (cell @x (+ 1 3))))
   ;; ...
 
 ;; Legacy: Apparent conflicting write (same keypath), but values agree so it succeeds.
@@ -536,13 +536,13 @@
     (backsys @a ±n <> {n: ^(+ n 1)})
     (backsys @b ±n <> {n: ^(+ n 1)})
     (backsys @c ±n <> {n: ^(+ n 1)})
-    (cell (arena @x) (+ 1 2)))
+    (cell @x (+ 1 2)))
 
   (frame/tail
-    (cell (arena @x) (+ 2 3)))
+    (cell @x (+ 2 3)))
 
   (frame/tail
-    (cell (arena @x) (+ 3 4))))
+    (cell @x (+ 3 4))))
   ;; ...
 
 ;; Conflicting write (keypath prefix)
@@ -911,7 +911,9 @@
     (backsys @data {¦ ±y} <> {y: ^(* y 2)})
     (backsys @x ±n <> {n: ^(+ n 1)})
     (changes (async @data limit: 3)
-      (assoc (y) 400))
+      (txn
+        (assoc (x) 101)
+        (assoc (y) 400)))
     (changes (async @x limit: 3)
       (set 101)))
 
@@ -921,8 +923,12 @@
     (backsys @data {¦ ±y} <> {y: ^(* y 2)})
     (backsys @x ±n <> {n: ^(+ n 1)})
     (changes (async @data limit: 3)
-      (assoc (y) 400)
-      (assoc (y) 800))
+      (txn
+        (assoc (x) 101)
+        (assoc (y) 400))
+      (txn
+        (assoc (x) 102)
+        (assoc (y) 800)))
     (changes (async @x limit: 3)
       (set 101)
       (set 102)))
@@ -933,9 +939,15 @@
     (backsys @data {¦ ±y} <> {y: ^(* y 2)})
     (backsys @x ±n <> {n: ^(+ n 1)})
     (changes (async @data limit: 3)
-      (assoc (y) 400)
-      (assoc (y) 800)
-      (assoc (y) 1600))
+      (txn
+        (assoc (x) 101)
+        (assoc (y) 400))
+      (txn
+        (assoc (x) 102)
+        (assoc (y) 800))
+      (txn
+        (assoc (x) 103)
+        (assoc (y) 1600)))
     (changes (async @x limit: 3)
       (set 101)
       (set 102)
@@ -947,9 +959,15 @@
     (backsys @data {¦ ±y} <> {y: ^(* y 2)})
     (backsys @x ±n <> {n: ^(+ n 1)})
     (changes (async @data limit: 3)
-      (assoc (y) 800)
-      (assoc (y) 1600)
-      (assoc (y) 3200))
+      (txn
+        (assoc (x) 102)
+        (assoc (y) 800))
+      (txn
+        (assoc (x) 103)
+        (assoc (y) 1600))
+      (txn
+        (assoc (x) 104)
+        (assoc (y) 3200)))
     (changes (async @x limit: 3)
       (set 102)
       (set 103)

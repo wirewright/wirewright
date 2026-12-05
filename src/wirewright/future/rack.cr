@@ -1633,13 +1633,46 @@ module Rack
   module Part
     include IGnd
 
-    defcase Backmap,
-      original : Term,
-      src : Term,
-      dst : Term,
-      capture : Term,
-      pattern : M1::Op::Any,
-      includes: {Part}
+    # Implementation of the backmap variant of `rack.part`.
+    class Backmap
+      include Part
+
+      getter original : Term
+      getter src : Term
+      getter dst : Term
+      getter capture : Term
+      getter pattern : M1::Op::Any
+
+      defcase CacheEntry, key : Term, value : M1::EnvTraceList
+
+      @cache = Atomic(CacheEntry?).new(nil)
+
+      def initialize(@original, @src, @dst, @capture, @pattern)
+      end
+
+      # Calls `M1.matches_and_traces`, but may use / update this part node's
+      # internal cache.
+      def matches_and_traces(matchee : Term) : M1::EnvTraceList
+        # Most mismatches don't touch shared state.
+        unless M1.probably_matches?(@pattern, matchee)
+          return M1::EnvTraceList.empty
+        end
+
+        # Try reading from cache.
+        entry = @cache.get(:acquire)
+        if entry && entry.key == matchee
+          return entry.value
+        end
+
+        # Slow path.
+        matches = M1.matches_and_traces(Term[], @pattern, matchee)
+
+        entry = CacheEntry.new(matchee, matches)
+        @cache.set(entry, :release)
+
+        matches
+      end
+    end
 
     defcase Backsys,
       original : Term,
@@ -1723,7 +1756,8 @@ module Rack
       # Sort operations to achieve deterministic ordering in the transaction.
       # The system that will interpret / execute operations will, presumably,
       # do its own sorting to properly modify the reference.
-      Term.of(original.append(Term[ops.to_a.sort!].prepend(:txn)))
+      sorted = ops.to_a.sort!
+      sorted.reduce(original) { |memo, op| Term.of(memo.append(op)) }
     end
 
     def self.log(changes : NodeRef(Changes), before : Nil, after : Nil) : Txn
@@ -4504,16 +4538,16 @@ module Rack
       # NOTE: The changes node cannot detect changes made upstream of *edge*. It
       # can only detect changes made at *edge* or downstream of *edge*.
       matchpi(<<-'WWML') do
-      [changes (behavior←(%any sync async) @edge_
+      [changes spec←(behavior←(%any sync async) @edge_
          ⍊ limit: (%optional ∞ limitQ←(%any° ∞ (%number u32)))
            maxdepth: (%optional ∞ maxdepthQ←(%any° ∞ (%number u32))))
-        ops_*]
+        _*]
       WWML
         case behavior
         when Term.of(:async)
           writable = true
         when Term.of(:sync)
-          writable = ops.empty?
+          writable = original.itemsize == 2 # (changes _)
         else
           unreachable
         end
@@ -4525,9 +4559,17 @@ module Rack
         # We cannot enforce changes `limit` deeper in the implementation, so we have
         # to do it here.
         fold = ->(mix : Term) do
-          # *mix* is (changes _ ops_*) -- of course, assuming the Changes implementation is
-          # bug-free and well-behaved.
-          result = mix.as_d
+          result = original
+
+          extra = mix.uitemsize - original.uitemsize
+          batch = mix.items.last(extra)
+          case batch.size
+          when 0
+          when 1
+            result = result.append(batch.first)
+          else
+            result = result.append(Term[batch].prepend(:txn))
+          end
 
           # (changes _ ⏏ops_*⏏)
           if result.uitemsize - 2 >= limit
@@ -4541,126 +4583,128 @@ module Rack
         Mixture.new(original, defn, fold)
       end
 
-      matchpi %{[form spec_ _*]} do
-        target : Term? = nil
-        uniform = false
+      # matchpi %{[form spec_ _*]} do
+      #   target : Term? = nil
+      #   uniform = false
 
-        Term.case(spec) do
-          matchpi %{@_} do
-            target = spec
-          end
+      #   Term.case(spec) do
+      #     matchpi %{@_} do
+      #       target = spec
+      #     end
 
-          matchpi %{(@edge_)} do
-            target = edge
-            uniform = true
-          end
+      #     matchpi %{(@edge_)} do
+      #       target = edge
+      #       uniform = true
+      #     end
 
-          # Validate policy. If it is invalid, abort processing the `form`.
-          matchpiT %{(policyQ_symbol @_)} do
-            next if merge_policy?(policyQ).nil?
+      #     # Validate policy. If it is invalid, abort processing the `form`.
+      #     matchpiT %{(policyQ_symbol @_)} do
+      #       next if merge_policy?(policyQ).nil?
 
-            target = spec
-          end
+      #       target = spec
+      #     end
 
-          # Ditto.
-          matchpiT %{(policyQ_symbol (@edge_))} do
-            next if merge_policy?(policyQ).nil?
+      #     # Ditto.
+      #     matchpiT %{(policyQ_symbol (@edge_))} do
+      #       next if merge_policy?(policyQ).nil?
 
-            target = Term.of(policyQ, edge)
-            uniform = true
-          end
+      #       target = Term.of(policyQ, edge)
+      #       uniform = true
+      #     end
 
-          otherwise { }
-        end
+      #     otherwise { }
+      #   end
 
-        continue if target.nil?
+      #   continue if target.nil?
 
-        # Recognize children.
-        childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
-        range = 2u32...original.uitemsize
-
-        # Collect entries.
-        form_root = Root.new(original.as_d, NodeFanout.new(children, range))
-        form_entries = Form.scan(form_root)
-
-        if !uniform && (outlet = form_entries.single?.as?(Form::OutletEntry))
-          form_defn = Term.of(:cell, target, outlet.value)
-
-          fold = ->(mix : Term) do
-            if outlet.readonly
-              return original
-            end
-
-            Term.case(mix) do
-              # Clear outlet.
-              matchpi %{(cell _)} do
-                schedule = NodeAddrRouter::Builder(Term?).new
-                schedule[outlet.addr] = Term.morph(outlet.original, {2, nil})
-                apply(form_root, schedule.router)
-              end
-
-              # Set outlet.
-              matchpi %{(cell _ value1_)} do
-                schedule = NodeAddrRouter::Builder(Term?).new
-                schedule[outlet.addr] = Term.morph(outlet.original, {2, value1})
-                apply(form_root, schedule.router)
-              end
-
-              otherwise { original }
-            end
-          end
-        else
-          view0 = Form.view(form_entries)
-          form_defn = Term.of(:cell, target, view0)
-
-          fold = ->(mix : Term) do
-            Term.case(mix) do
-              matchpi %{(cell _)} do
-                schedule = NodeAddrRouter::Builder(Term?).new
-                # Clear all entries.
-                form_entries.each do |entry|
-                  next if entry.readonly
-
-                  schedule[entry.addr] = nil
-                end
-
-                apply(form_root, schedule.router)
-              end
-
-              # Replace with successors.
-              matchpi %{(cell _ view1_)} do
-                continue unless schedule = Form.schedule?(form_entries, view0, view1)
-
-                apply(form_root, schedule)
-              end
-
-              otherwise { original }
-            end
-          end
-        end
-
-        leaf = Mixture.new(original, rec.call(recognize_cache, form_defn, rec), fold)
-
-        Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
-      end
-
-      # matchpi %{[form fst←(%any° @edge_ (@edge_)) _*]} do
-      #   policy = MergeDiff.new(0u32)
-      #   range = 2u32...original.uitemsize
-      #   uniform = fst != edge # @edge is not uniform, (@edge) is uniform
-      #   Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
-      # end
-
-      # matchpiT %{[form (policyQ_symbol fst←(%any° @edge_ (@edge_))) _*]} do
-      #   continue unless policy = merge_policy?(policyQ)
-
+      #   # Recognize children.
       #   childrenQ = original.items.move(2)
       #   children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
       #   range = 2u32...original.uitemsize
-      #   uniform = fst != edge # @edge is not uniform, (@edge) is uniform
-      #   Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
+
+      #   # Collect entries.
+      #   form_root = Root.new(original.as_d, NodeFanout.new(children, range))
+      #   form_entries = Form.scan(form_root)
+
+      #   if !uniform && (outlet = form_entries.single?.as?(Form::OutletEntry))
+      #     form_defn = Term.of(:cell, target, outlet.value)
+
+      #     fold = ->(mix : Term) do
+      #       if outlet.readonly
+      #         return original
+      #       end
+
+      #       Term.case(mix) do
+      #         # Clear outlet.
+      #         matchpi %{(cell _)} do
+      #           schedule = NodeAddrRouter::Builder(Term?).new
+      #           schedule[outlet.addr] = Term.morph(outlet.original, {2, nil})
+      #           apply(form_root, schedule.router)
+      #         end
+
+      #         # Set outlet.
+      #         matchpi %{(cell _ value1_)} do
+      #           schedule = NodeAddrRouter::Builder(Term?).new
+      #           schedule[outlet.addr] = Term.morph(outlet.original, {2, value1})
+      #           apply(form_root, schedule.router)
+      #         end
+
+      #         otherwise { original }
+      #       end
+      #     end
+      #   else
+      #     view0 = Form.view(form_entries)
+      #     form_defn = Term.of(:cell, target, view0)
+
+      #     fold = ->(mix : Term) do
+      #       Term.case(mix) do
+      #         matchpi %{(cell _)} do
+      #           schedule = NodeAddrRouter::Builder(Term?).new
+      #           # Clear all entries.
+      #           form_entries.each do |entry|
+      #             next if entry.readonly
+
+      #             schedule[entry.addr] = nil
+      #           end
+
+      #           apply(form_root, schedule.router)
+      #         end
+
+      #         # Replace with successors.
+      #         matchpi %{(cell _ view1_)} do
+      #           continue unless schedule = Form.schedule?(form_entries, view0, view1)
+
+      #           apply(form_root, schedule)
+      #         end
+
+      #         otherwise { original }
+      #       end
+      #     end
+      #   end
+
+      #   leaf = Mixture.new(original, rec.call(recognize_cache, form_defn, rec), fold)
+
+      #   Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
       # end
+
+      matchpi %{[form fst←(%any° @edge_ (@edge_)) _*]} do
+        policy = MergeDiff.new(0u32)
+        childrenQ = original.items.move(2)
+        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        range = 2u32...original.uitemsize
+        uniform = fst != edge # @edge is not uniform, (@edge) is uniform
+        Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
+      end
+
+      matchpiT %{[form (policyQ_symbol fst←(%any° @edge_ (@edge_))) _*]} do
+        continue unless policy = merge_policy?(policyQ)
+
+        childrenQ = original.items.move(2)
+        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        range = 2u32...original.uitemsize
+        uniform = fst != edge # @edge is not uniform, (@edge) is uniform
+        Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
+      end
 
       matchpi %{[outlet specQ_]} do
         continue unless spec = Outlet.spec?(specQ)
@@ -5200,62 +5244,99 @@ module Rack
   # and `rack.changes`.
   module Place
     alias Any = Empty | Occupied
-    alias Empty = EmptyCell | EmptyPart
-    alias Occupied = OccupiedCell | OccupiedPart
+    alias Empty = EmptyCell | EmptyPart | EmptyOutletEntry
+    alias Occupied = OccupiedCell | OccupiedPart | OccupiedOutletEntry | OccupiedForm
 
     alias Cell = EmptyCell | OccupiedCell
     alias Part = EmptyPart | OccupiedPart
 
-    alias EmptyPart = EmptyBackmapPart | EmptyBacksysPart
-    alias OccupiedPart = OccupiedBackmapPart | OccupiedBacksysPart
+    # alias EmptyPart = EmptyBackmapPart | EmptyBacksysPart
+    # alias OccupiedPart = OccupiedBackmapPart | OccupiedBacksysPart
 
-    alias BackmapPart = EmptyBackmapPart | OccupiedBackmapPart
-    alias BacksysPart = EmptyBacksysPart | OccupiedBacksysPart
+    # alias BackmapPart = EmptyBackmapPart | OccupiedBackmapPart
+    # alias BacksysPart = EmptyBacksysPart | OccupiedBacksysPart
 
     module WritableCell
-      def push(mutation : Mutation) : Txn
-        MutationTable.assoc(@cell_addr, mutation).as(Txn)
-      end
+      def write(mutation : PartMutation | CellMutation | PreparedCellMutation) : Txn
+        value0 = value?
+        value1 = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
 
-      def replace(rep : Term::Rep) : ReplaceMutation
-        value1 = rep.empty? ? nil : Term.collapse(rep)
-        ReplaceMutation.new(Term.morph(@original, {2, value1}))
+        Rack.txn(
+          MutationTable.assoc(@addr, mutation),
+          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+        )
       end
 
       def write(rep : Term::Rep) : Txn
-        value0 = value?
-        value1 = rep.empty? ? nil : Term.collapse(rep)
-
-        Rack.txn(
-          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-          push(replace(rep)),
-        )
+        write(PreparedCellMutation.new(rep, @original))
       end
+
+      # def push(mutation : Mutation) : Txn
+      #   MutationTable.assoc(@addr, mutation).as(Txn)
+      # end
+
+      # def replace(rep : Term::Rep) : ReplaceMutation
+      #   value1 = rep.empty? ? nil : Term.collapse(rep)
+      #   ReplaceMutation.new(Term.morph(@original, {2, value1}))
+      # end
+
+      # def write(rep : Term::Rep) : Txn
+      #   value0 = value?
+      #   value1 = rep.empty? ? nil : Term.collapse(rep)
+
+      #   Rack.txn(
+      #     Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+      #     push(replace(rep)),
+      #   )
+      # end
     end
 
     module WritablePart
-      def push(mutation : Mutation) : Txn
-        @upstream.push(mutation)
+      # def write(mutation : PartMutation) : Txn
+      #   # @upstream.write(PartMutation.new(mutation.path.prepend(@addr), mutation.rep))
+      # end
+
+      def write(mutation : CellMutation | PartMutation) : Txn
+        # NOTE: We're interested in the value *before* decorate().
+        value0 = value?
+        value1 = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
+
+        rep = @decorate.call(mutation.rep)
+
+        Rack.txn(
+          @upstream.write(PartMutation.new(rep)),
+          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+        )
+
+        # @upstream.write(PartMutation.new(Slice[@addr], mutation.rep))
       end
 
       def write(rep : Term::Rep) : Txn
-        value0 = value?
-        value1 = rep.empty? ? nil : Term.collapse(rep)
-
-        Rack.txn(
-          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-          push(PartMutation.new(self, rep)),
-        )
+        write(CellMutation.new(rep))
       end
+
+      # def push(mutation : Mutation) : Txn
+      #   @upstream.push(mutation)
+      # end
+
+      # def write(rep : Term::Rep) : Txn
+      #   value0 = value?
+      #   value1 = rep.empty? ? nil : Term.collapse(rep)
+
+      #   Rack.txn(
+      #     Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+      #     push(PartMutation.new(self, rep)),
+      #   )
+      # end
     end
 
     struct EmptyCell
       include WritableCell
 
-      getter cell_addr : NodeAddr
+      getter addr : NodeAddr
       getter changes : Slice(NodeRef(Changes))
 
-      def initialize(@cell_addr, @original : Term, @changes)
+      def initialize(@addr, @original : Term, @changes)
       end
 
       def value? : Term?
@@ -5265,11 +5346,11 @@ module Rack
     struct OccupiedCell
       include WritableCell
 
-      getter cell_addr : NodeAddr
+      getter addr : NodeAddr
       getter value : Term
       getter changes : Slice(NodeRef(Changes))
 
-      def initialize(@cell_addr, @original : Term, @value, @changes)
+      def initialize(@addr, @original : Term, @value, @changes)
       end
 
       def value? : Term?
@@ -5277,71 +5358,72 @@ module Rack
       end
     end
 
-    class EmptyBackmapPart
-      include WritablePart
+    # class EmptyBackmapPart
+    #   include WritablePart
 
-      getter upstream : Occupied
-      getter changes : Slice(NodeRef(Changes))
-      getter addr : NodeAddr
-      getter capture : Term
-      getter matches : M1::EnvTraceList
+    #   getter upstream : Occupied
+    #   getter changes : Slice(NodeRef(Changes))
+    #   getter addr : NodeAddr
+    #   getter capture : Term
 
-      def initialize(@upstream, @changes, @addr, @capture, @matches)
-      end
+    #   # getter matches : M1::EnvTraceList
 
-      def value? : Term?
-      end
-    end
+    #   def initialize(@upstream, @changes, @addr, @capture, @decorate)
+    #   end
 
-    class OccupiedBackmapPart
-      include WritablePart
+    #   def value? : Term?
+    #   end
+    # end
 
-      getter upstream : Occupied
-      getter changes : Slice(NodeRef(Changes))
-      getter value : Term
-      getter addr : NodeAddr
-      getter capture : Term
-      getter matches : M1::EnvTraceList
+    # class OccupiedBackmapPart
+    #   include WritablePart
 
-      def initialize(@upstream, @changes, @addr, @capture, @matches, @value)
-      end
+    #   getter upstream : Occupied
+    #   getter changes : Slice(NodeRef(Changes))
+    #   getter value : Term
+    #   getter addr : NodeAddr
+    #   getter capture : Term
+    #   getter matches : M1::EnvTraceList
 
-      def value? : Term?
-        @value
-      end
-    end
+    #   def initialize(@upstream, @changes, @addr, @capture, @matches, @value)
+    #   end
 
-    class EmptyBacksysPart
-      include WritablePart
+    #   def value? : Term?
+    #     @value
+    #   end
+    # end
 
-      getter upstream : Occupied
-      getter changes : Slice(NodeRef(Changes))
-      getter addr : NodeAddr
-      getter node : ::Rack::Part::Backsys
+    # class EmptyBacksysPart
+    #   include WritablePart
 
-      def initialize(@upstream, @changes, @addr, @node)
-      end
+    #   getter upstream : Occupied
+    #   getter changes : Slice(NodeRef(Changes))
+    #   getter addr : NodeAddr
+    #   getter node : ::Rack::Part::Backsys
 
-      def value? : Term?
-      end
-    end
+    #   def initialize(@upstream, @changes, @addr, @node)
+    #   end
 
-    class OccupiedBacksysPart
-      include WritablePart
+    #   def value? : Term?
+    #   end
+    # end
 
-      getter upstream : Occupied
-      getter changes : Slice(NodeRef(Changes))
-      getter addr : NodeAddr
-      getter node : ::Rack::Part::Backsys
-      getter value : Term
+    # class OccupiedBacksysPart
+    #   include WritablePart
 
-      def initialize(@upstream, @changes, @addr, @node, @value)
-      end
+    #   getter upstream : Occupied
+    #   getter changes : Slice(NodeRef(Changes))
+    #   getter addr : NodeAddr
+    #   getter node : ::Rack::Part::Backsys
+    #   getter value : Term
 
-      def value? : Term?
-        @value
-      end
-    end
+    #   def initialize(@upstream, @changes, @addr, @node, @value)
+    #   end
+
+    #   def value? : Term?
+    #     @value
+    #   end
+    # end
 
     # alias Empty = EmptyDependency | EmptyCell | EmptyOutletEntry
     # alias Occupied = OccupiedDependency | OccupiedCell | OccupiedOutletEntry | OccupiedForm
@@ -5383,30 +5465,33 @@ module Rack
     #   end
     # end
 
-    # module WritableOutletEntry
-    #   abstract def value? : Term?
+    module WritableOutletEntry
+      abstract def value? : Term?
 
-    #   def write(rep : Term::Rep) : Txn
-    #     if @outlet.readonly
-    #       return TxnCancel.new
-    #     end
+      def write(mutation : PartMutation | CellMutation) : Txn
+        if @outlet.readonly
+          return TxnCancel.new
+        end
 
-    #     value0 = value?
-    #     unless rep.empty?
-    #       value1 = Term.collapse(rep)
-    #     end
-    #     # value1 : Term?
+        value0 = value?
+        unless mutation.rep.empty?
+          value1 = Term.collapse(mutation.rep)
+        end
+        # value1 : Term?
 
-    #     # schedule = NodeAddrRouter::Builder(Term?).new
-    #     # schedule[@outlet.addr] = Term.morph(@outlet.original, {2, value1})
+        schedule = NodeAddrRouter::Builder(Term?).new
+        schedule[@outlet.addr] = Term.morph(@outlet.original, {2, value1})
 
-    #     Rack.txn(
-    #       Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-    #       # `2` refers to (outlet @edge ⏏)
-    #       Rack.replace(@target_id, @outlet.addr, Term.morph(@outlet.original, {2, value1})),
-    #     )
-    #   end
-    # end
+        Rack.txn(
+          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+          MutationTable.assoc(@addr, NodeMutation.new(Rack.apply(@form, schedule.router))),
+        )
+      end
+
+      def write(rep : Term::Rep)
+        write(CellMutation.new(rep))
+      end
+    end
 
     # struct EmptyCell
     #   include WritableCell
@@ -5433,167 +5518,191 @@ module Rack
     #   end
     # end
 
-    # class EmptyDependency
-    #   include WritableDependency
+    class EmptyPart
+      include WritablePart
 
-    #   # :nodoc:
-    #   def initialize(@upstream : Any, @changes : Slice(NodeRef(Changes)), @decorate : Term::Rep -> Term::Rep)
-    #   end
+      # :nodoc:
+      def initialize(@upstream : Any, @changes : Slice(NodeRef(Changes)), @decorate : Term::Rep -> Term::Rep)
+      end
 
-    #   def value? : Term?
-    #   end
-    # end
+      def value? : Term?
+      end
+    end
 
-    # class OccupiedDependency
-    #   include WritableDependency
+    class OccupiedPart
+      include WritablePart
 
-    #   getter value : Term
+      getter value : Term
 
-    #   # :nodoc:
-    #   def initialize(@upstream : Any, @value, @changes : Slice(NodeRef(Changes)), @decorate : Term::Rep -> Term::Rep)
-    #   end
+      # :nodoc:
+      def initialize(@upstream : Any, @value, @changes : Slice(NodeRef(Changes)), @decorate : Term::Rep -> Term::Rep)
+      end
 
-    #   def value? : Term?
-    #     value
-    #   end
-    # end
+      def value? : Term?
+        value
+      end
+    end
 
-    # struct EmptyOutletEntry
-    #   include WritableOutletEntry
+    struct EmptyOutletEntry
+      include WritableOutletEntry
 
-    #   # :nodoc:
-    #   def initialize(
-    #     @target_id : NodeId,
-    #     @outlet : Form::OutletEntry,
-    #     @form : Form,
-    #     @changes : Slice(NodeRef(Changes)),
-    #   )
-    #   end
+      # :nodoc:
+      def initialize(
+        @addr : NodeAddr,
+        @outlet : Form::OutletEntry,
+        @form : Form,
+        @changes : Slice(NodeRef(Changes)),
+      )
+      end
 
-    #   def value? : Term?
-    #   end
-    # end
+      def value? : Term?
+      end
+    end
 
-    # struct OccupiedOutletEntry
-    #   include WritableOutletEntry
+    struct OccupiedOutletEntry
+      include WritableOutletEntry
 
-    #   getter value : Term
+      getter value : Term
 
-    #   # :nodoc:
-    #   def initialize(
-    #     @target_id : NodeId,
-    #     @outlet : Form::OutletEntry,
-    #     @value : Term,
-    #     @form : Form,
-    #     @changes : Slice(NodeRef(Changes)),
-    #   )
-    #   end
+      # :nodoc:
+      def initialize(
+        @addr : NodeAddr,
+        @outlet : Form::OutletEntry,
+        @value : Term,
+        @form : Form,
+        @changes : Slice(NodeRef(Changes)),
+      )
+      end
 
-    #   def value? : Term?
-    #     value
-    #   end
-    # end
+      def value? : Term?
+        value
+      end
+    end
 
-    # struct OccupiedForm
-    #   getter value : Term
+    struct OccupiedForm
+      getter value : Term
 
-    #   # :nodoc:
-    #   def initialize(
-    #     @target_id : NodeId,
-    #     @entries : Slice(Form::Entry),
-    #     @form : Form,
-    #     @changes : Slice(NodeRef(Changes)),
-    #   )
-    #     # Turn the entries into a dict.
-    #     row = Term::Dict.build do |commit|
-    #       @entries.each do |entry|
-    #         case entry
-    #         in Form::OutletEntry
-    #           commit << entry.value # can be nil, in which case nothing is appended
-    #         in Form::FieldEntry
-    #           commit.with(entry.key, entry.value) # value can be nil, in which case nothing is added
-    #         end
-    #       end
-    #     end
+      # :nodoc:
+      def initialize(
+        @addr : NodeAddr,
+        @entries : Slice(Form::Entry),
+        @form : Form,
+        @changes : Slice(NodeRef(Changes)),
+      )
+        # Turn the entries into a dict.
+        row = Term::Dict.build do |commit|
+          @entries.each do |entry|
+            case entry
+            in Form::OutletEntry
+              commit << entry.value # can be nil, in which case nothing is appended
+            in Form::FieldEntry
+              commit.with(entry.key, entry.value) # value can be nil, in which case nothing is added
+            end
+          end
+        end
 
-    #     @value = Term.of(row)
-    #   end
+        @value = Term.of(row)
+      end
 
-    #   def value? : Term?
-    #     value
-    #   end
+      def value? : Term?
+        value
+      end
 
-    #   def write(rep : Term::Rep) : Txn
-    #     # Figure out what changed.
-    #     unless changes = Term.diff?(@value, Term.collapse(rep), depth_limit: 1u32)
-    #       return TxnCancel.new
-    #     end
+      def write(rep : Term::Rep) : Txn
+        write(CellMutation.new(rep))
+      end
 
-    #     # Build a schedule.
-    #     schedule = NodeAddrRouter::Builder(Term?).new
-    #     accepted = true
+      def write(mutation : PartMutation | CellMutation) : Txn
+        rep = mutation.rep
 
-    #     changes.each do |action|
-    #       assert action.prefix.empty?
+        # Figure out what changed.
+        unless changes = Term.diff?(@value, Term.collapse(rep), depth_limit: 1u32)
+          return TxnCancel.new
+        end
 
-    #       next unless entry_index = @entries.index { |entry| entry.key == Term.of(action.key) }
-    #       entry = @entries[entry_index]
+        # Build a schedule.
+        schedule = NodeAddrRouter::Builder(Term?).new
+        accepted = true
 
-    #       pass do
-    #         next unless action.is_a?(Term::Diff::InsertItem)
-    #         next unless entry.is_a?(Form::OutletEntry) && entry.value
+        changes.each do |action|
+          assert action.prefix.empty?
 
-    #         needle = nil
+          entry_index = @entries.index do |candidate|
+            next unless candidate.key == Term.of(action.key)
+            next if action.is_a?(Term::Diff::InsertItem) && candidate.readonly
 
-    #         (0...entry_index).reverse_each do |candidate_index|
-    #           candidate = @entries[candidate_index]
-    #           break unless candidate.is_a?(Form::OutletEntry)
-    #           break unless candidate.value.nil? # we want an empty outlet
-    #           next if candidate.readonly        # we want a writable one
+            case candidate
+            in Form::OutletEntry
+              # Ignore outlet entries without a value unless we're inserting
+              # something at this key.
+              action.is_a?(Term::Diff::InsertItem) || !candidate.value.nil?
+            in Form::FieldEntry
+              true # hit
+            end
+          end
 
-    #           needle = candidate
-    #           break
-    #         end
+          if entry_index.nil?
+            accepted = false
+            break
+          end
 
-    #         if needle.nil?
-    #           accepted = false
-    #           next
-    #         end
+          entry = @entries[entry_index]
 
-    #         entry = needle
-    #       end
-    #       break unless accepted
+          pass do
+            next unless action.is_a?(Term::Diff::InsertItem)
+            next unless entry.is_a?(Form::OutletEntry) && entry.value
 
-    #       if entry.readonly
-    #         accepted = false
-    #         break
-    #       end
+            needle = nil
 
-    #       case action
-    #       in Term::Diff::WithItem, Term::Diff::InsertItem
-    #         schedule[entry.addr] = Term.morph(entry.original, {2, action.item})
-    #       in Term::Diff::WithPair
-    #         schedule[entry.addr] = Term.morph(entry.original, {2, action.value})
-    #       in Term::Diff::DeleteItem, Term::Diff::WithoutPair
-    #         schedule[entry.addr] = Term.morph(entry.original, {2, nil})
-    #       end
-    #     end
+            (0...entry_index).reverse_each do |candidate_index|
+              candidate = @entries[candidate_index]
+              break unless candidate.is_a?(Form::OutletEntry)
+              break unless candidate.value.nil? # we want an empty outlet
+              next if candidate.readonly        # we want a writable one
 
-    #     unless accepted
-    #       return TxnCancel.new
-    #     end
+              needle = candidate
+              break
+            end
 
-    #     value0 = value?
-    #     value1 = rep.empty? ? nil : Term.collapse(rep)
+            if needle.nil?
+              accepted = false
+              next
+            end
 
-    #     # Deliver changes to entries of the form. The result is a term -- the new value
-    #     # for the form, which we propose in the patch.
-    #     Rack.txn(
-    #       Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-    #       Rack.replace(@target_id, Rack.apply(@form, schedule.router)),
-    #     )
-    #   end
-    # end
+            entry = needle
+          end
+          break unless accepted
+
+          if entry.readonly
+            accepted = false
+            break
+          end
+
+          case action
+          in Term::Diff::WithItem, Term::Diff::InsertItem
+            schedule[entry.addr] = Term.morph(entry.original, {2, action.item})
+          in Term::Diff::WithPair
+            schedule[entry.addr] = Term.morph(entry.original, {2, action.value})
+          in Term::Diff::DeleteItem, Term::Diff::WithoutPair
+            schedule[entry.addr] = Term.morph(entry.original, {2, nil})
+          end
+        end
+
+        unless accepted
+          return TxnCancel.new
+        end
+
+        value0 = value?
+        value1 = rep.empty? ? nil : Term.collapse(rep)
+
+        # Deliver changes to entries of the form. The result is a term -- the new value
+        # for the form, which we propose in the patch.
+        Rack.txn(
+          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+          MutationTable.assoc(@addr, NodeMutation.new(Rack.apply(@form, schedule.router))),
+        )
+      end
+    end
   end
 
   defrecord NodeRef(T), addr : NodeAddr, node : T do
@@ -5740,7 +5849,7 @@ module Rack
         #
         #   (part (@src @dst) ...)
         #
-        # ... so we must make sure we've hit the right one. It must be @dst.
+        # ... so we must verify which one we've actually hit. It must be @dst.
         next unless abs_edge == abs_dst
 
         pool << candidate
@@ -5755,114 +5864,146 @@ module Rack
 
       places = Pf::Kit.stack_array(Place::Any, 4)
 
+      # Process forms on the edge (if any).
+      each(FormLeaf, connected_to: abs_edge) do |leaf|
+        form = leaf.node.form
+
+        # Collect entries of the form, such as `rack.field` and `rack.outline`.
+        entries = Pf::Kit.stack_array(Form::Entry, 8)
+        Form.scan(form) do |entry|
+          entries << entry
+        end
+
+        added = false
+        pass do
+          next if form.uniform
+          next unless outlet = entries.single?.as?(Form::OutletEntry)
+
+          case value = outlet.value
+          in Nil
+            places << Place::EmptyOutletEntry.new(leaf.addr, outlet, form, changes)
+          in Term
+            places << Place::OccupiedOutletEntry.new(leaf.addr, outlet, value, form, changes)
+          end
+          added = true
+        end
+
+        next if added
+
+        places << Place::OccupiedForm.new(leaf.addr, entries.to_unsafe_readonly_slice!, form, changes)
+      end
+
       pool.each do |member|
         case node = member.node
         when Cell::Empty, Outlet::Empty, Field::Empty
           places << Place::EmptyCell.new(member.addr, node.original, changes)
         when Cell::Occupied, Outlet::Occupied, Field::Occupied
           places << Place::OccupiedCell.new(member.addr, node.original, node.value, changes)
-        when Part::Backmap, Part::Backsys
-          # (Re-wrap it in NodeRef with a more specific type.)
-          next unless place = part_place?(NodeRef.new(member.addr, node), changes, seen)
+        when Part
+          next unless seen.add?(member.addr) # cycle
+          next unless upstream = place?(member.addr, node.src, seen)
+          next unless upstream.is_a?(Place::Occupied)
+          next unless place = part_place?(node, upstream, changes)
+
           places << place
         end
       end
 
-      # places = Pf::Kit.stack_array(Place::Any, 4)
-
-      # # Process forms on the edge (if any).
-      # each(FormLeaf, connected_to: abs_edge) do |leaf|
-      #   form = leaf.node.form
-
-      #   # Collect entries of the form, such as `rack.field` and `rack.outline`.
-      #   entries = Pf::Kit.stack_array(Form::Entry, 8)
-      #   Form.scan(form) do |entry|
-      #     entries << entry
-      #   end
-
-      #   added = false
-      #   pass do
-      #     next if form.uniform
-      #     next unless outlet = entries.single?.as?(Form::OutletEntry)
-
-      #     case value = outlet.value
-      #     in Nil
-      #       places << Place::EmptyOutletEntry.new(leaf.id, outlet, form, changes.to_unsafe_readonly_slice!)
-      #     in Term
-      #       places << Place::OccupiedOutletEntry.new(leaf.id, outlet, value, form, changes.to_unsafe_readonly_slice!)
-      #     end
-      #     added = true
-      #   end
-
-      #   next if added
-
-      #   places << Place::OccupiedForm.new(leaf.id, entries.to_unsafe_readonly_slice!, form, changes.to_unsafe_readonly_slice!)
-      # end
       places.to_unsafe_readonly_slice!
     end
 
-    private def part_place?(ref : NodeRef(Part::Backmap), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
-      return unless seen.add?(ref.addr)
-      return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
+    # private def places(addr : NodeAddr, edge : Term, seen : Set(NodeAddr)) : Slice(Place::Any)
+    #   abs_edge = resolve(addr, edge)
 
-      env_trace_lists = M1.matches_and_traces(Term[], ref.node.pattern, upstream.value)
-      return if env_trace_lists.empty?
+    #   pool = Pf::Kit.stack_array(NodeRef(Cell) | NodeRef(Outlet) | NodeRef(Field) | NodeRef(Part), 4)
 
-      value = pass do
-        # If there's more than one match, we can make a write-only cell. We can't
-        # make a readable cell because we're unsure about what they would like
-        # to read. For example:
-        #
-        #   (cell @root (1 2 3 4 5))
-        #   (part (@root @n) ⟨±n⟩°)
-        #
-        # Here, @n is write-only and will set all numbers.
-        next unless env_trace_list = env_trace_lists.single?
+    #   each(Cell, connected_to: abs_edge) do |candidate|
+    #     # Cells have just one edge so no worries here.
+    #     pool << candidate
+    #   end
 
-        env, _ = env_trace_list
-        env[ref.node.capture]?
-      end
+    #   each(Outlet, connected_to: abs_edge) do |candidate|
+    #     # Outlets have just one edge so no worries here.
+    #     pool << candidate
+    #   end
 
-      # Note how absence of value isn't that great of a deal. Consider
-      #
-      #   (cell @D {})
-      #   (cell @x 100)
-      #   (part (@D @y) {¦ -y_})
-      #   (feed @x @y)
-      #
-      # Here, even though there's no capture named `y`, we should still have a place
-      # for it, so that the circuit can evolve like so:
-      #
-      #   (cell @D {y: 100})
-      #   (cell @x)
-      #   (part (@D @y) {¦ -y_})
-      #   (feed @x @y)
-      if value.nil?
-        return Place::EmptyBackmapPart.new(upstream, changes, ref.addr, ref.node.capture, env_trace_lists)
-      end
+    #   each(Field, connected_to: abs_edge) do |candidate|
+    #     # Fields have just one edge so no worries here.
+    #     pool << candidate
+    #   end
 
-      Place::OccupiedBackmapPart.new(upstream, changes, ref.addr, ref.node.capture, env_trace_lists, value)
-    end
+    #   each(Part, connected_to: abs_edge) do |candidate|
+    #     abs_dst = resolve(candidate.addr, candidate.node.dst)
+    #     # Parts have two edges:
+    #     #
+    #     #   (part (@src @dst) ...)
+    #     #
+    #     # ... so we must make sure we've hit the right one. It must be @dst.
+    #     next unless abs_edge == abs_dst
 
-    private def part_place?(ref : NodeRef(Part::Backsys), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
-      return unless seen.add?(ref.addr)
-      return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
+    #     pool << candidate
+    #   end
 
-      query = Term.of(Term[].with(ref.node.whole, upstream.value))
-      reply = M1.backmap(ref.node.backsys, query)
-      return unless reply = reply.as_d?
+    #   # Collect changes nodes so that the resulting Place can refer to them.
+    #   changes_pool = Pf::Kit.stack_array(NodeRef(Changes), 4)
+    #   each(Changes, connected_to: abs_edge) do |node|
+    #     changes_pool << node
+    #   end
+    #   changes = changes_pool.to_unsafe_readonly_slice!
 
-      value = reply[ref.node.capture]?
+    #   places = Pf::Kit.stack_array(Place::Any, 4)
 
-      if value.nil?
-        return Place::EmptyBacksysPart.new(upstream, changes, ref.addr, ref.node)
-      end
+    #   pool.each do |member|
+    #     case node = member.node
+    #     when Cell::Empty, Outlet::Empty, Field::Empty
+    #       places << Place::EmptyCell.new(member.addr, node.original, changes)
+    #     when Cell::Occupied, Outlet::Occupied, Field::Occupied
+    #       places << Place::OccupiedCell.new(member.addr, node.original, node.value, changes)
+    #       # when Part::Backmap, Part::Backsys
+    #       #   # (Re-wrap it in NodeRef with a more specific type.)
+    #       #   next unless place = part_place?(NodeRef.new(member.addr, node), changes, seen)
+    #       #   places << place
+    #     end
+    #   end
 
-      Place::OccupiedBacksysPart.new(upstream, changes, ref.addr, ref.node, value)
-    end
+    #   # places = Pf::Kit.stack_array(Place::Any, 4)
 
-    # private def part_place?(node : Part::Backmap, upstream : Place::Occupied, changes : Pf::Kit::HybridArray)
-    #   env_trace_lists = M1.matches_and_traces(Term[], node.pattern, upstream.value)
+    #   # # Process forms on the edge (if any).
+    #   # each(FormLeaf, connected_to: abs_edge) do |leaf|
+    #   #   form = leaf.node.form
+
+    #   #   # Collect entries of the form, such as `rack.field` and `rack.outline`.
+    #   #   entries = Pf::Kit.stack_array(Form::Entry, 8)
+    #   #   Form.scan(form) do |entry|
+    #   #     entries << entry
+    #   #   end
+
+    #   #   added = false
+    #   #   pass do
+    #   #     next if form.uniform
+    #   #     next unless outlet = entries.single?.as?(Form::OutletEntry)
+
+    #   #     case value = outlet.value
+    #   #     in Nil
+    #   #       places << Place::EmptyOutletEntry.new(leaf.id, outlet, form, changes.to_unsafe_readonly_slice!)
+    #   #     in Term
+    #   #       places << Place::OccupiedOutletEntry.new(leaf.id, outlet, value, form, changes.to_unsafe_readonly_slice!)
+    #   #     end
+    #   #     added = true
+    #   #   end
+
+    #   #   next if added
+
+    #   #   places << Place::OccupiedForm.new(leaf.id, entries.to_unsafe_readonly_slice!, form, changes.to_unsafe_readonly_slice!)
+    #   # end
+    #   places.to_unsafe_readonly_slice!
+    # end
+
+    # private def part_place?(ref : NodeRef(Part::Backmap), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
+    #   return unless seen.add?(ref.addr)
+    #   return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
+
+    #   env_trace_lists = M1.matches_and_traces(Term[], ref.node.pattern, upstream.value)
     #   return if env_trace_lists.empty?
 
     #   value = pass do
@@ -5877,12 +6018,10 @@ module Rack
     #     next unless env_trace_list = env_trace_lists.single?
 
     #     env, _ = env_trace_list
-    #     env[node.capture]?
+    #     env[ref.node.capture]?
     #   end
 
-    #   decorate = decoratef(node, upstream, value, env_trace_lists)
-
-    #   # Note how absence of value isn't thatgreat of a deal. Consider
+    #   # Note how absence of value isn't that great of a deal. Consider
     #   #
     #   #   (cell @D {})
     #   #   (cell @x 100)
@@ -5897,81 +6036,140 @@ module Rack
     #   #   (part (@D @y) {¦ -y_})
     #   #   (feed @x @y)
     #   if value.nil?
-    #     return Place::EmptyDependency.new(upstream, changes.to_unsafe_readonly_slice!, decorate)
+    #     return Place::EmptyBackmapPart.new(upstream, changes, ref.addr, ref.node.capture, env_trace_lists)
     #   end
 
-    #   Place::OccupiedDependency.new(upstream, value, changes.to_unsafe_readonly_slice!, decorate)
+    #   Place::OccupiedBackmapPart.new(upstream, changes, ref.addr, ref.node.capture, env_trace_lists, value)
     # end
 
-    # private def part_place?(node : Part::Backsys, upstream : Place::Occupied, changes : Pf::Kit::HybridArray)
-    #   query = Term.of(Term[].with(node.whole, upstream.value))
-    #   reply = M1.backmap(node.backsys, query)
+    # private def part_place?(ref : NodeRef(Part::Backsys), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
+    #   return unless seen.add?(ref.addr)
+    #   return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
+
+    #   query = Term.of(Term[].with(ref.node.whole, upstream.value))
+    #   reply = M1.backmap(ref.node.backsys, query)
     #   return unless reply = reply.as_d?
 
-    #   value = reply[node.capture]?
-    #   decorate = decoratef(node, upstream, value)
+    #   value = reply[ref.node.capture]?
 
     #   if value.nil?
-    #     return Place::EmptyDependency.new(upstream, changes.to_unsafe_readonly_slice!, decorate)
+    #     return Place::EmptyBacksysPart.new(upstream, changes, ref.addr, ref.node)
     #   end
 
-    #   Place::OccupiedDependency.new(upstream, value, changes.to_unsafe_readonly_slice!, decorate)
+    #   Place::OccupiedBacksysPart.new(upstream, changes, ref.addr, ref.node, value)
     # end
 
-    # private def decoratef(node : Part::Backmap, upstream : Place::Occupied, input : Term?, env_trace_lists : M1::EnvTraceList)
-    #   ->(rep : Term::Rep) do
-    #     if input == rep.single? # Unchanged
-    #       return Term.rep(upstream.value)
-    #     end
+    private def part_place?(node : Part::Backmap, upstream : Place::Occupied, changes : Slice(NodeRef(Changes)))
+      env_trace_lists = node.matches_and_traces(upstream.value)
+      return if env_trace_lists.empty?
 
-    #     backspec = pass do
-    #       # Having an empty rep should remove `1`:
-    #       #
-    #       #   (cell @root (+ 1 2))
-    #       #   (part (@root @a) (+ a_ _))
-    #       #   (discard @a)
-    #       #
-    #       # like so:
-    #       #
-    #       #   (cell @root (+ 2))
-    #       unless goal = rep.single?
-    #         next Term[].with({node.capture}, rep)
-    #       end
+      value = pass do
+        # If there's more than one match, we can make a write-only cell. We can't
+        # make a readable cell because we're unsure about what they would like
+        # to read. For example:
+        #
+        #   (cell @root (1 2 3 4 5))
+        #   (part (@root @n) ⟨±n⟩°)
+        #
+        # Here, @n is write-only and will set all numbers.
+        next unless env_trace_list = env_trace_lists.single?
 
-    #       if goal.type.dict? || goal.type.symbol?
-    #         Term[].with(node.capture, {:"^verbatim", goal})
-    #       else
-    #         # Do not waste time doing ^verbatim stuff on terms that cannot cause
-    #         # us trouble: booleans, numbers, etc.
-    #         Term[].with(node.capture, goal)
-    #       end
-    #     end
+        env, _ = env_trace_list
+        env[node.capture]?
+      end
 
-    #     backmap = {env_trace_lists, backspec}
-    #     M1.backmapR({backmap}, upstream.value)
-    #   end
-    # end
+      decorate = decoratef(node, upstream, value, env_trace_lists)
 
-    # private def decoratef(node : Part::Backsys, upstream : Place::Occupied, input : Term?)
-    #   ->(rep : Term::Rep) do
-    #     if input == rep.single? # Unchanged
-    #       return Term.rep(upstream.value)
-    #     end
+      # Note how absence of value isn't thatgreat of a deal. Consider
+      #
+      #   (cell @D {})
+      #   (cell @x 100)
+      #   (part (@D @y) {¦ -y_})
+      #   (feed @x @y)
+      #
+      # Here, even though there's no capture named `y`, we should still have a place
+      # for it, so that the circuit can evolve like so:
+      #
+      #   (cell @D {y: 100})
+      #   (cell @x)
+      #   (part (@D @y) {¦ -y_})
+      #   (feed @x @y)
+      if value.nil?
+        return Place::EmptyPart.new(upstream, changes, decorate)
+      end
 
-    #     query = Term.of(Term[]
-    #       .with(node.whole, upstream.value)
-    #       .with(node.capture, Term.collapse(rep))
-    #     )
-    #     reply = M1.backmap(node.backsys, query)
+      Place::OccupiedPart.new(upstream, value, changes, decorate)
+    end
 
-    #     if reply = reply.as_d?
-    #       successor = reply[node.whole]?
-    #       successor ? Term.rep(successor) : Term.rep
-    #     else
-    #       Term.rep(upstream.value)
-    #     end
-    #   end
-    # end
+    private def part_place?(node : Part::Backsys, upstream : Place::Occupied, changes : Slice(NodeRef(Changes)))
+      query = Term.of(Term[].with(node.whole, upstream.value))
+      reply = M1.backmap(node.backsys, query)
+      return unless reply = reply.as_d?
+
+      value = reply[node.capture]?
+      decorate = decoratef(node, upstream, value)
+
+      if value.nil?
+        return Place::EmptyPart.new(upstream, changes, decorate)
+      end
+
+      Place::OccupiedPart.new(upstream, value, changes, decorate)
+    end
+
+    private def decoratef(node : Part::Backmap, upstream : Place::Occupied, input : Term?, env_trace_lists : M1::EnvTraceList)
+      ->(rep : Term::Rep) do
+        if input == rep.single? # Unchanged
+          return Term.rep(upstream.value)
+        end
+
+        backspec = pass do
+          # Having an empty rep should remove `1`:
+          #
+          #   (cell @root (+ 1 2))
+          #   (part (@root @a) (+ a_ _))
+          #   (discard @a)
+          #
+          # like so:
+          #
+          #   (cell @root (+ 2))
+          unless goal = rep.single?
+            next Term[].with({node.capture}, rep)
+          end
+
+          if goal.type.dict? || goal.type.symbol?
+            Term[].with(node.capture, {:"^verbatim", goal})
+          else
+            # Do not waste time doing ^verbatim stuff on terms that cannot cause
+            # us trouble: booleans, numbers, etc.
+            Term[].with(node.capture, goal)
+          end
+        end
+
+        backmap = {env_trace_lists, backspec}
+        M1.backmapR({backmap}, upstream.value)
+      end
+    end
+
+    private def decoratef(node : Part::Backsys, upstream : Place::Occupied, input : Term?)
+      ->(rep : Term::Rep) do
+        if input == rep.single? # Unchanged
+          return Term.rep(upstream.value)
+        end
+
+        query = Term.of(Term[]
+          .with(node.whole, upstream.value)
+          .with(node.capture, Term.collapse(rep))
+        )
+        reply = M1.backmap(node.backsys, query)
+
+        if reply = reply.as_d?
+          successor = reply[node.whole]?
+          successor ? Term.rep(successor) : Term.rep
+        else
+          Term.rep(upstream.value)
+        end
+      end
+    end
 
     private def place?(addr : NodeAddr, edge : Term, seen : Set(NodeAddr)) : Place::Any?
       places(addr, edge, seen).single?
@@ -8259,10 +8457,20 @@ module Rack
     def_equals_and_hash @keys, values
   end
 
-  alias Mutation = ReplaceMutation | PartMutation
+  alias Mutation = NodeMutation | CellMutation | PreparedCellMutation | PartMutation # ReplaceMutation | PartMutation
 
-  defrecord ReplaceMutation, term : Term
-  defrecord PartMutation, leaf_part : Place::Part, rep : Term::Rep
+  # Asks a node to replace itself completely with *successor*.
+  defrecord NodeMutation, successor : Term
+
+  # Asks a cell node to set its value to *rep*.
+  defrecord CellMutation, rep : Term::Rep
+
+  defrecord PreparedCellMutation, rep : Term::Rep, original : Term
+
+  # Asks a cell node to set its part to *rep*. *path* is a path through `rack.part`
+  # nodes leading to *rep*.
+  # defrecord PartMutation, path : Slice(NodeAddr), rep : Term::Rep
+  defrecord PartMutation, rep : Term::Rep
 
   alias Txn = MutationTable | TxnCancel
 
@@ -8279,6 +8487,10 @@ module Rack
     def self.assoc(addr : NodeAddr, mutation : Mutation) : MutationTable
       table = NodeTable(Slice(Mutation)).new
       new(table.assoc(addr, Slice[mutation.as(Mutation)]))
+    end
+
+    def simple? : Bool
+      @table.all? { |_, mutations| mutations.single?.as?(PreparedCellMutation) }
     end
 
     def each_mutation(& : NodeAddr, Mutation ->) : Nil
@@ -8299,14 +8511,9 @@ module Rack
   # rejection at the appropriate top-level point.
   defrecord TxnCancel
 
-  # Constructs a direct replacement Txn.
-  def replace(addr : NodeAddr, term : Term) : Txn
-    MutationTable.assoc(addr, ReplaceMutation.new(term))
-  end
-
-  # :ditto:
-  def replace(ref : NodeRef, term : Term) : Txn
-    MutationTable.assoc(ref.addr, ReplaceMutation.new(term))
+  # Constructs a `NodeMutation` transaction.
+  def replace(ref : NodeRef, node : Term) : Txn
+    MutationTable.assoc(ref.addr, NodeMutation.new(node))
   end
 
   # Constructs an empty transaction.
@@ -8317,7 +8524,7 @@ module Rack
   # Constructs a transaction using `Term.morph` with *morphseq* over the original term
   # of the *ref*erred node.
   def txn(ref : NodeRef, *morphseq) : Txn
-    replace(ref.addr, Term.morph(ref.node.original, *morphseq))
+    replace(ref, Term.morph(ref.node.original, *morphseq))
   end
 
   def txn(objects : Enumerable(T), & : T, Int32 -> Txn?) : Txn forall T
@@ -8414,7 +8621,7 @@ module Rack
       end
 
       # Throw in a sanity check just to be sure.
-      assert src.cell_addr == proposed_src.cell_addr
+      assert src.addr == proposed_src.addr
     end
 
     {graph, roots, src || raise ArgumentError.new}
@@ -8785,11 +8992,413 @@ module Rack
     mergetab
   end
 
+  def absorb(hg : Hypergraph, trie : Hash, node : Cell::Empty, roots : Set(NodeAddr)) : Term::Rep
+    Term.rep
+  end
+
+  def absorb(hg : Hypergraph, trie : Hash, node : Cell::Occupied, roots : Set(NodeAddr)) : Term::Rep
+    candidates = [] of Term::Rep
+
+    roots.each do |addr|
+      successor = Hypergraph.descend(hg.root, addr)
+      assert successor.is_a?(Part)
+
+      rep = absorb(hg, trie, addr, successor, node.value)
+      candidates << rep
+    end
+
+    pp! candidates
+
+    raise ""
+  end
+
+  def absorb(hg : Hypergraph, trie : Hash, addr : NodeAddr, node : Part::Backmap, whole : Term) : Term::Rep
+    matches = M1.matches_and_traces(Term[], node.pattern, whole)
+    if matches.empty?
+      return Term.rep(whole)
+    end
+
+    fanout, reps = trie[addr]
+    # *reps* is replacements designated for this part.
+
+    candidates = Pf::Kit.stack_array(Term::Rep, 4)
+    candidates.concat(reps)
+
+    pass do
+      # If there's more than one match, we can make a write-only cell. We can't
+      # make a readable cell because we're unsure about what they would like
+      # to read. For example:
+      #
+      #   (cell @root (1 2 3 4 5))
+      #   (part (@root @n) ⟨±n⟩°)
+      #
+      # Here, @n is write-only and will set all numbers.
+      next unless match = matches.single?
+      env, _ = match
+      next unless value = env[node.capture]?
+
+      fanout.each do |successor_addr|
+        successor = Hypergraph.descend(hg.root, successor_addr)
+        assert successor.is_a?(Part)
+
+        rep = absorb(hg, trie, successor_addr, successor, value)
+        candidates << rep
+      end
+    end
+
+    wholes = Pf::Kit.stack_array(Term, 4)
+
+    candidates.each do |candidate|
+      backspec = absorb_backspec(node.capture, candidate)
+      backmap = {matches, backspec}
+      backsys = {backmap}
+      wholes << Term.collapse(M1.backmapR(backsys, whole))
+    end
+
+    reference = whole
+    programs = Pf::Kit.stack_array(Array(Term::Diff::Action), 4)
+
+    wholes.each do |candidate|
+      next unless program = Term.diff?(reference, candidate)
+      programs << program
+    end
+
+    pp! program
+
+    # results = reps.map:
+    #   construct backspec
+    #   term = do backmap
+    #
+    # if just one result:
+    #   return it
+    #
+    # reference = matchee
+    # programs = results.map
+    #   diff(reference, result)
+    #
+    # for each program in programs
+    #   for each other program:
+    #     if they are incompatible:
+    #       reject both programs
+    #
+    # diff(results)
+
+    # (part (@xs @x) (x_ _*))
+    # (part (@x @a) (a_ _))
+    # (part (@x @b) (_ b_))
+
+    raise ""
+  end
+
+  def absorb(hg : Hypergraph, trie : Hash, addr : NodeAddr, node : Part::Backsys, matchee : Term) : {Term::Rep, Pf::USet32}
+    raise ""
+  end
+
+  # def absorb(hg : Hypergraph, trie : Hash, node : Part::Backmap, matchee : Term, fanout : Set(NodeAddr)) : {Term::Rep, Pf::USet32, Pf::USet32}
+
+  #   pp! candidates
+  #   pp! declined
+
+  #   raise ""
+  # end
+
+  # def absorb(hg : Hypergraph, trie : Hash, node : Part::Backsys, matchee : Term, fanout : Set(NodeAddr)) : {Term::Rep, Pf::USet32, Pf::USet32}
+  #   raise ""
+  # end
+
+  # A cell can process `PartMutation`s and `CellMutation`s. It declines
+  # all other mutations.
+  def absorb(hg : Hypergraph, node : Cell, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    # Handle the typical case first.
+    pass do
+      next unless commit = commits.single?
+      next unless mutation = commit.mutation.as?(CellMutation)
+
+      if mutation.rep.empty?
+        successor = Term.morph(node.original, {2, nil})
+      else
+        successor = Term.morph(node.original, {2, Term.collapse(mutation.rep)})
+      end
+      return [MergeCommit.new(Pf::USet32[commit.txn_id], successor)], Pf::USet32[]
+    end
+
+    declined = Pf::USet32[]
+
+    # Find out which commits to decline. Typically we decline no commits.
+    commits.each do |commit|
+      case commit.mutation
+      in PartMutation, CellMutation
+      in NodeMutation
+        declined = declined.add(commit.txn_id)
+      end
+    end
+
+    trie = {} of NodeAddr => {Set(NodeAddr), Array(Term::Rep)}
+    roots = Set(NodeAddr).new
+
+    # Populate the part trie.
+    commits.each do |commit|
+      next if commit.txn_id.in?(declined)
+
+      mutation = commit.mutation
+      assert mutation.is_a?(PartMutation) || mutation.is_a?(CellMutation)
+      next unless mutation.is_a?(PartMutation)
+      assert mutation.path.present?
+
+      root = mutation.path.first
+      roots << root
+
+      fanout, reps = trie.put_if_absent(root) { {Set(NodeAddr).new, [] of Term::Rep} }
+      mutation.path.rest.each do |addr|
+        fanout << addr
+        fanout, reps = trie.put_if_absent(addr) { {Set(NodeAddr).new, [] of Term::Rep} }
+      end
+      reps << mutation.rep
+    end
+
+    # Absorb part roots into
+
+    pp! absorb(hg, trie, node, roots)
+
+    # Handle cell mutations.
+
+    raise ""
+  end
+
+  # An arbitrary node can process `NodeMutation`s. It declines all
+  # other mutations.
+  def absorb(hg : Hypergraph, node : Node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    merge_commits = [] of MergeCommit
+    declined = Pf::USet32[]
+
+    # Find out which commits to decline. Typically we decline no commits.
+    commits.each do |commit|
+      case commit.mutation
+      in NodeMutation
+      in PartMutation, CellMutation
+        declined = declined.add(commit.txn_id)
+      end
+    end
+
+    # Populate the merge table with accepted commits.
+    commits.each do |commit|
+      next if commit.txn_id.in?(declined)
+
+      mutation = commit.mutation
+      assert mutation.is_a?(NodeMutation)
+
+      merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.successor)
+    end
+
+    {merge_commits, declined}
+  end
+
+  defrecord CoalescedCellMutation, txn_ids : Pf::USet32, rep : Term::Rep
+
+  def coalesce(reference : Term, commits : Array(Commit)) : {Array(CoalescedCellMutation), Pf::USet32}
+    offspring = [] of CoalescedCellMutation
+    declined = Pf::USet32[]
+
+    programs = Pf::Kit.stack_array(Array(Term::Diff::Action), 4)
+    program_txn_ids = Pf::Kit.stack_array(UInt32, 4)
+
+    commits.each do |commit|
+      next unless mutation = commit.mutation.as?(PartMutation)
+
+      if mutation.rep.empty?
+        # For example:
+        #
+        #   (cell @x 100)
+        #   (part (@x @y) y_)
+        #   (discard @y)
+        offspring << CoalescedCellMutation.new(Pf::USet32[commit.txn_id], mutation.rep)
+        next
+      end
+
+      successor = Term.collapse(mutation.rep)
+      unless program = Term.diff?(reference, successor)
+        # For example:
+        #
+        #   (cell @x 100)
+        #   (part (@x @y) y_)
+        #   (feed @z @y)
+        #   (cell @z 200) ;; 200 != 100, so diff?() returns `nil`
+        offspring << CoalescedCellMutation.new(Pf::USet32[commit.txn_id], mutation.rep)
+        next
+      end
+
+      # For example:
+      #
+      #   (cell @x {a: 100, b: 200})
+      #   (part (@x @a) {¦ a_}) ;; changing @a produces programs[0]
+      #   (part (@x @b) {¦ b_}) ;; changing @b produces programs[1]
+      programs << program
+      program_txn_ids << commit.txn_id
+    end
+
+    if programs.empty?
+      return offspring, declined
+    end
+
+    # Find conflicting programs.
+    conflicts = Pf::USet32[]
+
+    (0u32...programs.size.to_u32).each_with_index do |i|
+      next if i.in?(conflicts)
+
+      p = programs[i]
+
+      (i + 1...programs.size.to_u32).each do |j|
+        next if j.in?(conflicts)
+
+        q = programs[j]
+        next if Term::Diff.compatible?(p, q)
+
+        conflicts = conflicts.add(i).add(j)
+      end
+    end
+
+    # Carry out mutation.
+    pass do
+      accepted = Pf::USet32[]
+      mutation = Term::Diff::Mutation.new
+
+      programs.zip(program_txn_ids, 0u32...programs.size.to_u32) do |program, txn_id, i|
+        # Decline transactions associated with conflicting programs.
+        if i.in?(conflicts)
+          declined = declined.add(txn_id)
+          next
+        end
+
+        program.each { |action| mutation << action }
+        accepted = accepted.add(txn_id)
+      end
+
+      dict0 = reference.as_d
+      dict1 = mutation.apply(dict0)
+      offspring << CoalescedCellMutation.new(accepted, Term.rep_of(dict1))
+    end
+
+    {offspring, declined}
+  end
+
+  # Coalesces nodes that behave like empty cells. They look like [_ _], where [_ _ ⏏] is
+  # intended for a value stored in the node.
+  #
+  # Empty cells and other empty cell-like nodes understand `CellMutation`s.
+  def coalesce_empty_cell_like(node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    merge_commits = [] of MergeCommit
+    declined = Pf::USet32[]
+
+    commits.each do |commit|
+      case mutation = commit.mutation
+      in NodeMutation, PartMutation
+        declined = declined.add(commit.txn_id)
+      in CellMutation, PreparedCellMutation
+        value = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
+        merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], Term.morph(node.original, {2, value}))
+      end
+    end
+
+    {merge_commits, declined}
+  end
+
+  # Coalesces nodes that behave like occupied cells. They look like [_ _ value_].
+  #
+  # Occupied cells and other occupied cell-like nodes understand `CellMutation`s and
+  # `PartMutation`s. The latter are coalesced into a single `CellMutation`. Later, it
+  # can potentially compete with other `CellMutation`s (according to the cell's
+  # merge policy).
+  def coalesce_occupied_cell_like(node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    merge_commits = [] of MergeCommit
+    coalesced, declined = coalesce(node.value, commits)
+
+    commits.each do |commit|
+      case mutation = commit.mutation
+      in NodeMutation, PartMutation
+      in CellMutation, PreparedCellMutation
+        value = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
+        merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], Term.morph(node.original, {2, value}))
+      end
+    end
+
+    coalesced.each do |commit|
+      value = commit.rep.empty? ? nil : Term.collapse(commit.rep)
+      merge_commits << MergeCommit.new(commit.txn_ids, Term.morph(node.original, {2, value}))
+    end
+
+    {merge_commits, declined}
+  end
+
+  # Generic nodes understand `NodeMutation`.
+  def coalesce_generic(node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    merge_commits = [] of MergeCommit
+    declined = Pf::USet32[]
+
+    commits.each do |commit|
+      case mutation = commit.mutation
+      in CellMutation, PreparedCellMutation, PartMutation
+        declined = declined.add(commit.txn_id)
+      in NodeMutation
+        merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.successor)
+      end
+    end
+
+    {merge_commits, declined}
+  end
+
+  def coalesce(node : Node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    case node
+    when Cell::Empty, Outlet::Empty, Field::Empty
+      coalesce_empty_cell_like(node, commits)
+    when Cell::Occupied, Outlet::Occupied, Field::Occupied
+      coalesce_occupied_cell_like(node, commits)
+    else
+      coalesce_generic(node, commits)
+    end
+  end
+
   def merge(hg : Hypergraph, txns : Indexable(Txn)) : ReplacementTable
+    # Immediately, try handling the typical case as quickly as possible. Our general
+    # algorithm is fairly slow.
+    pass do
+      next unless txn = txns.single?
+      next unless txn.is_a?(MutationTable)
+      next unless txn.simple?
+      # A *simple* transaction consists of:
+      #   addr => [PreparedCellMutation]
+
+      replacements = ReplacementTable.new
+
+      txn.each_mutation do |addr, mutation|
+        assert mutation.is_a?(PreparedCellMutation)
+        value = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
+        replacements << {addr, Term.morph(mutation.original, {2, value})}
+      end
+
+      return replacements
+    end
+
     commits = flatten(txns)
-    mergetab, txns_declined = absorb(commits)
-    resolve(mergetab, txns_declined) do |addr|
+
+    # Prefetch ground nodes onto the stack (most of the times).
+    gnds = Pf::Kit.stack_array({NodeAddr, IGnd})
+    commits.each_key do |addr|
       gnd = Hypergraph.descend_gnd(hg.root, addr)
+      gnds << {addr, gnd}
+    end
+
+    txns_declined = Pf::USet32[]
+
+    mergetab = commits.transform_values do |bucket, addr|
+      _, gnd = gnds.find! { |key, _| key == addr }
+      merge_commits, declined = coalesce(gnd, bucket)
+      txns_declined += declined
+      merge_commits
+    end
+
+    resolve(mergetab, txns_declined) do |addr|
+      _, gnd = gnds.find! { |key, _| key == addr }
       {gnd.original, gnd.merge_policy}
     end
   end

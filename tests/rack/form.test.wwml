@@ -1395,8 +1395,17 @@
       (outlet @y)
       (outlet @z))
     (cell @xs (1 2 3))
-    (feed (@xs back) (@xf front))) ;; clogs
+    (feed (@xs back) (@xf front)))
 
+  (frame
+    (form @xf
+      (outlet @x 3)
+      (outlet @y)
+      (outlet @z))
+    (cell @xs (1 2))
+    (feed (@xs back) (@xf front)))
+
+  ;; clogs
   end)
 
 (rack
@@ -1445,6 +1454,26 @@
     (cell @xs (1 2 3))
     (feed (@xs front) (@xf back)))
 
+  (frame
+    (form @xf
+      (group
+        (outlet @x 1)
+        (outlet (readonly (space @y))))
+      (outlet @z))
+
+    (cell @xs (2 3))
+    (feed (@xs front) (@xf back)))
+
+  (frame
+    (form @xf
+      (group
+        (outlet @x 1)
+        (outlet (readonly (space @y))))
+      (outlet @z 2))
+
+    (cell @xs (3))
+    (feed (@xs front) (@xf back)))
+
   end)
 
 (rack
@@ -1485,9 +1514,25 @@
       (outlet @x 101)
       (outlet @y 200)
       (outlet @z 300)
-      (field @foo 101)
+      (field @foo 102)
       (field @bar 101))
-    (reading @xf (100 200 300 foo: 100 bar: 200))
+    (reading @xf (101 300 foo: 101))
+    (backsys @xf
+      [±n _ _] <> {n: ^(+ n 1)}
+      [_ m_ _] <> {(m): ()}
+      [_ `m _] <> {m: 200}
+      {¦ ±foo} <> {foo: ^(+ foo 1)}
+      {¦ bar_} <> {(bar): ()}
+      (±n _* ⍊ -bar_) <> {bar: ^n}))
+
+  (frame
+    (form @xf
+      (outlet @x 102)
+      (outlet @y)
+      (outlet @z 300)
+      (field @foo 103)
+      (field @bar))
+    (reading @xf (101 200 300 foo: 102 bar: 101))
     (backsys @xf
       [±n _ _] <> {n: ^(+ n 1)}
       [_ m_ _] <> {(m): ()}

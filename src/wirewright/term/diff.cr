@@ -65,10 +65,12 @@ struct Ww::Term
     def diff?(reference : Term, successor : Term, depth_limit : UInt32) : Array(Action)?
       return unless reference.type == successor.type
 
-      if depth_limit.zero? || !reference.type.dict?
-        # Types are equal, therefore !successor.type.dict?
-        return reference == successor ? [] of Action : nil
+      if reference == successor
+        return [] of Action
       end
+
+      return if depth_limit.zero?
+      return unless reference.type.dict?
 
       # Types are equal, therefore successor.type.dict?
       reference = reference.as_d
@@ -247,17 +249,25 @@ struct Ww::Term
 
       case {l, r}
       in {InsertItem, _}, {_, InsertItem}
-        false
+        false # no conflict
       in {ItemAction, PairAction}, {PairAction, ItemAction}
         overwrites?(lpath, rpath)
       in {WithItem, WithItem}
-        overwrites?(lpath, rpath) || (lpath == rpath && l.item != r.item)
+        if {lpath, l.item} == {rpath, r.item}
+          return false # no conflict
+        end
+
+        overwrites?(lpath, rpath)
       in {WithItem, DeleteItem}, {DeleteItem, WithItem}
-        overwrites?(lpath, rpath) || lpath == rpath
+        overwrites?(lpath, rpath)
       in {DeleteItem, DeleteItem}
         overwrites?(lpath, rpath) && lpath != rpath # Deletes of the same item do not conflict
       in {WithPair, WithPair}
-        overwrites?(lpath, rpath) || (lpath == rpath && l.value != r.value)
+        if {lpath, l.value} == {rpath, r.value}
+          return false # no conflict
+        end
+
+        overwrites?(lpath, rpath)
       in {WithPair, WithoutPair}, {WithoutPair, WithPair}
         overwrites?(lpath, rpath) || lpath == rpath
       in {WithoutPair, WithoutPair}
