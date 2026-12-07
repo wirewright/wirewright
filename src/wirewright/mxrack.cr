@@ -30,9 +30,6 @@
 module Ww::MxRack
   extend self
 
-  alias MediaProgramQueue = BlockingQueue(MediaProgram)
-  alias MediaProgram = WindowProgram
-
   FORCED_REMOTE_HEADS = Set{Term.of(:slot), Term.of(:rule), Term.of(:backmap)}
 
   # An implementation of a very simple three-way merge with MxRack-specific heuristics.
@@ -167,6 +164,7 @@ require "./mxrack/adjust"
 require "./mxrack/classifier"
 require "./mxrack/input"
 require "./mxrack/mouse"
+require "./mxrack/wm"
 require "./mxrack/window"
 require "./mxrack/sdl_loop"
 require "./mxrack/textoscope"

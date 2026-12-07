@@ -1094,6 +1094,19 @@ struct Range
 end
 
 class String
+  # Converts the first character of this string (if any) to uppercase.
+  def ucfirst : String
+    if empty?
+      return self
+    end
+
+    String.build(bytesize) do |io|
+      first = self[0]
+      io << first.upcase
+      io.write(to_slice[first.bytesize..])
+    end
+  end
+
   def present? : Bool
     !empty?
   end

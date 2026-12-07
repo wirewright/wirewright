@@ -1,11 +1,5 @@
-module Rack
+module ::Ww::Rack
   extend self
-
-  # # An integer used to identify a node in a hypergraph. Node ids are a more
-  # # lightweight alternative to a `NodeAddr`, with the added benefit of being
-  # # able to use `Pf::USet32` for storage and management of node ids. The drawback
-  # # is more complex lookup code on `Hypergraph`'s end.
-  # alias NodeId = UInt32
 
   # Represents the address of a node in a circuit.
   #
@@ -179,389 +173,6 @@ module Rack
   defrecord MergeDiff, depth_limit : UInt32
   defrecord MergeSeq
 
-  # alias Patch = PatchTable | PatchCancel
-
-  # # An immutable map of node ids to replacement terms.
-  # struct PatchTable
-  #   include Enumerable({NodeId, Term})
-
-  #   # :nodoc:
-  #   def initialize(@keys : Pf::USet32, @valuesptr : Term*)
-  #   end
-
-  #   # :nodoc:
-  #   def self.new(keys : Pf::USet32, values : Slice(Term)) : PatchTable
-  #     assert keys.size == values.size
-
-  #     new(keys, values.to_unsafe)
-  #   end
-
-  #   # Constructs an empty patch.
-  #   def self.new : PatchTable
-  #     new(keys: Pf::USet32.new, valuesptr: Pointer(Term).null)
-  #   end
-
-  #   # Constructs a patch replacing one *id* with *rep*.
-  #   def self.assoc(id : NodeId, rep : Term) : PatchTable
-  #     new.assoc(id, rep)
-  #   end
-
-  #   # Returns `true` if *a* and *b* are *definitely* compatible. Returns `false` if
-  #   # they are *probably* incompatible.
-  #   def self.compatible?(a : PatchTable, b : PatchTable) : Bool
-  #     !a.@keys.intersects?(b.@keys)
-  #   end
-
-  #   # Returns `true` if all of *patches* are *definitely* compatible, and thus can
-  #   # be safely merged. Returns `false` if they are *probably* incompatible.
-  #   def self.compatible?(patches : Indexable(PatchTable)) : Bool
-  #     patches.each_with_index do |patch0, i|
-  #       patches.each_with_index do |patch1, j|
-  #         next if i == j
-  #         next if compatible?(patch0, patch1)
-  #         return false # probably incompatible
-  #       end
-  #     end
-
-  #     true # compatible
-  #   end
-
-  #   protected def values : Slice(Term)
-  #     @valuesptr.to_slice(@keys.size)
-  #   end
-
-  #   def size : Int32
-  #     @keys.size
-  #   end
-
-  #   # Returns `true` if this patch includes a replacement for a node with the given *id*.
-  #   def includes?(id : NodeId) : Bool
-  #     @keys.includes?(id)
-  #   end
-
-  #   def intersects?(ids : Pf::USet32) : Bool
-  #     @keys.intersects?(ids)
-  #   end
-
-  #   # Returns the replacement term associated with the given *id*.
-  #   def []?(id : NodeId) : Term?
-  #     return unless id.in?(@keys)
-
-  #     @valuesptr[@keys.rank(id)]
-  #   end
-
-  #   # Yields each node id and replacement term in this patch.
-  #   def each(& : {NodeId, Term} ->) : Nil
-  #     @keys.each_with_index do |id, index|
-  #       yield({id, @valuesptr[index]})
-  #     end
-  #   end
-
-  #   def each(*, in mask : Pf::USet32, & : {NodeId, Term} ->) : Nil
-  #     if @keys.size < mask.size
-  #       @keys.each_with_index do |id, index|
-  #         next unless id.in?(mask)
-  #         yield({id, @valuesptr[index]})
-  #       end
-  #     else
-  #       mask.each do |id|
-  #         next unless id.in?(@keys)
-  #         yield({id, @valuesptr[@keys.rank(id)]})
-  #       end
-  #     end
-  #   end
-
-  #   # Adds or updates this patch with a new replacement term *rep* for *id*.
-  #   # Returns the resulting patch.
-  #   def assoc(id : NodeId, rep : Term) : PatchTable
-  #     index = @keys.rank(id)
-
-  #     if id.in?(@keys) # update at index
-  #       return PatchTable.new(@keys, Slice.join({values.trim(index)}, {rep}, {values + index + 1}))
-  #     end
-
-  #     # insert at index
-  #     PatchTable.new(@keys.add(id), Slice.join({values.trim(index)}, {rep}, {values + index}))
-  #   end
-
-  #   # Removes the replacement for *id* from this patch, if any. Returns
-  #   # the resulting patch.
-  #   def dissoc(id : NodeId) : PatchTable
-  #     unless id.in?(@keys)
-  #       return self
-  #     end
-
-  #     index = @keys.rank(id)
-  #     assert index < @keys.size
-
-  #     PatchTable.new(@keys.delete(id), Slice.join({values.trim(index)}, Tuple.new, {values + index + 1}))
-  #   end
-
-  #   # Removes patches to nodes with id in *ids*.
-  #   def dissoc(ids : Pf::USet32) : PatchTable
-  #     if ids.size < size
-  #       return ids.reduce(self) { |patch, id| patch.dissoc(id) }
-  #     end
-
-  #     reduce(self) do |proposal, (id, _)|
-  #       id.in?(ids) ? proposal.dissoc(id) : proposal
-  #     end
-  #   end
-
-  #   def pretty_print(pp)
-  #     pp.list("PatchTable[", self, "]") do |id, rep|
-  #       pp.group do
-  #         id.pretty_print(pp)
-  #         pp.text " =>"
-  #         pp.nest do
-  #           pp.breakable
-  #           rep.pretty_print(pp)
-  #         end
-  #       end
-  #     end
-  #   end
-
-  #   def_equals_and_hash @keys, values
-  # end
-
-  # defrecord PatchCancel
-
-  # # :nodoc:
-  # defrecord MergeNode,
-  #   reference : Term,
-  #   policy : MergePolicy,
-  #   successors : Array(MergeNodeSuccessor),
-  #   copying: true
-
-  # # :nodoc:
-  # defrecord MergeNodeSuccessor,
-  #   term : Term,
-  #   proposal_indices : Pf::USet32,
-  #   copying: true
-
-  # private def merge_graph_prune!(merge_graph, proposals_rejected) : Nil
-  #   merge_graph.each do |_, merge_node|
-  #     (0...merge_node.successors.size).reverse_each do |successor_index|
-  #       successor = merge_node.successors[successor_index]
-
-  #       # Leave only indices that were not rejected.
-  #       proposal_indices = successor.proposal_indices - proposals_rejected
-
-  #       # Fast path if all member proposal indices were accepted.
-  #       next if successor.proposal_indices.size == proposal_indices.size
-
-  #       # We've rejected the entire successor.
-  #       if proposal_indices.empty?
-  #         merge_node.successors.delete_at(successor_index)
-  #         next
-  #       end
-
-  #       merge_node.successors[successor_index] = successor.copy_with(proposal_indices: proposal_indices)
-  #     end
-  #   end
-  # end
-
-  # private def difftab_prune!(difftab, proposals_rejected) : Nil
-  #   difftab.each do |_, diffs|
-  #     # Go in reverse so that we can remove while we're iterating.
-  #     (0...diffs.size).reverse_each do |diff_index|
-  #       actions, proposal_indices0 = diffs[diff_index]
-  #       proposal_indices1 = proposals_rejected - proposal_indices0
-  #       next if proposal_indices0.size == proposal_indices1.size # Unchanged
-
-  #       if proposal_indices1.empty?
-  #         diffs.delete_at(diff_index)
-  #         next
-  #       end
-
-  #       diffs[diff_index] = {actions, proposal_indices1}
-  #     end
-  #   end
-  # end
-
-  # # Merges zero or more proposed patch tables into one patch table. Returns
-  # # the merged patch table and a boolean indicating whether one or more
-  # # *proposals* were rejected.
-  # #
-  # # Implementation of the merge algorithm used by Rack.
-  # def merge(proposals : Indexable(PatchTable), & : NodeId -> {Term, MergePolicy}) : {PatchTable, Bool}
-  #   # Fast path for when there are no proposals whatsoever.
-  #   if proposals.empty?
-  #     return PatchTable.new, false # nothing rejected
-  #   end
-
-  #   # Fast path for when there is just one proposal.
-  #   if patch = proposals.single?
-  #     return patch, false # nothing rejected
-  #   end
-
-  #   if PatchTable.compatible?(proposals)
-  #     patch = PatchTable.new
-
-  #     proposals.each do |proposal|
-  #       proposal.each do |node_id, rep|
-  #         patch = patch.assoc(node_id, rep)
-  #       end
-  #     end
-
-  #     return patch, false # nothing rejected
-  #   end
-
-  #   merge_graph = {} of NodeId => MergeNode
-
-  #   proposals.zip(0u32...proposals.size.to_u32) do |proposal, proposal_index|
-  #     proposal.each do |node_id, rep|
-  #       node = merge_graph.put_if_absent(node_id) do
-  #         node_reference, node_policy = yield node_id
-  #         node_successors = [] of MergeNodeSuccessor
-  #         MergeNode.new(node_reference, node_policy, node_successors)
-  #       end
-
-  #       # Filter out proposals that are exactly the same as the original node. Sloppy
-  #       # callers can give us those, and much of this code [logically] relies on
-  #       # the fact the proposals are actually different from the original node.
-  #       next if node.reference == rep
-
-  #       node.successors << MergeNodeSuccessor.new(rep, Pf::USet32[proposal_index])
-  #     end
-  #   end
-
-  #   proposals_rejected = Pf::USet32.new
-
-  #   merge_graph.each do |node_id, merge_node|
-  #     next unless merge_node.policy.is_a?(MergeSeq)
-  #     next unless merge_node.successors.size >= 2
-
-  #     # Semantic minimum (min for numbers, lexical min for strings, etc.)
-  #     winner = merge_node.successors.min_by(&.term)
-
-  #     # Reject all proposals but the winning one.
-  #     merge_node.successors.each do |successor|
-  #       next if successor == winner
-
-  #       proposals_rejected += successor.proposal_indices
-  #     end
-  #   end
-
-  #   # Collapse same-rep successors. This way, proposals that are exactly the same
-  #   # do not conflict with each other -- which is more or less what we expect,
-  #   # even with MergeDiff(0).
-  #   merge_graph.transform_values! do |merge_node|
-  #     # Fast path
-  #     if merge_node.successors.size == 1
-  #       next merge_node
-  #     end
-
-  #     groups = merge_node.successors.group_by(&.term)
-  #     successors1 = groups.map do |(term, group)|
-  #       MergeNodeSuccessor.new(term, group.sum(&.proposal_indices))
-  #     end
-
-  #     merge_node.copy_with(successors: successors1)
-  #   end
-
-  #   # Do a round of cleanup on rejected proposals.
-  #   if proposals_rejected.present?
-  #     merge_graph_prune!(merge_graph, proposals_rejected)
-  #   end
-
-  #   difftab = {} of NodeId => Array({Array(Term::Diff::Action), Pf::USet32})
-
-  #   merge_graph.each do |node_id, merge_node|
-  #     next unless policy = merge_node.policy.as?(MergeDiff)
-  #     next unless merge_node.successors.size >= 2
-
-  #     diffs = [] of {Array(Term::Diff::Action), Pf::USet32}
-
-  #     merge_node.successors.each do |successor|
-  #       next if successor.proposal_indices.subset_of?(proposals_rejected) # All rejected on past iterations.
-
-  #       unless actions = Term.diff?(merge_node.reference, successor.term, depth_limit: policy.depth_limit)
-  #         proposals_rejected += successor.proposal_indices
-  #         next
-  #       end
-
-  #       compatible = true
-
-  #       diffs.each do |(accepted_actions, accepted_proposal_indices)|
-  #         next if Term::Diff.compatible?(accepted_actions, actions)
-
-  #         # Reject both of them if they conflict. Go on to reject more if we
-  #         # conflict with more. No two conflicting proposals must make it into
-  #         # the difftab.
-  #         proposals_rejected += accepted_proposal_indices
-  #         proposals_rejected += successor.proposal_indices
-  #         compatible = false
-  #       end
-
-  #       next unless compatible
-
-  #       diffs << {actions, successor.proposal_indices}
-  #     end
-
-  #     difftab[node_id] = diffs
-  #   end
-
-  #   # Do a round of cleanup to get rid of rejected proposals in merge_graph and difftab.
-  #   if proposals_rejected.present?
-  #     merge_graph_prune!(merge_graph, proposals_rejected)
-  #     difftab_prune!(difftab, proposals_rejected)
-  #   end
-
-  #   patch = PatchTable.new
-
-  #   # Computing the rank of a proposal is rather expensive, so we cache it.
-  #   proposal_rank_cache = {} of UInt32 => Slice(Term)
-
-  #   merge_graph.each do |node_id, merge_node|
-  #     # Changes to this node were all eliminated.
-  #     next if merge_node.successors.empty?
-
-  #     # We managed to narrow down on one successor without applying the diff.
-  #     if successor = merge_node.successors.single?
-  #       patch = patch.assoc(node_id, successor.term)
-  #       next
-  #     end
-
-  #     # NOTE: Assume multi-successor nodes are *all* handled by difftab.
-  #     diffs = difftab[node_id]
-
-  #     # Sort by proposal rank for deterministic insertion.
-  #     diffs.sort_by! do |_, proposal_indices|
-  #       proposal_index = proposal_indices.first # works like proposal_indices.min
-  #       proposal_rank_cache.put_if_absent(proposal_index) do
-  #         proposal_rank(proposals[proposal_index])
-  #       end
-  #     end
-
-  #     mutation = nil
-  #     diffs.each do |actions, _|
-  #       # Actions are flattened in the same way the diff algorithm tells us to
-  #       # execute them. The greater order is that of *proposal ranks*, though.
-  #       actions.each do |action|
-  #         mutation ||= Term::Diff::Mutation.new
-  #         mutation << action
-  #       end
-  #     end
-
-  #     next unless mutation
-
-  #     patch = patch.assoc(node_id, Term.of(mutation.apply(merge_node.reference.as_d))) # ?!
-  #   end
-
-  #   {patch, proposals_rejected.present?}
-  # end
-
-  # private def proposal_rank(proposal : PatchTable) : Slice(Term)
-  #   rank = Pf::Kit.stack_array(Term, 8)
-  #   proposal.each { |(_, rep)| rank << rep }
-  #   rank.sort! # lexicographically
-  #   rank.to_unsafe_readonly_slice!
-  # end
-
-  # An experimental way of managing asynchronous tasks.
-  #
-  # TODO: Write more meaningful docs!
   class TaskBoard(Alert, Task, Result)
     Log = ::Log.for(self)
 
@@ -752,7 +363,7 @@ module Rack
   # This is done in `NodeSignature.of`. At the moment, the mapping must be
   # maintained manually.
   @[::Flags]
-  enum NodeSignature : UInt64
+  enum NodeSignature : UInt128
     SigGroup
     SigCellEmpty
     SigCellOccupied
@@ -806,68 +417,24 @@ module Rack
     SigSlotOccupied
     SigTemplateLeaf
 
-    # Converts an `IGnd` or `IGroup` class name *cls* to the corresponding
-    # node signature.
-    def self.of(cls) : NodeSignature
-      case cls
-      in Group.class                             then SigGroup
-      in Cell.class                              then SigCellEmpty | SigCellOccupied
-      in Cell::Empty.class                       then SigCellEmpty
-      in Cell::Occupied.class                    then SigCellOccupied
-      in Feed::Transfer.class                    then SigFeedTransfer
-      in Feed::Broadcast.class                   then SigFeedBroadcast
-      in Feed::Aggregate.class                   then SigFeedAggregate
-      in Feed::Distribute.class                  then SigFeedDistribute
-      in Feed::ParallelTransfer.class            then SigFeedParallelTransfer
-      in Discard::Unconditional.class            then SigDiscardUnconditional
-      in Discard::Conditional.class              then SigDiscardConditional
-      in Reading.class                           then SigReading
-      in Transfer::One.class                     then SigTransferOne
-      in Transfer::Many.class                    then SigTransferMany
-      in View::One.class                         then SigViewOne
-      in View::Many.class                        then SigViewMany
-      in View::OneOver.class                     then SigViewOneOver
-      in View::ManyOver.class                    then SigViewManyOver
-      in Delay.class                             then SigDelay
-      in Part.class                              then SigPartBackmap | SigPartBacksys
-      in Part::Backmap.class                     then SigPartBackmap
-      in Part::Backsys.class                     then SigPartBacksys
-      in Backsys::Single.class                   then SigBacksysSingle
-      in Backsys::Template.class                 then SigBacksysTemplate
-      in Changes.class                           then SigChanges
-      in FormLeaf.class                          then SigFormLeaf
-      in Outlet.class                            then SigOutletEmpty | SigOutletOccupied
-      in Outlet::Empty.class                     then SigOutletEmpty
-      in Outlet::Occupied.class                  then SigOutletOccupied
-      in Field.class                             then SigFieldEmpty | SigFieldOccupied
-      in Field::Empty.class                      then SigFieldEmpty
-      in Field::Occupied.class                   then SigFieldOccupied
-      in Manipulable.class                       then SigManipulable
-      in Supervisor.class                        then SigSupervisor
-      in Parser::Transfer.class                  then SigParserTransfer
-      in Parser::View.class                      then SigParserView
-      in Rewriter::Transfer.class                then SigRewriterTransfer
-      in Rewriter::View.class                    then SigRewriterView
-      in Rewriter::VersionedView.class           then SigRewriterVersionedView
-      in Rewriter::AsymmetricVersionedView.class then SigRewriterAsymmetricVersionedView
-      in Rewriter::RegimeTarget.class            then SigRewriterRegimeTarget
-      in Rewriter::RegimeTemplate.class          then SigRewriterRegimeTemplate
-      in Fs.class                                then SigFs
-      in Timing::Sequencer.class                 then SigSequencer
-      in Timing::Ticker.class                    then SigTicker
-      in Timing::Timesource.class                then SigTimesource
-      in Timing::Lfo.class                       then SigLfo
-      in Timing::PendingTimer.class              then SigPendingTimer
-      in Timing::WaitingTimer.class              then SigWaitingTimer
-      in Timing::PendingCountdown.class          then SigPendingCountdown
-      in Timing::WaitingCountdown.class          then SigWaitingCountdown
-      in Timing::Clock.class                     then SigClock
-      in Rule.class                              then SigRule
-      in Slot::Empty.class                       then SigSlotEmpty
-      in Slot::Occupied.class                    then SigSlotOccupied
-      in TemplateLeaf.class                      then SigTemplateLeaf
-      end
-    end
+    # Unfortunately, Crystal doesn't allow us to extend flags enums separately,
+    # so we have to use this...
+    {% if flag?(:neomxrack) %}
+      SigSite
+      SigEnsemble
+      SigThemeMixin
+      SigWidget
+      SigArgvLeaf
+      SigMouse
+      SigInputPassive
+      SigInputListener
+      SigMouseareaPositionActive
+      SigMouseareaPositionInactive
+      SigWindowGroup
+      SigAutomatonLeaf
+      SigVisual
+      SigVisualPrint
+    {% end %}
   end
 
   struct EdgeRoster
@@ -928,7 +495,7 @@ module Rack
     def inspect(io)
       io << "EdgeRoster["
       @blks.each do |blk|
-        blk.to_s(io, base: 2, precision: 64)
+        blk.to_s(io, base: 16, precision: 16)
       end
       io << "]"
     end
@@ -959,8 +526,8 @@ module Rack
     # Returns the edges that this ground node participates in.
     abstract def each_edge(& : Term ->) : Nil
 
-    # Summaries are quite large (currently 64B). Computing them all the time
-    # -- and that's pretty much what we do -- can get somewhat expensive, too.
+    # Summaries are quite large (currently 64B). Moreover, computing them all
+    # the time -- and that's pretty much what we do -- can get somewhat expensive.
     # So we cache ground node summaries. The unfortunate cost is memory and a bit
     # of synchronization.
     #
@@ -973,7 +540,7 @@ module Rack
     def summary : Summary
       @summary_lock.synchronize do
         @summary ||= begin
-          signature = NodeSignature.of(self.class)
+          signature = self.class.signature
 
           roster = EdgeRoster.new
           each_edge do |edge|
@@ -1081,6 +648,10 @@ module Rack
   defcase Group, original_dict : Term::Dict, fanout : NodeFanout, includes: {IGroup}
 
   class Group
+    def self.signature : NodeSignature
+      NodeSignature::SigGroup
+    end
+
     def map(& : Node -> Node) : Group
       Group.new(@original_dict, @fanout.map { |child| yield child })
     end
@@ -1162,6 +733,7 @@ module Rack
 
     # :nodoc:
     def initialize(@summary, @children : Slice(Node), @range : Range(UInt32, UInt32))
+      assert @range.exclusive?
       assert @children.size == @range.size
     end
 
@@ -1203,6 +775,18 @@ module Rack
 
     defcase Empty, original : Term, merge_policy : MergePolicy, edge : Term, includes: {Cell}
     defcase Occupied, original : Term, merge_policy : MergePolicy, edge : Term, value : Term, includes: {Cell}
+
+    def Empty.signature : NodeSignature
+      NodeSignature::SigCellEmpty
+    end
+
+    def Occupied.signature : NodeSignature
+      NodeSignature::SigCellOccupied
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigCellEmpty | NodeSignature::SigCellOccupied
+    end
 
     def each_edge(& : Term ->) : Nil
       yield edge
@@ -1414,6 +998,10 @@ module Rack
     end
 
     defcase Transfer, original : Term, inhibitors : Slice(Inhibitor), src : Src, dst : Dst, includes: {Feed} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFeedTransfer
+      end
+
       def each_edge(& : Term ->) : Nil
         inhibitors.each { |inhibitor| yield Feed.edge(inhibitor) }
         yield Feed.edge(src)
@@ -1422,6 +1010,10 @@ module Rack
     end
 
     defcase Broadcast, original : Term, inhibitors : Slice(Inhibitor), src : Src, dsts : Slice(Dst), includes: {Feed} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFeedBroadcast
+      end
+
       def each_edge(& : Term ->) : Nil
         inhibitors.each { |inhibitor| yield Feed.edge(inhibitor) }
         yield Feed.edge(src)
@@ -1430,6 +1022,10 @@ module Rack
     end
 
     defcase Aggregate, original : Term, inhibitors : Slice(Inhibitor), srcs : Slice(Src), dst : Dst, includes: {Feed} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFeedAggregate
+      end
+
       def each_edge(& : Term ->) : Nil
         inhibitors.each { |inhibitor| yield Feed.edge(inhibitor) }
         srcs.each { |src| yield Feed.edge(src) }
@@ -1438,6 +1034,10 @@ module Rack
     end
 
     defcase Distribute, original : Term, inhibitors : Slice(Inhibitor), src : Src, dsts : Slice(Dst), includes: {Feed} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFeedDistribute
+      end
+
       def each_edge(& : Term ->) : Nil
         inhibitors.each { |inhibitor| yield Feed.edge(inhibitor) }
         yield Feed.edge(src)
@@ -1446,6 +1046,10 @@ module Rack
     end
 
     defcase ParallelTransfer, original : Term, inhibitors : Slice(Inhibitor), srcs : Slice(Src), dsts : Slice(Dst), includes: {Feed} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFeedParallelTransfer
+      end
+
       def each_edge(& : Term ->) : Nil
         inhibitors.each { |inhibitor| yield Feed.edge(inhibitor) }
         srcs.each { |src| yield Feed.edge(src) }
@@ -1465,12 +1069,25 @@ module Rack
       yield edge
     end
 
-    defcase Unconditional, original : Term, edge : Term, includes: {Discard}
-    defcase Conditional, original : Term, edge : Term, pattern : M1::Op::Any, includes: {Discard}
+    defcase Unconditional, original : Term, edge : Term, includes: {Discard} do
+      def self.signature : NodeSignature
+        NodeSignature::SigDiscardUnconditional
+      end
+    end
+
+    defcase Conditional, original : Term, edge : Term, pattern : M1::Op::Any, includes: {Discard} do
+      def self.signature : NodeSignature
+        NodeSignature::SigDiscardConditional
+      end
+    end
   end
 
   # The implementation of the `rack.reading` node.
   defcase Reading, original : Term, edge : Term, includes: {IGnd} do
+    def self.signature : NodeSignature
+      NodeSignature::SigReading
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -1493,6 +1110,10 @@ module Rack
       includes: {Transfer}
 
     class One
+      def self.signature : NodeSignature
+        NodeSignature::SigTransferOne
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield dst
@@ -1509,6 +1130,10 @@ module Rack
       includes: {Transfer}
 
     class Many
+      def self.signature : NodeSignature
+        NodeSignature::SigTransferMany
+      end
+
       def each_edge(& : Term ->) : Nil
         inhibitors.each { |inhibitor| yield inhibitor }
         srcs.each { |src| yield src }
@@ -1535,6 +1160,10 @@ module Rack
       includes: {View}
 
     class One
+      def self.signature : NodeSignature
+        NodeSignature::SigViewOne
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield dst
@@ -1551,6 +1180,10 @@ module Rack
       includes: {View}
 
     class OneOver
+      def self.signature : NodeSignature
+        NodeSignature::SigViewOneOver
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield dst
@@ -1567,6 +1200,10 @@ module Rack
       includes: {Transfer}
 
     class Many
+      def self.signature : NodeSignature
+        NodeSignature::SigViewMany
+      end
+
       def each_edge(& : Term ->) : Nil
         srcs.each { |src| yield src }
         yield dst
@@ -1583,6 +1220,10 @@ module Rack
       includes: {Transfer}
 
     class ManyOver
+      def self.signature : NodeSignature
+        NodeSignature::SigViewManyOver
+      end
+
       def each_edge(& : Term ->) : Nil
         srcs.each { |src| yield src }
         yield dst
@@ -1602,6 +1243,10 @@ module Rack
     includes: {IGnd}
 
   class Delay
+    def self.signature : NodeSignature
+      NodeSignature::SigDelay
+    end
+
     def each_edge(& : Term ->) : Nil
     end
 
@@ -1650,6 +1295,10 @@ module Rack
       def initialize(@original, @src, @dst, @capture, @pattern)
       end
 
+      def self.signature : NodeSignature
+        NodeSignature::SigPartBackmap
+      end
+
       # Calls `M1.matches_and_traces`, but may use / update this part node's
       # internal cache.
       def matches_and_traces(matchee : Term) : M1::EnvTraceList
@@ -1683,6 +1332,16 @@ module Rack
       backsys : Slice({M1::Op::Any, Term::Dict}),
       includes: {Part}
 
+    class Backsys
+      def self.signature : NodeSignature
+        NodeSignature::SigPartBacksys
+      end
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigPartBackmap | NodeSignature::SigPartBacksys
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -1704,6 +1363,10 @@ module Rack
       includes: {Backsys}
 
     class Single
+      def self.signature : NodeSignature
+        NodeSignature::SigBacksysSingle
+      end
+
       def each_edge(& : Term ->) : Nil
         yield edge
       end
@@ -1718,6 +1381,10 @@ module Rack
       includes: {Backsys}
 
     class Template
+      def self.signature : NodeSignature
+        NodeSignature::SigBacksysTemplate
+      end
+
       def each_edge(& : Term ->) : Nil
         template.each { |member| yield member.edge }
       end
@@ -1736,6 +1403,10 @@ module Rack
     includes: {IGnd}
 
   class Changes
+    def self.signature : NodeSignature
+      NodeSignature::SigChanges
+    end
+
     def merge_policy : MergePolicy
       # Different parties contributing different things to the same cell with a relaxed
       # merge policy -- a cell this changes node is watching -- may require diff-based
@@ -1854,6 +1525,10 @@ module Rack
   defrecord FormLeaf, form : Form, includes: {IGnd}
 
   struct FormLeaf
+    def self.signature : NodeSignature
+      NodeSignature::SigFormLeaf
+    end
+
     def original : Term
       form.original
     end
@@ -1957,91 +1632,14 @@ module Rack
       end
       entries.to_unsafe_readonly_slice!
     end
-
-    def self.view(entries : Indexable(Form::Entry)) : Term
-      # Turn entries into a dict.
-      row = Term::Dict.build do |commit|
-        entries.each do |entry|
-          case entry
-          in OutletEntry
-            commit << entry.value # can be nil, in which case nothing is appended
-          in FieldEntry
-            commit.with(entry.key, entry.value) # value can be nil, in which case nothing is added
-          end
-        end
-      end
-
-      Term.of(row)
-    end
-
-    def self.schedule?(entries : Indexable(Form::Entry), view0 : Term, view1 : Term) : NodeAddrRouter(Term?)?
-      return unless changes = Term.diff?(view0, view1, depth_limit: 1u32)
-
-      schedule = NodeAddrRouter::Builder(Term?).new
-      accepted = true
-
-      changes.each do |action|
-        assert action.prefix.empty?
-
-        if action.is_a?(Term::Diff::InsertItem)
-          accepted = false
-          break
-        end
-
-        entry = entries.find do |entry|
-          next unless entry.key == Term.of(action.key)
-
-          # Ignore outlet entries without a value.
-          entry.is_a?(FieldEntry) || !entry.value.nil?
-        end
-        next if entry.nil? || entry.readonly
-
-        # next unless entry_index = entries.index { |entry| entry.key == Term.of(action.key) }
-        # entry = entries[entry_index]
-
-        # pass do
-        #   next unless action.is_a?(Term::Diff::InsertItem)
-        #   next unless entry.is_a?(Form::OutletEntry) && entry.value
-
-        #   needle = nil
-
-        #   (0...entry_index).reverse_each do |candidate_index|
-        #     candidate = entries[candidate_index]
-        #     break unless candidate.is_a?(Form::OutletEntry)
-        #     break unless candidate.value.nil? # we want an empty outlet
-        #     next if candidate.readonly        # we want a writable one
-
-        #     needle = candidate
-        #     break
-        #   end
-
-        #   if needle.nil?
-        #     accepted = false
-        #     next
-        #   end
-
-        #   entry = needle
-        # end
-        # break unless accepted
-
-        case action
-        in Term::Diff::WithItem, Term::Diff::InsertItem
-          schedule[entry.addr] = Term.morph(entry.original, {2, action.item})
-        in Term::Diff::WithPair
-          schedule[entry.addr] = Term.morph(entry.original, {2, action.value})
-        in Term::Diff::DeleteItem, Term::Diff::WithoutPair
-          schedule[entry.addr] = Term.morph(entry.original, {2, nil})
-        end
-      end
-
-      return unless accepted
-
-      schedule.router
-    end
   end
 
   module Outlet
     include IGnd
+
+    def self.signature : NodeSignature
+      NodeSignature::SigOutletEmpty | NodeSignature::SigOutletOccupied
+    end
 
     def merge_policy : MergePolicy
       spec.merge_policy
@@ -2061,8 +1659,17 @@ module Rack
       readonly : Bool,
       copying: true
 
-    defcase Empty, original : Term, spec : Spec, includes: {Outlet}
-    defcase Occupied, original : Term, spec : Spec, value : Term, includes: {Outlet}
+    defcase Empty, original : Term, spec : Spec, includes: {Outlet} do
+      def self.signature : NodeSignature
+        NodeSignature::SigOutletEmpty
+      end
+    end
+
+    defcase Occupied, original : Term, spec : Spec, value : Term, includes: {Outlet} do
+      def self.signature : NodeSignature
+        NodeSignature::SigOutletOccupied
+      end
+    end
 
     def self.spec?(term : Term) : Spec?
       Term.case(term) do
@@ -2096,6 +1703,10 @@ module Rack
   module Field
     include IGnd
 
+    def self.signature : NodeSignature
+      NodeSignature::SigFieldEmpty | NodeSignature::SigFieldOccupied
+    end
+
     def merge_policy : MergePolicy
       spec.merge_policy
     end
@@ -2119,8 +1730,17 @@ module Rack
       readonly : Bool,
       copying: true
 
-    defcase Empty, original : Term, spec : Spec, includes: {Field}
-    defcase Occupied, original : Term, spec : Spec, value : Term, includes: {Field}
+    defcase Empty, original : Term, spec : Spec, includes: {Field} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFieldEmpty
+      end
+    end
+
+    defcase Occupied, original : Term, spec : Spec, value : Term, includes: {Field} do
+      def self.signature : NodeSignature
+        NodeSignature::SigFieldOccupied
+      end
+    end
 
     def self.spec?(term : Term) : Spec?
       Term.case(term) do
@@ -2172,6 +1792,10 @@ module Rack
     includes: {IGnd}
 
   class Manipulable
+    def self.signature : NodeSignature
+      NodeSignature::SigManipulable
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -2192,6 +1816,10 @@ module Rack
     includes: {IGnd}
 
   class Supervisor
+    def self.signature : NodeSignature
+      NodeSignature::SigSupervisor
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -2645,6 +2273,12 @@ module Rack
       cache : SyncLRU(Term::Str, Result),
       includes: {Parser}
 
+    class Transfer
+      def self.signature : NodeSignature
+        NodeSignature::SigParserTransfer
+      end
+    end
+
     defcase View,
       original : Term,
       src : Term,
@@ -2655,6 +2289,12 @@ module Rack
       top : Term::Sym,
       cache : SyncLRU(Term::Str, Result),
       includes: {Parser}
+
+    class View
+      def self.signature : NodeSignature
+        NodeSignature::SigParserView
+      end
+    end
 
     defrecord Task,
       text : Term::Str,
@@ -2691,6 +2331,10 @@ module Rack
       includes: {Rewriter}
 
     class Transfer
+      def self.signature : NodeSignature
+        NodeSignature::SigRewriterTransfer
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield dst
@@ -2706,6 +2350,10 @@ module Rack
       includes: {Rewriter}
 
     class View
+      def self.signature : NodeSignature
+        NodeSignature::SigRewriterView
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield dst
@@ -2722,6 +2370,10 @@ module Rack
       includes: {Rewriter}
 
     class VersionedView
+      def self.signature : NodeSignature
+        NodeSignature::SigRewriterVersionedView
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield version
@@ -2739,6 +2391,10 @@ module Rack
       includes: {Rewriter}
 
     class AsymmetricVersionedView
+      def self.signature : NodeSignature
+        NodeSignature::SigRewriterAsymmetricVersionedView
+      end
+
       def each_edge(& : Term ->) : Nil
         yield src
         yield version
@@ -2755,6 +2411,10 @@ module Rack
       includes: {Rewriter}
 
     class RegimeTarget
+      def self.signature : NodeSignature
+        NodeSignature::SigRewriterRegimeTarget
+      end
+
       def each_edge(& : Term ->) : Nil
         yield target
       end
@@ -2770,6 +2430,10 @@ module Rack
       includes: {Rewriter}
 
     class RegimeTemplate
+      def self.signature : NodeSignature
+        NodeSignature::SigRewriterRegimeTemplate
+      end
+
       def each_edge(& : Term ->) : Nil
         template.each { |member| yield member.edge }
       end
@@ -2810,6 +2474,10 @@ module Rack
     includes: {IGnd}
 
   class Fs
+    def self.signature : NodeSignature
+      NodeSignature::SigFs
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -3260,12 +2928,24 @@ module Rack
       period : Time::Span,
       includes: {Timing}
 
+    class Sequencer
+      def self.signature : NodeSignature
+        NodeSignature::SigSequencer
+      end
+    end
+
     defcase Ticker,
       original : Term,
       period : Time::Span,
       step : Term::Num,
       state : Term::Num,
       includes: {Timing}
+
+    class Ticker
+      def self.signature : NodeSignature
+        NodeSignature::SigTicker
+      end
+    end
 
     defcase Timesource,
       original : Term,
@@ -3275,6 +2955,10 @@ module Rack
       includes: {Timing}
 
     class Timesource
+      def self.signature : NodeSignature
+        NodeSignature::SigTimesource
+      end
+
       def each_edge(& : Term ->) : Nil
         yield target
       end
@@ -3286,10 +2970,22 @@ module Rack
       waveform : Waveform,
       includes: {Timing}
 
+    class Lfo
+      def self.signature : NodeSignature
+        NodeSignature::SigLfo
+      end
+    end
+
     defcase PendingTimer,
       original : Term,
       delay : Time::Span,
       includes: {Timing}
+
+    class PendingTimer
+      def self.signature : NodeSignature
+        NodeSignature::SigPendingTimer
+      end
+    end
 
     defcase WaitingTimer,
       original : Term,
@@ -3298,11 +2994,23 @@ module Rack
       deadline : Time::Span,
       includes: {Timing}
 
+    class WaitingTimer
+      def self.signature : NodeSignature
+        NodeSignature::SigWaitingTimer
+      end
+    end
+
     defcase PendingCountdown,
       original : Term,
       delay : Time::Span,
       rate : Time::Span,
       includes: {Timing}
+
+    class PendingCountdown
+      def self.signature : NodeSignature
+        NodeSignature::SigPendingCountdown
+      end
+    end
 
     defcase WaitingCountdown,
       original : Term,
@@ -3312,12 +3020,24 @@ module Rack
       deadline : Time::Span,
       includes: {Timing}
 
+    class WaitingCountdown
+      def self.signature : NodeSignature
+        NodeSignature::SigWaitingCountdown
+      end
+    end
+
     defcase Clock,
       original : Term,
       rate : Time::Span,
       format : Time::Format,
       location : Time::Location,
       includes: {Timing}
+
+    class Clock
+      def self.signature : NodeSignature
+        NodeSignature::SigClock
+      end
+    end
 
     def self.crossingcnt(checkpoint : Time::Span, now : Time::Span, period : Time::Span) : Int64
       if period.zero?
@@ -3592,6 +3312,10 @@ module Rack
     defcase Empty, original : Term, call : Term, includes: {IGnd}
 
     class Empty
+      def self.signature : NodeSignature
+        NodeSignature::SigSlotEmpty
+      end
+
       def merge_policy : MergePolicy
         MergeDiff.new(0u32)
       end
@@ -3603,6 +3327,10 @@ module Rack
     defcase Occupied, original_dict : Term::Dict, call : Term, fanout : NodeFanout, includes: {IGroup}
 
     class Occupied
+      def self.signature : NodeSignature
+        NodeSignature::SigSlotOccupied
+      end
+
       def map(& : Node -> Node) : Occupied
         Occupied.new(@original_dict, @call, @fanout.map { |child| yield child })
       end
@@ -3615,6 +3343,10 @@ module Rack
     includes: {IGnd}
 
   class TemplateLeaf
+    def self.signature : NodeSignature
+      NodeSignature::SigTemplateLeaf
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -3688,11 +3420,11 @@ module Rack
     end
 
     def includes?(cls : T.class) forall T
-      !(@content & NodeSignature.of(T)).none?
+      !(@content & T.signature).none?
     end
 
     def probably_includes?(cls : T.class, edge : Term) forall T
-      signature = NodeSignature.of(T)
+      signature = T.signature
       return false if (@content & signature).none?
       return false unless @roster.probably_includes?(edge)
 
@@ -3705,7 +3437,7 @@ module Rack
   end
 
   def summarize(node : Rule) : Summary
-    signature = NodeSignature.of(node.class)
+    signature = node.class.signature
     roster = EdgeRoster.new # Rules don't participate in any edge
 
     Summary.with(
@@ -3736,7 +3468,7 @@ module Rack
 
   def summarize(node : IGroup) : Summary
     summary = node.fanout.summary
-    summary.copy_with(content: summary.content | NodeSignature.of(node.class))
+    summary.copy_with(content: summary.content | node.class.signature)
   end
 
   def summarize(nodes : Slice(Node)) : Summary
@@ -3745,39 +3477,58 @@ module Rack
     end
   end
 
-  # We have to distinguish between worlds and nodes. Otherwise, e.g., a world
-  # on the prior frame, can be included as an inert term on the next frame,
-  # and it'll be recognized as a world due to the cache -- we definitely don't
-  # want that!
-  alias RecognizeKey = WorldKey | NodeKey
+  abstract struct Recognizer
+    # We have to distinguish between worlds and nodes. Otherwise, e.g., a world
+    # on the prior frame, can be included as an inert term on the next frame,
+    # and it'll be recognized as a world due to the cache -- we definitely don't
+    # want that!
+    alias CacheKey = WorldKey | NodeKey
 
-  defrecord NodeKey, original : Term
-  defrecord WorldKey, original : Term
+    defrecord NodeKey, original : Term
+    defrecord WorldKey, original : Term
 
-  alias RecognizeCache = DependentCache(RecognizeKey, Node)
-  alias RecognizeProc = RecognizeCache, Term, RecognizeProc -> Node
-
-  def recognize(recognize_cache : RecognizeCache, world : Term) : Root | Inert
-    # Even though caching the entire world might seem pointless, there are several
-    # good reasons to do it. Here are two:
-    #
-    # - Duplicated consecutive recognize() calls, which are more frequent in practice
-    #   than one might imagine, become dirt cheap.
-    #
-    # - Library recognize()s, which we are forced to do on every single step(), become
-    #   dirt cheap in the vast majority of cases. Otherwise there's the risk of having
-    #   to construct a new Root, and recursively recognize() its (possibly numerous)
-    #   children -- even though each child is likely in cache, the whole affair is still
-    #   quite expensive.
-    result = recognize_cache.put_if_absent(WorldKey.new(world)) do
-      recognize!(recognize_cache, world)
+    def initialize
+      @cache = DependentCache(CacheKey, Node).new
     end
-    result.as?(Root) || result.as?(Inert) || raise "BUG: cached WorldKey is neither Root nor Inert"
+
+    def recognize_world(world : Term) : Root | Inert
+      # Even though caching the entire world might seem pointless, there are several
+      # good reasons to do it. Here are two:
+      #
+      # - Duplicated consecutive recognize() calls, which are more frequent in practice
+      #   than one might imagine, become dirt cheap.
+      #
+      # - Library recognize()s, which we are forced to do on every single step(), become
+      #   dirt cheap in the vast majority of cases. Otherwise there's the risk of having
+      #   to construct a new Root, and recursively recognize() its (possibly numerous)
+      #   children -- even though each child is likely in cache, the whole affair is still
+      #   quite expensive.
+      result = @cache.put_if_absent(WorldKey.new(world)) { recognize_world!(world) }
+      result.as?(Root) || result.as?(Inert) || raise "BUG: cached WorldKey is neither Root nor Inert"
+    end
+
+    private def recognize_world!(world : Term) : Root | Inert
+      unless document = world.as_d?
+        return Inert.new(world)
+      end
+
+      children = document.items.to_readonly_slice { |node| recognize(node) }
+      range = 0u32...document.uitemsize
+      Root.new(document, NodeFanout.new(children, range))
+    end
+
+    def recognize(original : Term) : Node
+      @cache.put_if_absent(NodeKey.new(original)) do
+        recognize!(original).as(Node)
+      end
+    end
+
+    abstract def recognize!(original : Term) : Node
   end
 
-  def recognize(recognize_cache : RecognizeCache, original : Term, rec : RecognizeProc) : Node
-    recognize_cache.put_if_absent(NodeKey.new(original)) do
-      recognize!(recognize_cache, original, rec)
+  struct DefaultRecognizer < Recognizer
+    def recognize!(original : Term) : Node
+      Rack.recognize!(self, original)
     end
   end
 
@@ -3949,23 +3700,9 @@ module Rack
     keys
   end
 
-  private def recognize!(recognize_cache : RecognizeCache, world : Term) : Root | Inert
-    unless document = world.as_d?
-      return Inert.new(world)
-    end
-
-    rec = ->(recognize_cache : RecognizeCache, member : Term, this : RecognizeProc) do
-      recognize(recognize_cache, member, this).as(Node)
-    end
-
-    children = document.items.to_readonly_slice do |node|
-      recognize(recognize_cache, node, rec).as(Node)
-    end
-    range = 0u32...document.uitemsize
-    Root.new(document, NodeFanout.new(children, range))
-  end
-
-  private def recognize!(recognize_cache : RecognizeCache, original : Term, rec : RecognizeProc) : Node
+  # Attempts to recognize a Rack node in the given *original* term. Recognizes
+  # child nodes (if any) using *recognizer*.
+  def recognize!(recognizer : Recognizer, original : Term) : Node
     Term.case(original) do
       matchpi %{[cell @edge_]} do
         policy = MergeDiff.new(0u32)
@@ -4020,7 +3757,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       matchpi %{[feed (%group edges_ (%past @_ min: 3))]} do
@@ -4031,7 +3768,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, Term.of(defn), rec), ->(mix : Term) { original })
+        Mixture.new(original, recognizer.recognize(Term.of(defn)), ->(mix : Term) { original })
       end
 
       matchpi(
@@ -4106,7 +3843,7 @@ module Rack
 
       matchpi %{[group _*]} do
         childrenQ = original.items.move(1)
-        children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 1u32...original.uitemsize
         Group.new(original.as_d, NodeFanout.new(children, range))
       end
@@ -4114,7 +3851,7 @@ module Rack
       matchpiT %{[module bindings_dict _*]} do
         scope = ScopeClosedExcept.new(bindings)
         childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 2u32...original.uitemsize
         group = Group.new(original.as_d, NodeFanout.new(children, range))
         Scope.new(original, scope, group)
@@ -4124,7 +3861,7 @@ module Rack
         locals = localsQ.items.to_readonly_slice(&.itself)
         scope = ScopeOpenExcept.new(locals)
         childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 2u32...original.uitemsize
         group = Group.new(original.as_d, NodeFanout.new(children, range))
         Scope.new(original, scope, group)
@@ -4189,7 +3926,7 @@ module Rack
 
       matchpi %{[device _*]} do
         childrenQ = original.items.move(1)
-        children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 1u32...original.uitemsize
         Device.new(original.as_d, NodeFanout.new(children, range))
       end
@@ -4216,16 +3953,16 @@ module Rack
           end
         end
 
-        children = children0.items.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        children = children0.items.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
-        leaf = Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        leaf = Mixture.new(original, recognizer.recognize(defn), fold)
         Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
       end
 
       matchpi %{[circuit (edge←(%'edge capture_) pattern_) children0_*]} do
         replacer = replacer(pattern, capture, children0)
 
-        children = children0.items.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        children = children0.items.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
 
         # Mismatch
@@ -4250,7 +3987,7 @@ module Rack
           Term.of(original.replace(2...original.itemsize, Term.rep(children1.items)))
         end
 
-        leaf = Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        leaf = Mixture.new(original, recognizer.recognize(defn), fold)
 
         Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
       end
@@ -4265,7 +4002,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       matchpi(
@@ -4295,7 +4032,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       matchpi(
@@ -4307,7 +4044,7 @@ module Rack
         replacer = replacer(pattern, capture, child0, splice: !spec.same?(edge))
 
         if replacer.is_a?(ZeroReplacer)
-          children = Slice[rec.call(recognize_cache, child0, rec)]
+          children = Slice[recognizer.recognize(child0)]
           range = 2u32...3u32
           return Group.new(original.as_d, NodeFanout.new(children, range))
         end
@@ -4339,7 +4076,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       matchpi(
@@ -4370,7 +4107,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       matchpi(<<-'WWML', min: Int32) do
@@ -4421,12 +4158,12 @@ module Rack
           Term.morph(original, {2, buffer1})
         end
 
-        Mixture.new(original, rec.call(recognize_cache, Term.of(defn), rec), fold)
+        Mixture.new(original, recognizer.recognize(Term.of(defn)), fold)
       end
 
       matchpi %{[guard (@edge_) _*]} do
         childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
         successor = Group.new(original.as_d, NodeFanout.new(children, range))
         Guard::Empty.new(original, edge, successor)
@@ -4435,7 +4172,7 @@ module Rack
       matchpi %{[guard (@edge_ patternQ_) _*]} do
         pattern = M1.operator(patternQ)
         childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
         successor = Group.new(original.as_d, NodeFanout.new(children, range))
         Guard::Occupied.new(original, edge, pattern, successor)
@@ -4532,7 +4269,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       # NOTE: The changes node cannot detect changes made upstream of *edge*. It
@@ -4583,114 +4320,10 @@ module Rack
         Mixture.new(original, defn, fold)
       end
 
-      # matchpi %{[form spec_ _*]} do
-      #   target : Term? = nil
-      #   uniform = false
-
-      #   Term.case(spec) do
-      #     matchpi %{@_} do
-      #       target = spec
-      #     end
-
-      #     matchpi %{(@edge_)} do
-      #       target = edge
-      #       uniform = true
-      #     end
-
-      #     # Validate policy. If it is invalid, abort processing the `form`.
-      #     matchpiT %{(policyQ_symbol @_)} do
-      #       next if merge_policy?(policyQ).nil?
-
-      #       target = spec
-      #     end
-
-      #     # Ditto.
-      #     matchpiT %{(policyQ_symbol (@edge_))} do
-      #       next if merge_policy?(policyQ).nil?
-
-      #       target = Term.of(policyQ, edge)
-      #       uniform = true
-      #     end
-
-      #     otherwise { }
-      #   end
-
-      #   continue if target.nil?
-
-      #   # Recognize children.
-      #   childrenQ = original.items.move(2)
-      #   children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
-      #   range = 2u32...original.uitemsize
-
-      #   # Collect entries.
-      #   form_root = Root.new(original.as_d, NodeFanout.new(children, range))
-      #   form_entries = Form.scan(form_root)
-
-      #   if !uniform && (outlet = form_entries.single?.as?(Form::OutletEntry))
-      #     form_defn = Term.of(:cell, target, outlet.value)
-
-      #     fold = ->(mix : Term) do
-      #       if outlet.readonly
-      #         return original
-      #       end
-
-      #       Term.case(mix) do
-      #         # Clear outlet.
-      #         matchpi %{(cell _)} do
-      #           schedule = NodeAddrRouter::Builder(Term?).new
-      #           schedule[outlet.addr] = Term.morph(outlet.original, {2, nil})
-      #           apply(form_root, schedule.router)
-      #         end
-
-      #         # Set outlet.
-      #         matchpi %{(cell _ value1_)} do
-      #           schedule = NodeAddrRouter::Builder(Term?).new
-      #           schedule[outlet.addr] = Term.morph(outlet.original, {2, value1})
-      #           apply(form_root, schedule.router)
-      #         end
-
-      #         otherwise { original }
-      #       end
-      #     end
-      #   else
-      #     view0 = Form.view(form_entries)
-      #     form_defn = Term.of(:cell, target, view0)
-
-      #     fold = ->(mix : Term) do
-      #       Term.case(mix) do
-      #         matchpi %{(cell _)} do
-      #           schedule = NodeAddrRouter::Builder(Term?).new
-      #           # Clear all entries.
-      #           form_entries.each do |entry|
-      #             next if entry.readonly
-
-      #             schedule[entry.addr] = nil
-      #           end
-
-      #           apply(form_root, schedule.router)
-      #         end
-
-      #         # Replace with successors.
-      #         matchpi %{(cell _ view1_)} do
-      #           continue unless schedule = Form.schedule?(form_entries, view0, view1)
-
-      #           apply(form_root, schedule)
-      #         end
-
-      #         otherwise { original }
-      #       end
-      #     end
-      #   end
-
-      #   leaf = Mixture.new(original, rec.call(recognize_cache, form_defn, rec), fold)
-
-      #   Circuit.new(original.as_d, NodeFanout.new(children, range), leaf)
-      # end
-
       matchpi %{[form fst←(%any° @edge_ (@edge_)) _*]} do
         policy = MergeDiff.new(0u32)
         childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
         uniform = fst != edge # @edge is not uniform, (@edge) is uniform
         Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
@@ -4700,7 +4333,7 @@ module Rack
         continue unless policy = merge_policy?(policyQ)
 
         childrenQ = original.items.move(2)
-        children = childrenQ.to_readonly_slice { |child| rec.call(recognize_cache, child, rec) }
+        children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
         uniform = fst != edge # @edge is not uniform, (@edge) is uniform
         Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
@@ -4752,7 +4385,7 @@ module Rack
           end
         end
 
-        Mixture.new(original, rec.call(recognize_cache, defn, rec), fold)
+        Mixture.new(original, recognizer.recognize(defn), fold)
       end
 
       matchpi %{[manipulable (edge←(%'edge capture_) -> partsQ_*) child_]} do
@@ -5004,7 +4637,7 @@ module Rack
         specificity = M1.specificity(normal)
         pattern = M1.operator(normal)
         childrenQ = body.items.move(2)
-        children = childrenQ.to_readonly_slice { |childQ| rec.call(recognize_cache, childQ, rec) }
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         Rule.new(original, digest, pattern, specificity, Rule::ComponentTemplate.new(bindings, children))
       end
 
@@ -5022,7 +4655,7 @@ module Rack
       end
 
       matchpi %{[slot call_ childQ_]} do
-        children = Slice[rec.call(recognize_cache, childQ, rec)]
+        children = Slice[recognizer.recognize(childQ)]
         range = 2u32...3u32
         Slot::Occupied.new(original.as_d, call, NodeFanout.new(children, range))
       end
@@ -5250,12 +4883,6 @@ module Rack
     alias Cell = EmptyCell | OccupiedCell
     alias Part = EmptyPart | OccupiedPart
 
-    # alias EmptyPart = EmptyBackmapPart | EmptyBacksysPart
-    # alias OccupiedPart = OccupiedBackmapPart | OccupiedBacksysPart
-
-    # alias BackmapPart = EmptyBackmapPart | OccupiedBackmapPart
-    # alias BacksysPart = EmptyBacksysPart | OccupiedBacksysPart
-
     module WritableCell
       def write(mutation : PartMutation | CellMutation | PreparedCellMutation) : Txn
         value0 = value?
@@ -5270,32 +4897,9 @@ module Rack
       def write(rep : Term::Rep) : Txn
         write(PreparedCellMutation.new(rep, @original))
       end
-
-      # def push(mutation : Mutation) : Txn
-      #   MutationTable.assoc(@addr, mutation).as(Txn)
-      # end
-
-      # def replace(rep : Term::Rep) : ReplaceMutation
-      #   value1 = rep.empty? ? nil : Term.collapse(rep)
-      #   ReplaceMutation.new(Term.morph(@original, {2, value1}))
-      # end
-
-      # def write(rep : Term::Rep) : Txn
-      #   value0 = value?
-      #   value1 = rep.empty? ? nil : Term.collapse(rep)
-
-      #   Rack.txn(
-      #     Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-      #     push(replace(rep)),
-      #   )
-      # end
     end
 
     module WritablePart
-      # def write(mutation : PartMutation) : Txn
-      #   # @upstream.write(PartMutation.new(mutation.path.prepend(@addr), mutation.rep))
-      # end
-
       def write(mutation : CellMutation | PartMutation) : Txn
         # NOTE: We're interested in the value *before* decorate().
         value0 = value?
@@ -5307,27 +4911,11 @@ module Rack
           @upstream.write(PartMutation.new(rep)),
           Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
         )
-
-        # @upstream.write(PartMutation.new(Slice[@addr], mutation.rep))
       end
 
       def write(rep : Term::Rep) : Txn
         write(CellMutation.new(rep))
       end
-
-      # def push(mutation : Mutation) : Txn
-      #   @upstream.push(mutation)
-      # end
-
-      # def write(rep : Term::Rep) : Txn
-      #   value0 = value?
-      #   value1 = rep.empty? ? nil : Term.collapse(rep)
-
-      #   Rack.txn(
-      #     Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-      #     push(PartMutation.new(self, rep)),
-      #   )
-      # end
     end
 
     struct EmptyCell
@@ -5358,113 +4946,6 @@ module Rack
       end
     end
 
-    # class EmptyBackmapPart
-    #   include WritablePart
-
-    #   getter upstream : Occupied
-    #   getter changes : Slice(NodeRef(Changes))
-    #   getter addr : NodeAddr
-    #   getter capture : Term
-
-    #   # getter matches : M1::EnvTraceList
-
-    #   def initialize(@upstream, @changes, @addr, @capture, @decorate)
-    #   end
-
-    #   def value? : Term?
-    #   end
-    # end
-
-    # class OccupiedBackmapPart
-    #   include WritablePart
-
-    #   getter upstream : Occupied
-    #   getter changes : Slice(NodeRef(Changes))
-    #   getter value : Term
-    #   getter addr : NodeAddr
-    #   getter capture : Term
-    #   getter matches : M1::EnvTraceList
-
-    #   def initialize(@upstream, @changes, @addr, @capture, @matches, @value)
-    #   end
-
-    #   def value? : Term?
-    #     @value
-    #   end
-    # end
-
-    # class EmptyBacksysPart
-    #   include WritablePart
-
-    #   getter upstream : Occupied
-    #   getter changes : Slice(NodeRef(Changes))
-    #   getter addr : NodeAddr
-    #   getter node : ::Rack::Part::Backsys
-
-    #   def initialize(@upstream, @changes, @addr, @node)
-    #   end
-
-    #   def value? : Term?
-    #   end
-    # end
-
-    # class OccupiedBacksysPart
-    #   include WritablePart
-
-    #   getter upstream : Occupied
-    #   getter changes : Slice(NodeRef(Changes))
-    #   getter addr : NodeAddr
-    #   getter node : ::Rack::Part::Backsys
-    #   getter value : Term
-
-    #   def initialize(@upstream, @changes, @addr, @node, @value)
-    #   end
-
-    #   def value? : Term?
-    #     @value
-    #   end
-    # end
-
-    # alias Empty = EmptyDependency | EmptyCell | EmptyOutletEntry
-    # alias Occupied = OccupiedDependency | OccupiedCell | OccupiedOutletEntry | OccupiedForm
-
-    # module WritableCell
-    #   abstract def value? : Term?
-
-    #   def write(rep : Term::Rep) : Txn
-    #     value0 = value?
-    #     unless rep.empty?
-    #       value1 = Term.collapse(rep)
-    #     end
-    #     # value1 : Term?
-
-    #     Rack.txn(
-    #       Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-    #       Rack.replace(@target_id, Term.morph(@original, {2, value1})),
-    #     )
-    #   end
-    # end
-
-    # module WritableDependency
-    #   abstract def value? : Term?
-
-    #   def write(rep : Term::Rep) : Txn
-    #     value0 = value?
-    #     # NOTE: We're interested in the value **before** decorate().
-    #     unless rep.empty?
-    #       value1 = Term.collapse(rep)
-    #     end
-    #     # value1 : Term?
-
-    #     rep = @decorate.call(rep)
-
-    #     Rack.txn(
-    #       Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-    #       @upstream.write(rep),
-    #     )
-    #   end
-    # end
-
     module WritableOutletEntry
       abstract def value? : Term?
 
@@ -5492,31 +4973,6 @@ module Rack
         write(CellMutation.new(rep))
       end
     end
-
-    # struct EmptyCell
-    #   include WritableCell
-
-    #   # :nodoc:
-    #   def initialize(@target_id : NodeId, @original : Term, @changes : Slice(NodeRef(Changes)))
-    #   end
-
-    #   def value? : Term?
-    #   end
-    # end
-
-    # struct OccupiedCell
-    #   include WritableCell
-
-    #   getter value : Term
-
-    #   # :nodoc:
-    #   def initialize(@target_id : NodeId, @original : Term, @value, @changes : Slice(NodeRef(Changes)))
-    #   end
-
-    #   def value? : Term?
-    #     value
-    #   end
-    # end
 
     class EmptyPart
       include WritablePart
@@ -5912,153 +5368,6 @@ module Rack
       places.to_unsafe_readonly_slice!
     end
 
-    # private def places(addr : NodeAddr, edge : Term, seen : Set(NodeAddr)) : Slice(Place::Any)
-    #   abs_edge = resolve(addr, edge)
-
-    #   pool = Pf::Kit.stack_array(NodeRef(Cell) | NodeRef(Outlet) | NodeRef(Field) | NodeRef(Part), 4)
-
-    #   each(Cell, connected_to: abs_edge) do |candidate|
-    #     # Cells have just one edge so no worries here.
-    #     pool << candidate
-    #   end
-
-    #   each(Outlet, connected_to: abs_edge) do |candidate|
-    #     # Outlets have just one edge so no worries here.
-    #     pool << candidate
-    #   end
-
-    #   each(Field, connected_to: abs_edge) do |candidate|
-    #     # Fields have just one edge so no worries here.
-    #     pool << candidate
-    #   end
-
-    #   each(Part, connected_to: abs_edge) do |candidate|
-    #     abs_dst = resolve(candidate.addr, candidate.node.dst)
-    #     # Parts have two edges:
-    #     #
-    #     #   (part (@src @dst) ...)
-    #     #
-    #     # ... so we must make sure we've hit the right one. It must be @dst.
-    #     next unless abs_edge == abs_dst
-
-    #     pool << candidate
-    #   end
-
-    #   # Collect changes nodes so that the resulting Place can refer to them.
-    #   changes_pool = Pf::Kit.stack_array(NodeRef(Changes), 4)
-    #   each(Changes, connected_to: abs_edge) do |node|
-    #     changes_pool << node
-    #   end
-    #   changes = changes_pool.to_unsafe_readonly_slice!
-
-    #   places = Pf::Kit.stack_array(Place::Any, 4)
-
-    #   pool.each do |member|
-    #     case node = member.node
-    #     when Cell::Empty, Outlet::Empty, Field::Empty
-    #       places << Place::EmptyCell.new(member.addr, node.original, changes)
-    #     when Cell::Occupied, Outlet::Occupied, Field::Occupied
-    #       places << Place::OccupiedCell.new(member.addr, node.original, node.value, changes)
-    #       # when Part::Backmap, Part::Backsys
-    #       #   # (Re-wrap it in NodeRef with a more specific type.)
-    #       #   next unless place = part_place?(NodeRef.new(member.addr, node), changes, seen)
-    #       #   places << place
-    #     end
-    #   end
-
-    #   # places = Pf::Kit.stack_array(Place::Any, 4)
-
-    #   # # Process forms on the edge (if any).
-    #   # each(FormLeaf, connected_to: abs_edge) do |leaf|
-    #   #   form = leaf.node.form
-
-    #   #   # Collect entries of the form, such as `rack.field` and `rack.outline`.
-    #   #   entries = Pf::Kit.stack_array(Form::Entry, 8)
-    #   #   Form.scan(form) do |entry|
-    #   #     entries << entry
-    #   #   end
-
-    #   #   added = false
-    #   #   pass do
-    #   #     next if form.uniform
-    #   #     next unless outlet = entries.single?.as?(Form::OutletEntry)
-
-    #   #     case value = outlet.value
-    #   #     in Nil
-    #   #       places << Place::EmptyOutletEntry.new(leaf.id, outlet, form, changes.to_unsafe_readonly_slice!)
-    #   #     in Term
-    #   #       places << Place::OccupiedOutletEntry.new(leaf.id, outlet, value, form, changes.to_unsafe_readonly_slice!)
-    #   #     end
-    #   #     added = true
-    #   #   end
-
-    #   #   next if added
-
-    #   #   places << Place::OccupiedForm.new(leaf.id, entries.to_unsafe_readonly_slice!, form, changes.to_unsafe_readonly_slice!)
-    #   # end
-    #   places.to_unsafe_readonly_slice!
-    # end
-
-    # private def part_place?(ref : NodeRef(Part::Backmap), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
-    #   return unless seen.add?(ref.addr)
-    #   return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
-
-    #   env_trace_lists = M1.matches_and_traces(Term[], ref.node.pattern, upstream.value)
-    #   return if env_trace_lists.empty?
-
-    #   value = pass do
-    #     # If there's more than one match, we can make a write-only cell. We can't
-    #     # make a readable cell because we're unsure about what they would like
-    #     # to read. For example:
-    #     #
-    #     #   (cell @root (1 2 3 4 5))
-    #     #   (part (@root @n) ⟨±n⟩°)
-    #     #
-    #     # Here, @n is write-only and will set all numbers.
-    #     next unless env_trace_list = env_trace_lists.single?
-
-    #     env, _ = env_trace_list
-    #     env[ref.node.capture]?
-    #   end
-
-    #   # Note how absence of value isn't that great of a deal. Consider
-    #   #
-    #   #   (cell @D {})
-    #   #   (cell @x 100)
-    #   #   (part (@D @y) {¦ -y_})
-    #   #   (feed @x @y)
-    #   #
-    #   # Here, even though there's no capture named `y`, we should still have a place
-    #   # for it, so that the circuit can evolve like so:
-    #   #
-    #   #   (cell @D {y: 100})
-    #   #   (cell @x)
-    #   #   (part (@D @y) {¦ -y_})
-    #   #   (feed @x @y)
-    #   if value.nil?
-    #     return Place::EmptyBackmapPart.new(upstream, changes, ref.addr, ref.node.capture, env_trace_lists)
-    #   end
-
-    #   Place::OccupiedBackmapPart.new(upstream, changes, ref.addr, ref.node.capture, env_trace_lists, value)
-    # end
-
-    # private def part_place?(ref : NodeRef(Part::Backsys), changes : Slice(NodeRef(Changes)), seen : Set(NodeAddr)) : Place::Any?
-    #   return unless seen.add?(ref.addr)
-    #   return unless upstream = place?(ref.addr, ref.node.src, seen).as?(Place::Occupied)
-
-    #   query = Term.of(Term[].with(ref.node.whole, upstream.value))
-    #   reply = M1.backmap(ref.node.backsys, query)
-    #   return unless reply = reply.as_d?
-
-    #   value = reply[ref.node.capture]?
-
-    #   if value.nil?
-    #     return Place::EmptyBacksysPart.new(upstream, changes, ref.addr, ref.node)
-    #   end
-
-    #   Place::OccupiedBacksysPart.new(upstream, changes, ref.addr, ref.node, value)
-    # end
-
     private def part_place?(node : Part::Backmap, upstream : Place::Occupied, changes : Slice(NodeRef(Changes)))
       env_trace_lists = node.matches_and_traces(upstream.value)
       return if env_trace_lists.empty?
@@ -6384,39 +5693,6 @@ module Rack
 
       unreachable
     end
-
-    # defrecord FetchResponse, addr : NodeAddr, node : IGnd
-
-    # def self.fetch?(addr : NodeAddr, id : NodeId, node : IInert | IAutonomy) : FetchResponse?
-    # end
-
-    # def self.fetch?(addr : NodeAddr, id : NodeId, node : IGnd) : FetchResponse?
-    #   id.zero? ? FetchResponse.new(addr, node) : nil
-    # end
-
-    # def self.fetch?(addr : NodeAddr, id : NodeId, node : Mixture | Scope | Guard) : FetchResponse?
-    #   fetch?(addr, id, node.successor)
-    # end
-
-    # def self.fetch?(addr : NodeAddr, id : NodeId, node : IParent) : FetchResponse?
-    #   if node.is_a?(ICircuit)
-    #     stride = Rack.summarize(node.leaf).gnd_count
-    #     if id < stride
-    #       return fetch?(addr, id, node.leaf)
-    #     end
-
-    #     id -= stride
-    #   end
-
-    #   node.fanout.each_node_with_key do |child, key|
-    #     stride = Rack.summarize(child).gnd_count
-    #     if id < stride
-    #       return fetch?(addr.append(key), id, child)
-    #     end
-
-    #     id -= stride
-    #   end
-    # end
   end
 
   def apply(node : IInert | IGnd | IAutonomy, router : NodeAddrRouter) : Term
@@ -7405,8 +6681,8 @@ module Rack
     end
   end
 
-  def step(recognize_cache : RecognizeCache, world : Term, & : Hypergraph, Array(Txn) ->) : {Slice(Frame | Subframe), Term}
-    root = recognize(recognize_cache, world)
+  def step(recognizer : Recognizer, world : Term, & : Hypergraph, Array(Txn) ->) : {Slice(Frame | Subframe), Term}
+    root = recognizer.recognize_world(world)
     if root.is_a?(Inert)
       return Slice(Frame | Subframe).empty, world
     end
@@ -7457,7 +6733,7 @@ module Rack
 
       # If the patch changed something, we have to reparse to obtain the new tree.
       # This heavily relies on recognition cache for performance.
-      root = recognize(recognize_cache, world)
+      root = recognizer.recognize_world(world)
       break if root.is_a?(Inert)
     end
 
@@ -7476,8 +6752,8 @@ module Rack
   # Represents a snapshot of a symbolic *world* at the *subframe* granularity.
   defrecord Subframe, world : Term
 
-  def step(ctx : Context, recognize_cache : RecognizeCache, pool : RulePool, library : Term, world : Term) : {RulePool, Slice(Frame | Subframe)}
-    library_root = recognize(recognize_cache, library)
+  def step(ctx : Context, recognizer : Recognizer, pool : RulePool, library : Term, world : Term) : {RulePool, Slice(Frame | Subframe)}
+    library_root = recognizer.recognize_world(library)
 
     assembled = false
 
@@ -7487,7 +6763,7 @@ module Rack
     # assuming each successive level grows down.
     SAFE_SLOT_DEPTH.times do
       pred = world
-      world_root = recognize(recognize_cache, world)
+      world_root = recognizer.recognize_world(world)
       pool, world = assemble(pool, library_root, world_root)
       break if pred == world
 
@@ -7500,9 +6776,9 @@ module Rack
     end
 
     ctx.epoch do |epoch|
-      _, world = step(recognize_cache, world) { |hg, txns| repair(hg, txns) }
-      subframes, world = step(recognize_cache, world) { |hg, txns| advance(epoch, hg, txns) }
-      _, world = step(recognize_cache, world) { |hg, txns| repair(hg, txns) }
+      _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
+      subframes, world = step(recognizer, world) { |hg, txns| advance(epoch, hg, txns) }
+      _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
 
       history.concat(subframes)
       history << Frame.new(world)
@@ -7510,61 +6786,6 @@ module Rack
 
     {pool, history.to_unsafe_readonly_slice!}
   end
-
-  # def replace(object : NodeRef, term : Term) : Patch
-  #   PatchTable.assoc(object.id, term)
-  # end
-
-  # # Constructs an empty patch.
-  # def patch : Patch
-  #   PatchTable.new.as(Patch)
-  # end
-
-  # # Constructs a patch that morphs node terms in *object* according
-  # # to *morphseq*.
-  # #
-  # # See also `Term.morph`.
-  # def patch(object : NodeRef, *morphseq) : Patch
-  #   PatchTable.assoc(object.id, Term.morph(object.node.original, *morphseq)).as(Patch)
-  # end
-
-  # # Constructs patches for each object in *objects* using the block;
-  # # merges the resulting patches into one final patch.
-  # #
-  # # Conflicting changes from later patches (*objects*-wise, with greater index)
-  # # win over former ones.
-  # def txn(objects : Enumerable(T), & : T, Int32 -> Patch?) : Patch forall T
-  #   patch = PatchTable.new
-
-  #   objects.each_with_index do |object, index|
-  #     contrib = yield object, index
-  #     next if contrib.nil?
-
-  #     if contrib.is_a?(PatchCancel)
-  #       return PatchCancel.new
-  #     end
-
-  #     contrib.each do |key, value|
-  #       patch = patch.assoc(key, value)
-  #     end
-  #   end
-
-  #   patch
-  # end
-
-  # def txn(objects : Enumerable(Node), *morphseq) : Patch
-  #   txn(objects) { |object| patch(object, *morphseq) }
-  # end
-
-  # # Shorthand for `txn` when all objects are patches already.
-  # def txn(objects : Enumerable(Patch)) : Patch
-  #   txn(objects, &.itself)
-  # end
-
-  # # Shorthand that lets you list & merge multiple patches from the arguments.
-  # def txn(*objects : Patch) : Patch
-  #   txn(objects)
-  # end
 
   class Rule
     include IGnd
@@ -7577,6 +6798,10 @@ module Rack
 
     # :nodoc:
     def initialize(@original, @digest, @pattern, @specificity, @template)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigRule
     end
 
     def merge_policy : MergePolicy
@@ -8209,7 +7434,7 @@ module Rack
         return world, effect
       end
 
-      @pool, frameseq = measure { Rack.step(@ctx, @cache, @pool, library, world) }
+      @pool, frameseq = measure { Rack.step(@ctx, @cache, @pool, library, world, Rack.recognize) }
 
       # When all frames are the same, this means the symbolic world didn't make
       # any progress on its own. Note that we check all frames to avoid ABA. Although
@@ -8301,9 +7526,7 @@ module Rack
       @ctx.sync
     end
   end
-end
 
-module Rack
   # Maps node ids to objects of type *T*.
   struct NodeTable(T)
     include Enumerable({NodeAddr, T})
@@ -8387,21 +7610,6 @@ module Rack
       end
     end
 
-    # Yields each entry in this table whose id falls into *mask*.
-    # def each(*, in mask : Pf::USet32, & : {NodeId, T} ->) : Nil
-    #   if @keys.size < mask.size
-    #     @keys.each_with_index do |id, index|
-    #       next unless id.in?(mask)
-    #       yield({id, @valuesptr[index]})
-    #     end
-    #   else
-    #     mask.each do |id|
-    #       next unless id.in?(@keys)
-    #       yield({id, @valuesptr[@keys.rank(id)]})
-    #     end
-    #   end
-    # end
-
     # Extends or updates this table with a new *value* for *id*. Returns
     # the resulting table.
     def assoc(addr : NodeAddr, value : T) : NodeTable
@@ -8430,17 +7638,6 @@ module Rack
       )
     end
 
-    # Removes values with id in *ids*.
-    # def dissoc(ids : Pf::USet32) : NodeTable
-    #   if ids.size < size
-    #     return ids.reduce(self) { |memo, id| memo.dissoc(id) }
-    #   end
-
-    #   reduce(self) do |memo, (id, _)|
-    #     id.in?(ids) ? memo.dissoc(id) : memo
-    #   end
-    # end
-
     def pretty_print(pp)
       pp.list("NodeTable[", self, "]") do |addr, rep|
         pp.group do
@@ -8457,7 +7654,7 @@ module Rack
     def_equals_and_hash @keys, values
   end
 
-  alias Mutation = NodeMutation | CellMutation | PreparedCellMutation | PartMutation # ReplaceMutation | PartMutation
+  alias Mutation = NodeMutation | CellMutation | PreparedCellMutation | PartMutation
 
   # Asks a node to replace itself completely with *successor*.
   defrecord NodeMutation, successor : Term
@@ -8465,6 +7662,8 @@ module Rack
   # Asks a cell node to set its value to *rep*.
   defrecord CellMutation, rep : Term::Rep
 
+  # Asks a cell node to set its value to *rep*. Provides the cell's *original* term to
+  # avoid a node address lookup.
   defrecord PreparedCellMutation, rep : Term::Rep, original : Term
 
   # Asks a cell node to set its part to *rep*. *path* is a path through `rack.part`
@@ -8570,7 +7769,7 @@ module Rack
   # ids are mapped to mutations made to that node. Each mutation is annotated with its
   # transaction's id, derived from transaction index in *txns*, to be able to reject
   # transactions later. The result (transaction id plus mutation) is called a `Commit`,
-  # hence the result is a `CommitTable`.
+  # hence `CommitTable`.
   def flatten(txns : Indexable(Txn)) : CommitTable
     commits = {} of NodeAddr => Array(Commit)
 
@@ -8589,239 +7788,6 @@ module Rack
   alias MergeTable = Hash(NodeAddr, Array(MergeCommit))
 
   defrecord MergeCommit, txn_ids : Pf::USet32, term : Term
-
-  private def part_graph(graph : Hash, roots : Array, place : Place::Part)
-    case up = place.upstream
-    in Place::OccupiedPart
-      src = part_graph(graph, roots, up)
-      adjacent = graph.put_if_absent(up.addr) { [] of Place::Part }
-      adjacent << place
-      src
-    in Place::OccupiedCell
-      # FIXME: Us joining on .addr looks really edgy here...
-      unless roots.any? { |part| part.addr == place.addr }
-        roots << place
-      end
-      up
-    end
-  end
-
-  private def part_graph(mutations : Enumerable(PartMutation))
-    roots = [] of Place::Part
-    graph = {} of NodeAddr => Array(Place::Part)
-
-    src = nil
-    mutations.each do |mutation|
-      leaf = mutation.leaf_part
-
-      proposed_src = part_graph(graph, roots, leaf)
-      if src.nil?
-        src = proposed_src
-        next
-      end
-
-      # Throw in a sanity check just to be sure.
-      assert src.addr == proposed_src.addr
-    end
-
-    {graph, roots, src || raise ArgumentError.new}
-  end
-
-  defrecord AbsorbBackmap, matches : M1::EnvTraceList, backspec : Term::Dict
-
-  private def absorb_backspec(capture : Term, rep : Term::Rep) : Term::Dict
-    # Having an empty rep should remove `1`:
-    #
-    #   (cell @src (+ 1 2))
-    #   (part (@src @a) (+ a_ _))
-    #   (discard @a)
-    #
-    # like so:
-    #
-    #   (cell @src (+ 2))
-    unless goal = rep.single?
-      verbatim = Term::Dict.build do |commit|
-        commit << :"^verbatim"
-        commit.concat(rep)
-      end
-      return Term[].with({capture}, verbatim)
-    end
-
-    if goal.type.dict? || goal.type.symbol?
-      Term[].with(capture, {:"^verbatim", goal})
-    else
-      # Do not waste time doing ^verbatim stuff on terms that cannot cause
-      # us trouble: booleans, numbers, etc.
-      Term[].with(capture, goal)
-    end
-  end
-
-  private def absorb_backmap(part : Place::BackmapPart, rep : Term::Rep) : AbsorbBackmap
-    backspec = absorb_backspec(part.capture, rep)
-    AbsorbBackmap.new(part.matches, backspec)
-  end
-
-  private def absorb_backmap(part : Place::BacksysPart, rep : Term::Rep) : AbsorbBackmap
-    query = Term.of(Term[]
-      .with(part.node.whole, part.upstream.value)
-      .with(part.node.capture, Term.collapse(rep))
-    )
-    reply = M1.backmap(part.node.backsys, query)
-
-    if reply = reply.as_d?
-      successor = reply[part.node.whole]?
-      result = successor ? Term.rep(successor) : Term.rep
-    else
-      result = Term.rep(part.upstream.value)
-    end
-
-    # Synthesize an AbsorbBackmap that looks like this:
-    #
-    #   x_ <> {x: (^verbatim ...)}
-    #
-    # Basically, we're replacing the toplevel term with whatever we have in *result*.
-    capture = Term.of(:x)
-    op = M1::Op::Capture.new(capture, M1::Op::INSTANCE_PASS) # x_
-    matches = M1.matches_and_traces(Term[], op, part.upstream.value)
-    assert matches.present?
-    backspec = absorb_backspec(capture, result)
-    AbsorbBackmap.new(matches, backspec)
-  end
-
-  private def absorb_parts(graph : Hash, proposals : Hash, part : Place::EmptyPart) : {AbsorbBackmap?, Pf::USet32, Pf::USet32}
-    unless proposal = proposals[part.addr]?
-      return nil, Pf::USet32[], Pf::USet32[]
-    end
-
-    rep, txn_id = proposal
-    {absorb_backmap(part, rep), Pf::USet32[txn_id], Pf::USet32[]}
-  end
-
-  private def absorb_parts(graph : Hash, proposals : Hash, matchee : Term, proposal : {Term::Rep, UInt32}?, children : Array(Place::Part)?) : {Term::Rep?, Pf::USet32, Pf::USet32}
-    agents = Pf::Kit.stack_array(M1::Backmap::Agent(M1::EnvTraceList), 8)
-    agent_txns = Pf::Kit.stack_array(Pf::USet32, 8)
-    txns_accepted = Pf::USet32[]
-    txns_declined = Pf::USet32[]
-
-    if children
-      children.each do |child|
-        backmap, accepted, declined = absorb_parts(graph, proposals, child)
-        txns_declined += declined
-        next if backmap.nil?
-
-        agents << M1::Backmap::Agent.new(backmap.matches, backmap.backspec)
-        agent_txns << accepted
-        txns_accepted += accepted
-      end
-    end
-
-    if proposal
-      rep, txn_id = proposal
-
-      # Parent vs. children conflict. Reject everything, including the parent.
-      if agents.present?
-        return nil, Pf::USet32[], txns_accepted + txns_declined + Pf::USet32[txn_id]
-      end
-
-      assert txns_accepted.empty?
-      return rep, Pf::USet32[txn_id], txns_declined
-    end
-
-    if agents.empty?
-      assert txns_accepted.empty?
-      return nil, Pf::USet32[], txns_declined
-    end
-
-    agents_disabled = Pf::USet32[]
-
-    loop do
-      case result = M1::Backmap.backmap(agents, agents_disabled, matchee)
-      in Term::Rep
-        return result, txns_accepted, txns_declined
-      in M1::Backmap::Conflict
-        if result.agent_ids.empty?
-          # Reject everything. I don't know how this branch can be reached...
-          return nil, Pf::USet32[], txns_accepted + txns_declined
-        end
-
-        # Decline transactions backing an agent that caused a conflict, and
-        # disable it.
-        result.agent_ids.each do |agent_id|
-          txns_accepted -= agent_txns[agent_id]
-          txns_declined += agent_txns[agent_id]
-          agents_disabled = agents_disabled.add(agent_id)
-        end
-      end
-    end
-  end
-
-  private def absorb_parts(graph : Hash, proposals : Hash, part : Place::OccupiedPart) : {AbsorbBackmap?, Pf::USet32, Pf::USet32}
-    rep, accepted, declined = absorb_parts(graph, proposals, part.value, proposals[part.addr]?, graph[part.addr]?)
-    {rep ? absorb_backmap(part, rep) : nil, accepted, declined}
-  end
-
-  private def absorb_parts(graph : Hash, proposals : Hash, src : Place::Occupied, children : Array(Place::Part)) : {Term::Rep, Pf::USet32}
-    proposal = nil
-    rep, _, declined = absorb_parts(graph, proposals, src.value, proposal, children)
-    {rep || Term.rep(src.value), declined}
-  end
-
-  # Lowers `Mutation`s to `ReplaceMutation`. The result is a *merge table*, which
-  # maps node ids to `ReplaceMutation`s. Additionally, returns a set of
-  # rejected transactions.
-  def absorb(commits : CommitTable) : {MergeTable, Pf::USet32}
-    mergetab = {} of NodeAddr => Array(MergeCommit)
-    txns_declined = Pf::USet32[]
-
-    commits.each do |addr, bucket|
-      parts = Pf::Kit.stack_array(PartMutation, 8)
-      part_txn_ids = Pf::Kit.stack_array(UInt32, 8)
-      part_txn_id_set = Pf::USet32[]
-
-      bucket.each do |commit|
-        case mutation = commit.mutation
-        in ReplaceMutation
-          merge_commits = mergetab.put_if_absent(addr) { [] of MergeCommit }
-          merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.term)
-        in PartMutation
-          parts << mutation
-          part_txn_ids << commit.txn_id
-          part_txn_id_set = part_txn_id_set.add(commit.txn_id)
-        end
-      end
-
-      if parts.present?
-        # Collect proposals.
-        # FIXME: can one part have more than one replacement?
-        proposals = {} of NodeAddr => {Term::Rep, UInt32}
-        parts.zip(part_txn_ids) do |mutation, txn_id|
-          assert proposals.put?(mutation.leaf_part.addr, {mutation.rep, txn_id})
-        end
-
-        # Remember that we need to convert part mutations to replace mutations. Parts
-        # are currently in "inverted" form. For example:
-        #
-        #  p  [ part - grandpart - great-grandpart - src (node_id)
-        #  a  [ part - grandpart /                 /
-        #  r  [ part /                            /
-        #  t  [ part - grandpart - great-grandpart
-        #  s
-        #
-        # Each part stores its upstream part and so forth, up to source. We need to
-        # "invert" this structure so that we start at source and the source has children,
-        # the children have children and so on. This way, we'd be able to backmap
-        # things properly.
-        graph, roots, src = part_graph(parts)
-        rep, declined = absorb_parts(graph, proposals, src, roots)
-        txns_declined += declined
-        replace_mutation = src.replace(rep)
-        merge_commits = mergetab.put_if_absent(addr) { [] of MergeCommit }
-        merge_commits << MergeCommit.new(part_txn_id_set, replace_mutation.term)
-      end
-    end
-
-    {mergetab, txns_declined}
-  end
 
   alias ReplacementTable = Array({NodeAddr, Term})
 
@@ -8973,224 +7939,6 @@ module Rack
     survivors.sort_by! { |commit, _| commit.term }
 
     CompositeMergeCommit.new(survivors)
-  end
-
-  def commits2mergetab(commits : CommitTable) : MergeTable
-    mergetab = {} of NodeAddr => Array(MergeCommit)
-
-    commits.each do |addr, bucket|
-      bucket.each do |commit|
-        case mutation = commit.mutation
-        in ReplaceMutation
-          merge_commits = mergetab.put_if_absent(addr) { [] of MergeCommit }
-          merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.term)
-        in PartMutation
-        end
-      end
-    end
-
-    mergetab
-  end
-
-  def absorb(hg : Hypergraph, trie : Hash, node : Cell::Empty, roots : Set(NodeAddr)) : Term::Rep
-    Term.rep
-  end
-
-  def absorb(hg : Hypergraph, trie : Hash, node : Cell::Occupied, roots : Set(NodeAddr)) : Term::Rep
-    candidates = [] of Term::Rep
-
-    roots.each do |addr|
-      successor = Hypergraph.descend(hg.root, addr)
-      assert successor.is_a?(Part)
-
-      rep = absorb(hg, trie, addr, successor, node.value)
-      candidates << rep
-    end
-
-    pp! candidates
-
-    raise ""
-  end
-
-  def absorb(hg : Hypergraph, trie : Hash, addr : NodeAddr, node : Part::Backmap, whole : Term) : Term::Rep
-    matches = M1.matches_and_traces(Term[], node.pattern, whole)
-    if matches.empty?
-      return Term.rep(whole)
-    end
-
-    fanout, reps = trie[addr]
-    # *reps* is replacements designated for this part.
-
-    candidates = Pf::Kit.stack_array(Term::Rep, 4)
-    candidates.concat(reps)
-
-    pass do
-      # If there's more than one match, we can make a write-only cell. We can't
-      # make a readable cell because we're unsure about what they would like
-      # to read. For example:
-      #
-      #   (cell @root (1 2 3 4 5))
-      #   (part (@root @n) ⟨±n⟩°)
-      #
-      # Here, @n is write-only and will set all numbers.
-      next unless match = matches.single?
-      env, _ = match
-      next unless value = env[node.capture]?
-
-      fanout.each do |successor_addr|
-        successor = Hypergraph.descend(hg.root, successor_addr)
-        assert successor.is_a?(Part)
-
-        rep = absorb(hg, trie, successor_addr, successor, value)
-        candidates << rep
-      end
-    end
-
-    wholes = Pf::Kit.stack_array(Term, 4)
-
-    candidates.each do |candidate|
-      backspec = absorb_backspec(node.capture, candidate)
-      backmap = {matches, backspec}
-      backsys = {backmap}
-      wholes << Term.collapse(M1.backmapR(backsys, whole))
-    end
-
-    reference = whole
-    programs = Pf::Kit.stack_array(Array(Term::Diff::Action), 4)
-
-    wholes.each do |candidate|
-      next unless program = Term.diff?(reference, candidate)
-      programs << program
-    end
-
-    pp! program
-
-    # results = reps.map:
-    #   construct backspec
-    #   term = do backmap
-    #
-    # if just one result:
-    #   return it
-    #
-    # reference = matchee
-    # programs = results.map
-    #   diff(reference, result)
-    #
-    # for each program in programs
-    #   for each other program:
-    #     if they are incompatible:
-    #       reject both programs
-    #
-    # diff(results)
-
-    # (part (@xs @x) (x_ _*))
-    # (part (@x @a) (a_ _))
-    # (part (@x @b) (_ b_))
-
-    raise ""
-  end
-
-  def absorb(hg : Hypergraph, trie : Hash, addr : NodeAddr, node : Part::Backsys, matchee : Term) : {Term::Rep, Pf::USet32}
-    raise ""
-  end
-
-  # def absorb(hg : Hypergraph, trie : Hash, node : Part::Backmap, matchee : Term, fanout : Set(NodeAddr)) : {Term::Rep, Pf::USet32, Pf::USet32}
-
-  #   pp! candidates
-  #   pp! declined
-
-  #   raise ""
-  # end
-
-  # def absorb(hg : Hypergraph, trie : Hash, node : Part::Backsys, matchee : Term, fanout : Set(NodeAddr)) : {Term::Rep, Pf::USet32, Pf::USet32}
-  #   raise ""
-  # end
-
-  # A cell can process `PartMutation`s and `CellMutation`s. It declines
-  # all other mutations.
-  def absorb(hg : Hypergraph, node : Cell, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
-    # Handle the typical case first.
-    pass do
-      next unless commit = commits.single?
-      next unless mutation = commit.mutation.as?(CellMutation)
-
-      if mutation.rep.empty?
-        successor = Term.morph(node.original, {2, nil})
-      else
-        successor = Term.morph(node.original, {2, Term.collapse(mutation.rep)})
-      end
-      return [MergeCommit.new(Pf::USet32[commit.txn_id], successor)], Pf::USet32[]
-    end
-
-    declined = Pf::USet32[]
-
-    # Find out which commits to decline. Typically we decline no commits.
-    commits.each do |commit|
-      case commit.mutation
-      in PartMutation, CellMutation
-      in NodeMutation
-        declined = declined.add(commit.txn_id)
-      end
-    end
-
-    trie = {} of NodeAddr => {Set(NodeAddr), Array(Term::Rep)}
-    roots = Set(NodeAddr).new
-
-    # Populate the part trie.
-    commits.each do |commit|
-      next if commit.txn_id.in?(declined)
-
-      mutation = commit.mutation
-      assert mutation.is_a?(PartMutation) || mutation.is_a?(CellMutation)
-      next unless mutation.is_a?(PartMutation)
-      assert mutation.path.present?
-
-      root = mutation.path.first
-      roots << root
-
-      fanout, reps = trie.put_if_absent(root) { {Set(NodeAddr).new, [] of Term::Rep} }
-      mutation.path.rest.each do |addr|
-        fanout << addr
-        fanout, reps = trie.put_if_absent(addr) { {Set(NodeAddr).new, [] of Term::Rep} }
-      end
-      reps << mutation.rep
-    end
-
-    # Absorb part roots into
-
-    pp! absorb(hg, trie, node, roots)
-
-    # Handle cell mutations.
-
-    raise ""
-  end
-
-  # An arbitrary node can process `NodeMutation`s. It declines all
-  # other mutations.
-  def absorb(hg : Hypergraph, node : Node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
-    merge_commits = [] of MergeCommit
-    declined = Pf::USet32[]
-
-    # Find out which commits to decline. Typically we decline no commits.
-    commits.each do |commit|
-      case commit.mutation
-      in NodeMutation
-      in PartMutation, CellMutation
-        declined = declined.add(commit.txn_id)
-      end
-    end
-
-    # Populate the merge table with accepted commits.
-    commits.each do |commit|
-      next if commit.txn_id.in?(declined)
-
-      mutation = commit.mutation
-      assert mutation.is_a?(NodeMutation)
-
-      merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.successor)
-    end
-
-    {merge_commits, declined}
   end
 
   defrecord CoalescedCellMutation, txn_ids : Pf::USet32, rep : Term::Rep

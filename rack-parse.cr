@@ -1,23 +1,8 @@
 require "./src/wirewright"
 require "benchmark"
-
-# txns = [] of Q::Txn
-
-# txns << Q.txn(
-#   Q.replace(1u32, Term.of(:+, 1, 2)),
-#   Q.replace(1u32, Term.of(:*, 3, 4)),
-#   Q.replace(2u32, Term.of(:/, 5, 6)),
-# )
-
-# txns << Q.txn(
-#   Q.replace(1u32, Term.of(:+, 1, 3)),
-#   Q.replace(1u32, Term.of(:*, 10, 20)),
-#   Q.replace(2u32, Term.of(:/, 100, 200)),
-# )
-
-# pp! Q.flatten(txns)
-
-# {% skip_file %}
+require "./src/wirewright/mxrack/event"
+require "./src/wirewright/mxrack/wm"
+require "./src/wirewright/mxrack/sdl_loop"
 
 # - Think about running assembler during repair() because, in a sense, it *is* doing repair...
 # - Try running all rack tests we can, fix bugs
@@ -31,6 +16,18 @@ require "benchmark"
 #       descend into draft : Node, whereas window stuff should descend into present || draft.
 #       idea: hitareas must not be identified by nodeaddrs because then automata are out. Instead
 #       we can use Slice(Term) or smth. for now.
+#       idea: an automaton's state (such as its event queue) is identified by its key (scoped).
+#       we need true nesting, so the root automaton mustn't be different from nested ones...
+#   - handle theme (proper mixing of Microfold codex @microfold)
+#   - handle events (keyboard, input, window, mouse)
+#   - handle hit test (mousearea)
+#     Make sure hit tests don't go through automaton present
+#   - handle questions `?w` etc.
+#   - handle guards everywhere properly!
+#   - automaton repr
+#       widget
+#
+# --- Finalize implementation of Rack ---
 #
 # - (med) tspace: sensor
 # - (med) tspace: sensor many
@@ -42,12 +39,2298 @@ require "benchmark"
 # - (hard) harmony: resource
 # - (hard) harmony: path...reading, path...report
 # - (hard) harmony: db
+#
 # - (hard) harmony: server
 # - (hard) harmony: client
 #
-# --- all of Rack complete, all examples and tests should run ---
+# --- Work on getting all Rack tests to pass ---
 #
+# --- Work on getting self-hosted MuSoma to run. ---
+#
+# --- Optimization ---
 # - (med) use finger tree with Summary instead of children : Slice(Node) in NodeFanout
+
+module ::Ww::MxRack
+  extend self
+
+  defrecord ArgConf, flags : ArgFlags, seed_path : NormalPath
+
+  @[::Flags]
+  enum ArgFlags
+    Quiet
+    Stat
+    Live
+  end
+
+  class LiveDocument
+    def initialize(@path : NormalPath, @entity : String = "document")
+      @blob = Term::Blob.new("")
+      @digest = @blob.digest
+      @document = ML.document(@blob.to_string)
+      @prev = @document
+      @promise = PathService.read(@path)
+    end
+
+    alias Report = Reused | ReusedWithWarn | ReusedWithErr | Loaded
+
+    defrecord Reused, document : Term
+    defrecord ReusedWithWarn, document : Term, message : String
+    defrecord ReusedWithErr, document : Term, message : String
+    defrecord Loaded, prev : Term, document : Term, message : String
+
+    FORCED_REMOTE_HEADS = Set{Term.of(:slot), Term.of(:rule), Term.of(:backmap)}
+
+    # An implementation of a very simple three-way merge with MxRack-specific heuristics.
+    #
+    # EXPERIMENTAL: This is by no means a general three-way merge or diff, nor is it
+    # expected to handle all edge cases properly. Use with care. The algorithm can be
+    # considered "fuzzy" in the sense that its heuristics may misinterpret things
+    # and be stricter than expected (preferring *remote* over merging with *local*).
+    def self.merge3?(reference : Term, local : Term, remote : Term) : Term?
+      # Fast paths.
+      return remote if local == reference
+      return local if remote == reference
+      return local if local == remote
+
+      # Heuristic: If both are dicts and their heads are different symbols,
+      # prefer remote. E.g.:
+      #
+      #   L: (slot (X) 100)
+      #   R: (group (slot (X)) (slot (X)))
+      #
+      # Merging conventionally makes very little sense here, and would produce:
+      #
+      #   M: (group (slot (X)) 100 (slot (X)))
+      #
+      # Instead, we prefer remote:
+      #
+      #   M: (group (slot (X)) (slot (X)))
+      #
+      # We still prefer a conventional merge if both local and remote agree on
+      # the itemsize with the reference.
+      #
+      # For changes that look like slot changes, we prefer *remote*.
+      pass do
+        next unless {reference, local, remote}.all?(&.type.dict?)
+        next unless head0 = local.items.first?
+        next unless head1 = remote.items.first?
+        next unless head0.type.symbol? && head1.type.symbol?
+
+        if head0 == head1
+          return remote if head0.in?(FORCED_REMOTE_HEADS)
+          next
+        end
+
+        next if reference.itemsize == local.itemsize && reference.itemsize == remote.itemsize
+        return remote
+      end
+
+      # Produce diffs.
+      local_diff = Term.diff?(reference, local, depth_limit: 1u32)
+      remote_diff = Term.diff?(reference, remote, depth_limit: 1u32)
+      return unless local_diff && remote_diff
+
+      table = {} of Term => Term | {Term, Term}
+
+      local_diff = local_diff.compact_map do |action|
+        assert action.prefix.empty?
+
+        case action
+        when Term::Diff::WithItem
+          key = Term.of(action.index)
+          value = action.item
+        when Term::Diff::WithPair
+          key = action.key
+          value = action.value
+        else
+          next action
+        end
+
+        case current = table[key]?
+        in Nil
+          table[key] = value
+        in Term
+          table[key] = {current, value}
+        in Tuple(Term, Term)
+          raise KeyError.new
+        end
+
+        nil # omit
+      end
+
+      remote_diff = remote_diff.compact_map do |action|
+        assert action.prefix.empty?
+
+        case action
+        when Term::Diff::WithItem
+          key = Term.of(action.index)
+          value = action.item
+        when Term::Diff::WithPair
+          key = action.key
+          value = action.value
+        else
+          next action
+        end
+
+        case current = table[key]?
+        in Nil
+          table[key] = value
+        in Term
+          table[key] = {current, value}
+        in Tuple(Term, Term)
+          raise KeyError.new
+        end
+
+        nil # omit
+      end
+
+      reference1 = reference
+
+      table.each do |key, value|
+        if value.is_a?(Term)
+          reference1 = reference1.with(key, value)
+          next
+        end
+
+        # Merge recursively.
+        l, r = value
+        return unless merged = merge3?(reference[key], l, r)
+
+        reference1 = reference1.with(key, merged)
+      end
+
+      # Apply the rest of mutations.
+      mutation = Term::Diff::Mutation.new
+      local_diff.each { |action| mutation << action }
+      remote_diff.each { |action| mutation << action }
+
+      Term.of(mutation.apply(reference1.as_d))
+    end
+
+    # Returns the latest version of the document.
+    def latest : Report
+      case response = @promise.poll?
+      in Nil # Not available yet
+        Reused.new(@document)
+      in Promise::Accepted(PathService::Reading)
+        begin
+          case reading = response.unwrap
+          in PathService::ContentReading
+            if @digest == reading.blob.digest
+              return Reused.new(@document)
+            end
+
+            unless reading.blob.utf8?
+              return ReusedWithErr.new(@document, "#{@entity} is not valid UTF-8, running from memory")
+            end
+
+            string = reading.blob.to_string
+
+            begin
+              successor = ML.document(string)
+            rescue e : ML::SyntaxError
+              return ReusedWithErr.new(@document, "#{@entity} is not valid WwML: #{e.message}; running from memory")
+            end
+
+            @digest = reading.blob.digest
+            if @document == successor
+              return Reused.new(@document)
+            end
+
+            prev, @document = @document, successor
+            Loaded.new(prev, @document, "loaded #{@entity} from disk")
+          in PathService::DigestReading
+            ReusedWithWarn.new(@document, "#{@entity} on disk is too large to load, running from memory")
+          in PathService::Absent
+            ReusedWithWarn.new(@document, "#{@entity} on disk lost or absent, running from memory")
+          end
+        ensure
+          # Refresh promise.
+          @promise = PathService.read(@path)
+        end
+      in Promise::Rejected
+        # Refresh promise.
+        @promise = PathService.read(@path)
+        ReusedWithWarn.new(@document, "#{@entity} on disk lost or absent, running from memory")
+      end
+    end
+  end
+
+  # A simple wrapper around `Term` for ABA protection.
+  class VersionedTerm
+    getter version : UInt64
+
+    def initialize(initial @term : Term)
+      @version = 0u64
+    end
+
+    # Returns the latest term.
+    def latest : Term
+      @term
+    end
+
+    # Updates the term. Returns *successor*.
+    def set(successor : Term) : Term
+      if @term == successor
+        return @term
+      end
+
+      @version += 1
+      @term = successor
+    end
+  end
+
+  # Representation of the `mxrack.site` node.
+  class Site
+    include Rack::IGnd
+
+    getter original : Term
+
+    def initialize(@original)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigSite
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  # Representation of the `mxrack.visual` node.
+  class Visual
+    include Rack::IGnd
+
+    getter original : Term
+    getter templateQ : Term
+
+    def initialize(@original, @templateQ)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigVisual
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  # Representation of the `mxrack.p` node.
+  class VisualPrint
+    include Rack::IGnd
+
+    getter original : Term
+    getter offspring : Slice(Distill::Node)
+
+    def initialize(@original, @offspring)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigVisualPrint
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  # Representation of the `mxrack.argv` node.
+  class ArgvLeaf
+    include Rack::IGnd
+
+    getter original : Term
+
+    def initialize(@original)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigArgvLeaf
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  # Representation of the `mxrack.ensemble` node.
+  class Ensemble
+    include Rack::IGroup
+
+    getter original_dict : Term::Dict
+    getter fanout : Rack::NodeFanout
+
+    def initialize(@original_dict, @fanout)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigEnsemble
+    end
+
+    def map(& : Rack::Node -> Rack::Node) : Ensemble
+      Ensemble.new(@original_dict, @fanout.map { |child| yield child })
+    end
+  end
+
+  # Representation of the `mxrack.widget` node.
+  class Widget
+    include Rack::IGroup
+
+    getter original_dict : Term::Dict
+    getter fanout : Rack::NodeFanout
+
+    def initialize(@original_dict, @fanout)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigWidget
+    end
+
+    def map(& : Rack::Node -> Rack::Node) : Widget
+      Widget.new(@original_dict, @fanout.map { |child| yield child })
+    end
+  end
+
+  # Representation of the `mxrack.window` node.
+  class WindowGroup
+    include Rack::IGroup
+
+    getter original_dict : Term::Dict
+    getter fanout : Rack::NodeFanout
+
+    def initialize(@original_dict, @fanout)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigWindowGroup
+    end
+
+    def map(& : Rack::Node -> Rack::Node) : WindowGroup
+      WindowGroup.new(@original_dict, @fanout.map { |child| yield child })
+    end
+  end
+
+  # Representation of the `mxrack.theme` node.
+  class ThemeMixin
+    include Rack::IGnd
+
+    getter original : Term
+    getter contribution : Term::Dict
+
+    # :nodoc:
+    def initialize(@original, @contribution)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigThemeMixin
+    end
+
+    # Recognizes a theme mixin definition *defn*.
+    #
+    # Theme mixins are of the form:
+    #
+    # ```wwml
+    # var0: expr0 ;; Nitrene expression
+    # var1: expr1 ;; Nitrene expression
+    # ...
+    # varN: exprN ;; Nitrene expression
+    #
+    # (keypath0_*): expr0 ;; Nitrene expression
+    # (keypath1_*): expr1 ;; Nitrene expression
+    # ...
+    # (keypathN_*): exprN ;; Nitrene expression
+    # ```
+    #
+    # For example:
+    #
+    # ```wwml
+    # base: "#191724"
+    # surface: "#1f1d2e"
+    #
+    # ((table colors) "ui-base"): base
+    # ((table colors) "ui-surface"): surface
+    # ```
+    def self.new(original : Term) : ThemeMixin
+      unless defn = original.as_d?
+        return new(original, Term[])
+      end
+
+      vars = Term::Dict.build do |commit|
+        defn.each_entry(in: Term::Dict.pairspart) do |key, value|
+          next unless key.type.symbol?
+
+          commit.with(key, Nitrene.eval(Term[], value))
+        end
+      end
+
+      contribution = Term::Dict.build do |commit|
+        defn.each_entry do |key, expr|
+          next unless key.type.dict?
+
+          commit.with(key, Nitrene.eval(vars, expr))
+        end
+      end
+
+      new(original, contribution)
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  # Representation of the `mxrack.mouse` node.
+  class Mouse
+    include Rack::IGnd
+
+    @[::Flags]
+    enum Flags
+      WantsPositionAlways
+      WantsPositionDrag
+    end
+
+    getter original : Term
+    getter? filter : UInt64?
+    getter flags : Flags
+
+    def initialize(@original, @filter, @flags)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigMouse
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  # Representation of the `mxrack.input` and `mxrack.keyboard` node.
+  module Input
+    include Rack::IGnd
+
+    getter original : Term
+    getter keys : Slice(Key)
+    getter focus : Focus
+    getter? runic : Bool
+
+    def initialize(@original, @keys, @focus, @runic)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigInputPassive | Rack::NodeSignature::SigInputListener
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+
+    defrecord Key, index : UInt32, repr : Term
+
+    # |@ mxrack.input.focus
+    #
+    # |@summary
+    # The possible values for the `focus: _` pair, which controls whether and how
+    # an `mxrack.input` node receives keys and runes.
+    enum Focus
+      # |@ mxrack.[input focus]
+      #
+      # |@pattern
+      # false
+      #
+      # |@block
+      # The input is not linked to the keyboard, can be a recipient of focus, can be
+      # a donor of focus.
+      Inactive
+
+      # |@ mxrack.[input focus]
+      #
+      # |@pattern
+      # true
+      #
+      # |@block
+      # The input is linked to the keyboard, can be a recipient of focus, can be
+      # a donor of focus.
+      Active
+
+      # |@ mxrack.[input focus]
+      #
+      # |@pattern
+      # wanted
+      #
+      # |@block
+      # The input is not linked to the keyboard. It is politely asking all focused
+      # inputs to donate their focus to itself.
+      Wanted
+
+      # |@ mxrack.[input focus]
+      #
+      # |@pattern
+      # always
+      #
+      # |@block
+      # The input is linked to the keyboard. It cannot be a recipient or donor
+      # of focus. Even if another input seizes focus, this input will continue
+      # receiving keys.
+      AlwaysActive
+
+      # |@ mxrack.[input focus]
+      #
+      # |@pattern
+      # disabled
+      #
+      # |@block
+      # The input is not linked to the keyboard. It cannot be a recipient or donor
+      # of focus.
+      AlwaysInactive
+
+      # |@ mxrack.[input focus]
+      #
+      # |@pattern
+      # seized
+      #
+      # |@block
+      # The input is linked to the keyboard. It cannot be a recipient or donor
+      # of focus. It will refuse all `wanted` requests and will blur all focused
+      # (`focus: true`) inputs while active. `focus: seized` does not affect
+      # `focus: always` inputs.
+      Seized
+
+      def should_receive_keys? : Bool
+        active? || always_active? || seized?
+      end
+    end
+
+    # Returns the `Focus` that *term* stands for, if any.
+    def self.focus?(term : Term) : Focus?
+      case term
+      when Term.of(false)     then Focus::Inactive
+      when Term.of(true)      then Focus::Active
+      when Term.of(:wanted)   then Focus::Wanted
+      when Term.of(:always)   then Focus::AlwaysActive
+      when Term.of(:disabled) then Focus::AlwaysInactive
+      when Term.of(:seized)   then Focus::Seized
+      end
+    end
+
+    # Representation of passive input nodes, for example `(input)` or
+    # `(keyboard focus: wanted)`.
+    class Passive
+      include Input
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputPassive
+      end
+    end
+
+    # Representation of active input nodes, for example `(input focus: true)` or
+    # `(keyboard focus: always)`.
+    class Listener
+      include Input
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputListener
+      end
+    end
+  end
+
+  module Mousearea
+    include Rack::IGnd
+
+    getter original : Term
+    getter mice : Slice(Mouse)
+    getter opacity : Opacity
+
+    def initialize(@original, @mice, @opacity)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigMouseareaPositionInactive |
+        Rack::NodeSignature::SigMouseareaPositionActive
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+
+    defrecord Mouse, index : UInt32, id : UInt64
+
+    enum Opacity
+      Transparent
+      Fallthrough
+      Opaque
+    end
+
+    # Represents an `mxrack.mousearea` with `position: always` or `position: drag`
+    # while drag is active.
+    class PositionActive
+      include Mousearea
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionActive
+      end
+    end
+
+    # Represents an `mxrack.mousearea` with `position: never` or `position: drag`
+    # while drag is inactive.
+    class PositionInactive
+      include Mousearea
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionInactive
+      end
+    end
+  end
+
+  # Representation of the `mxrack.automaton` node.
+  class AutomatonLeaf
+    include Rack::IGnd
+
+    getter original_dict : Term::Dict
+    getter key : Term
+    getter workspace : Term::Dict
+    getter draft : Rack::Root
+    # WARNING: *present* may not correspond to `original` (this automaton node).
+    # This only happens when *present* is equal to *draft*. This means you can't use
+    # *present*'s `#original` -- for instance after rewriting -- to stand for automaton's
+    # `original` node.
+    getter present : Rack::Root
+
+    def initialize(@original_dict, @key, @workspace, @draft, @present)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigAutomatonLeaf
+    end
+
+    def original : Term
+      Term.of(@original_dict)
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  def recognize!(recognizer : Rack::Recognizer, original : Term) : Rack::Node
+    Term.case(original) do
+      matchpi %{[window _*]} do
+        childrenQ = original.items.move(1)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 1u32...original.uitemsize
+        WindowGroup.new(original.as_d, Rack::NodeFanout.new(children, range))
+      end
+
+      matchpi %{[box _*]} do
+        childrenQ = original.items.move(1)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 1u32...original.uitemsize
+        Rack::Group.new(original.as_d, Rack::NodeFanout.new(children, range))
+      end
+
+      matchpi %{[section _string _*]} do
+        childrenQ = original.items.move(2)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 2u32...original.uitemsize
+        Rack::Group.new(original.as_d, Rack::NodeFanout.new(children, range))
+      end
+
+      matchpi(
+        %{(mouse idQ←*  ⍊ position_⋮ false)},
+        %{(mouse idQ←(%number u64) ⍊ position_⋮ false)},
+      ) do
+        filter = idQ == Term.of(:*) ? nil : idQ.to(UInt64)
+
+        flags = Mouse::Flags::None
+        case position
+        when Term.of(:always)
+          flags |= Mouse::Flags::WantsPositionAlways
+        when Term.of(:drag)
+          flags |= Mouse::Flags::WantsPositionDrag
+        end
+
+        Mouse.new(original, filter, flags)
+      end
+
+      matchpi(
+        %{(head←input _* ⍊ focus: (%optional false focusQ_))},
+        %{(head←keyboard _* ⍊ focus: (%optional false focusQ_))},
+      ) do
+        continue unless focus = Input.focus?(focusQ)
+
+        keysQ = original.items.move(1)
+        keys = keysQ.to_compact_readonly_slice do |keyQ, index|
+          Term.matchpi?(keyQ, %{[rune _]}, %{[key _]}) do
+            # +1 for head, all keys come after it.
+            Input::Key.new(1u32 + index.to_u32, keyQ)
+          end
+        end
+
+        runic = head == Term.of(:input)
+
+        if focus.should_receive_keys?
+          Input::Listener.new(original, keys, focus, runic)
+        else
+          Input::Passive.new(original, keys, focus, runic)
+        end
+      end
+
+      matchpi(<<-'WWML') do
+      (mousearea _*
+        ⍊ position_: (%optional never (%any never always drag))
+          opacity_: (%optional opaque (%any transparent fallthrough opaque)))
+      WWML
+        miceQ = original.items.move(1)
+        mice = miceQ.to_compact_readonly_slice do |mouseQ, index|
+          Term.matchpi?(mouseQ, %{[mouse id←(%number u64)]}) do
+            # +1 for `mousearea`.
+            Mousearea::Mouse.new(1u32 + index, id.to(UInt64))
+          end
+        end
+
+        case opacity
+        when Term.of(:transparent)
+          opacity = Mousearea::Opacity::Transparent
+        when Term.of(:fallthrough)
+          opacity = Mousearea::Opacity::Fallthrough
+        when Term.of(:opaque)
+          opacity = Mousearea::Opacity::Opaque
+        else
+          unreachable
+        end
+
+        case position
+        when Term.of(:always)
+          Mousearea::PositionActive.new(original, mice, opacity)
+        when Term.of(:drag)
+          if mice.present?
+            Mousearea::PositionActive.new(original, mice, opacity)
+          else
+            Mousearea::PositionInactive.new(original, mice, opacity)
+          end
+        else
+          Mousearea::PositionInactive.new(original, mice, opacity)
+        end
+      end
+
+      matchpi %{[site]} do
+        Site.new(original)
+      end
+
+      matchpi %{[ensemble _*]} do
+        childrenQ = original.items.move(1)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 1u32...original.uitemsize
+        Ensemble.new(original.as_d, Rack::NodeFanout.new(children, range))
+      end
+
+      matchpi %{[widget _*]} do
+        childrenQ = original.items.move(1)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 1u32...original.uitemsize
+        Widget.new(original.as_d, Rack::NodeFanout.new(children, range))
+      end
+
+      matchpi %{[visual _*]} do
+        templateQ = Term.morph(Term.of(original.itemspart), {0, :"^splice"})
+        Visual.new(original, templateQ)
+      end
+
+      matchpi %{[p @edge_]} do
+        offspring = Distill.print_edge_gnd(original.as_d, edge)
+        VisualPrint.new(original, offspring)
+      end
+
+      matchpi %{[p (^ expr_)]} do
+        offspring = Distill.print_expr_gnd(original.as_d, expr)
+        VisualPrint.new(original, offspring)
+      end
+
+      matchpi %{[theme]} do
+        ThemeMixin.new(original)
+      end
+
+      matchpi %{[argv]} do
+        ArgvLeaf.new(original)
+      end
+
+      matchpiT %{[automaton (key_ workspace_dict) _*]} do
+        draftQ = original.items.move(2)
+        draft = draftQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        draft_range = 2u32...original.uitemsize
+        draft_node = Rack::Root.new(original.as_d, Rack::NodeFanout.new(draft, draft_range))
+
+        if presentQ = workspace[:present]?.as_d?
+          present_range = 0u32...presentQ.uitemsize
+          present_node = Rack::Root.new(presentQ,
+            Rack::NodeFanout.new(
+              presentQ.items.to_readonly_slice { |childQ| recognizer.recognize(childQ) },
+              present_range,
+            ),
+          )
+        else
+          present_node = draft_node
+        end
+
+        AutomatonLeaf.new(original.as_d, key, workspace, draft_node, present_node)
+      end
+
+      matchpi %{[head_ _*]} do
+        continue unless Scenery::KnowledgeBase.parent_head?(head)
+
+        childrenQ = original.items.move(1)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 1u32...original.uitemsize
+        Rack::Group.new(original.as_d, Rack::NodeFanout.new(children, range))
+      end
+
+      otherwise do
+        Rack.recognize!(recognizer, original)
+      end
+    end
+  end
+
+  alias AutomatonPath = Slice(Term)
+
+  class Automaton
+    defrecord WindowEvent, key : Term, message : WindowMessage | MouseMessage | KeyboardMessage
+
+    def initialize(@path : AutomatonPath, @signal : BlockingSignal, @recognizer : Rack::Recognizer)
+      @ctx = Rack::Context.new(@signal)
+      @pool = Rack::RulePool.new
+      @queue = Deque(WindowEvent).new
+    end
+
+    def enqueue(key : Term, message : WindowMessage | MouseMessage | KeyboardMessage) : Nil
+      @queue << WindowEvent.new(key, message)
+    end
+
+    def step(library : Term, world : Term, turn : Term) : Term
+      unless turn == Term.of(:step)
+        return world
+      end
+
+      if event = @queue.shift?
+        pp! @path
+        pp! event
+      end
+
+      @pool, frameseq = Rack.step(@ctx, @recognizer, @pool, library, world)
+      frameseq.last.world
+    end
+  end
+
+  struct MxRecognizer < Rack::Recognizer
+    def recognize!(original : Term) : Rack::Node
+      MxRack.recognize!(self, original)
+    end
+
+    def sweep : Nil
+      if @cache.vertexcnt >= 512
+        @cache.sweep
+      end
+    end
+  end
+
+  defcase Window, spec : WindowSpec, scenery : Term
+
+  # The first step of obtaining a visual projection of a circuit is to *distill*
+  # it. The result is a tree that consists of visual and related nodes.
+  module Distill
+    extend self
+
+    alias Node = Leaf | Gnd | Site | Mousearea | Visual | Guard | Group |
+                 Window | Automaton | Ensemble | IdStep
+
+    # The difference between `Leaf` and `Gnd` is that `Leaf` doesn't require further
+    # evaluation (of `Pair`s), whereas `Gnd` does.
+    defrecord Leaf, original : Term, questions : Slice(Question)
+    defrecord Gnd, original : Term::Dict, questions : Slice(Question), pairs : Slice(Pair)
+    defrecord Site
+    defrecord Mousearea
+    defrecord Visual, template : Alloy::CompiledTemplate
+
+    defcase Guard, ref : Rack::Guard, child : Node
+
+    defrecord Group,
+      original : Term::Dict,
+      children : Slice(Node),
+      questions : Slice(Question),
+      pairs : Slice(Pair),
+      copying: true
+
+    defrecord Window,
+      original : Term::Dict,
+      children : Slice(Node),
+      questions : Slice(Question),
+      pairs : Slice(Pair),
+      copying: true
+
+    defrecord Automaton,
+      original : Term::Dict,
+      children : Slice(Node)
+
+    defrecord Ensemble,
+      children : Slice(Node),
+      copying: true
+
+    class IdStep
+      getter path : Slice(Term)
+      getter addr : Rack::NodeAddr
+      getter successor : Node
+
+      def initialize(@path, @addr, @successor)
+      end
+
+      # Compress IdStep-IdStep into a single IdStep.
+      def self.new(path, addr, successor : IdStep) : IdStep
+        if path.empty? && addr.empty? # noop
+          return successor
+        end
+
+        new(path + successor.path, Rack::NodeAddr.concat(addr, successor.addr), successor.successor)
+      end
+    end
+
+    defrecord Question, name : Term::Sym
+
+    defrecord Pair, key : Term, value : Edge | Expr, format : (Term -> Term)
+    defrecord Edge, term : Term
+    defrecord Expr, term : Term
+
+    # Returns the identity format function for `Pair`.
+    def identity_fmt : Term -> Term
+      ->(term : Term) { term }
+    end
+
+    # Returns the `ML.compact` format function for `Pair`.
+    def compact_fmt : Term -> Term
+      ->(term : Term) do
+        term.type.string? ? term : Term.of(ML.compact(term))
+      end
+    end
+
+    # :nodoc:
+    def questions_and_pairs(dict : Term::Dict) : {Slice(Question), Slice(Pair)}
+      questions = Pf::Kit.stack_array(Question, 4)
+      pairs = Pf::Kit.stack_array(Pair, 4)
+
+      dict.each_entry(in: Term::Dict.pairspart) do |key, value|
+        pass do
+          next unless keysym = key.as_sym?
+          next unless keysym.prefixed_by?('?')
+
+          questions << Question.new(keysym)
+        end
+
+        # This is rather hot so we can't afford M1 here. The pattern is roughly:
+        #   key: (%any° @expr_ (^ expr_))
+        pass do
+          next unless candidate = value.as_itemsonly_d?
+          next unless candidate.itemsize == 2
+
+          head, _ = candidate
+
+          case head
+          when SYM_EDGE # @expr_
+            pairs << Pair.new(key, Edge.new(Term.of(value)), format: identity_fmt)
+          when SYM_CARET # (^ expr_)
+            _, expr = candidate
+            pairs << Pair.new(key, Expr.new(expr), format: identity_fmt)
+          end
+        end
+      end
+
+      {questions.to_unsafe_readonly_slice!, pairs.to_unsafe_readonly_slice!}
+    end
+
+    # `mxrack.p` nodes call this during recognize() to cache their distilled representations.
+    def print_edge_gnd(original : Term::Dict, edge : Term) : Slice(Node)
+      questions, pairs = questions_and_pairs(original)
+      pair = Pair.new(key: Term.of(1), value: Edge.new(edge), format: compact_fmt)
+      pairs = pairs.append(pair)
+      gnd = Gnd.new(original, questions, pairs)
+      Slice[gnd.as(Node)]
+    end
+
+    # :ditto:
+    def print_expr_gnd(original : Term::Dict, expr : Term) : Slice(Node)
+      questions, pairs = questions_and_pairs(original)
+      pair = Pair.new(key: Term.of(1), value: Expr.new(expr), format: compact_fmt)
+      pairs = pairs.append(pair)
+      gnd = Gnd.new(original, questions, pairs)
+      Slice[gnd.as(Node)]
+    end
+
+    # Returns `true` if *node* is a *visual* node, that is, a node that must be
+    # retained for visualization purposes.
+    #
+    # This function requires a Microfold codex because whether or not a *node* is
+    # visual may depend on whether or not it is a Microfold preset node.
+    #
+    # See `mxrack.[visual]` in the doctool for more info on how visual nodes are found.
+    def visual?(microfold : Microfold::Codex, node : Term::Dict) : Bool
+      return false unless head = node.items.first?
+
+      # |@ mxrack.[visual]
+      #
+      # |@summary
+      # "Traits" of nodes that make them *visual* for MxRack.
+
+      # |@ mxrack.[visual]
+      #
+      # |@block
+      # A node with a `style` pair is unconditionally a visual node.
+      #
+      # |@example
+      # Leaf:
+      # ```wwml
+      # (foo style: "bg-red-500")
+      # ```
+      #
+      # Parent:
+      # ```wwml
+      # (group style: "bg-red-500"
+      #   (cell @x 0)
+      #   (p @x))
+      #
+      # (module {} style: "bg-red-500"
+      #   (cell @x 0)
+      #   (p @x))
+      # ```
+      if node.includes?(:style)
+        return true
+      end
+
+      # |@ mxrack.[visual]
+      #
+      # |@block
+      # Style-less groups are **not** visual nodes because they are not necessarily
+      # visual -- most often theylre not.
+      #
+      # |@example
+      # The nested group is **not** visual because it does not define a `style: _` (even
+      # an empty style would do); so paragraphs render in a row:
+      #
+      # ```wwml
+      # (group style: "flow-row"
+      #   (group
+      #     (p "A")
+      #     (p "B")))
+      # ```
+      #
+      # The moment we add a `style` pair to the nested group it renders the paragraphs
+      # in a column:
+      #
+      # ```wwml
+      # (group style: "flow-row"
+      #   (group style: "" ;; Added empty `style`
+      #     (p "A")
+      #     (p "B")))
+      # ```
+      #
+      # This is because the nested group is now treated as a visual node. According
+      # to the standard Microfold codex, a `group` is `flow-col` by default, so what
+      # we have here, visually, is a row with one element in it, that element being
+      # a column of two paragraphs A and B.
+      if head == Term.of(:group)
+        return false
+      end
+
+      # |@ mxrack.[visual]
+      #
+      # |@block
+      # A node with a preset head is a visual node. Whether or not the head of
+      # a node is a preset head is determined based on the Microfold codex passed
+      # to MxRack. Most often this is the standard Microfold codex, which defines
+      # style *presets* for heads `p`, `box`, `h1`, etc.
+      #
+      # |@example
+      # ```wwml
+      # (h1 "Hello World")
+      # (p "Count is 0")
+      # ```
+      #
+      # In this example, `h1` and `p` are both preset heads (according to the standard
+      # Microfold codex), so they are both treated as visual nodes.
+      if microfold.preset?(head)
+        return true
+      end
+
+      # |@ mxrack.[visual]
+      #
+      # |@block
+      # A node with a recognizable Scenery leaf or parent head is a visual node.
+      # See `scenery` for a list of Scenery nodes.
+      #
+      # |@example
+      # A Scenery leaf head such as `img` (`scenery.img`) turns the node into
+      # a visual node:
+      #
+      # ```wwml
+      # (img src: (uri "https://picsum.photos/300/300"))
+      # ```
+      #
+      # Similarly, a Scenery parent head such as `x-stack` (`scenery.stack`) turns
+      # it into a visual node:
+      #
+      # ```wwml
+      #  (x-stack
+      #    (cell @x "A") ;; < These are non-visual so they are dropped when visualizing the circuit.
+      #    (cell @y "B") ;; <
+      #    (cell @z "C") ;; <
+      #    (p @x)  ;; <
+      #    (p @y)  ;; <
+      #    (p @z)) ;; < Whereas these are visual so they are retained.
+      # ```
+      if Scenery::KnowledgeBase.leaf_head?(head) || Scenery::KnowledgeBase.parent_head?(head)
+        return true
+      end
+
+      false
+    end
+
+    # :ditto:
+    def visual?(microfold : Microfold::Codex, node : Term) : Bool
+      return false unless dict = node.as_d?
+
+      visual?(microfold, dict)
+    end
+
+    defrecord Context, microfold : Microfold::Codex, components : Slice({Term, Term})
+
+    private def distill(ctx : Context, node : Term) : Leaf | Gnd
+      unless dict = node.as_d?
+        return Leaf.new(node, Slice(Question).empty)
+      end
+
+      questions, pairs = questions_and_pairs(dict)
+      pairs.empty? ? Leaf.new(node, questions) : Gnd.new(dict, questions, pairs)
+    end
+
+    # Handles visual inert nodes such as `(p "Hello World")`.
+    def distill(ctx : Context, node : Rack::IInert | Rack::IAutonomy) : Slice(Node)
+      unless visual?(ctx.microfold, node.original)
+        return Slice(Node).empty
+      end
+
+      Slice(Node).of(distill(ctx, node.original))
+    end
+
+    # Handles the `mxrack.site` ground node.
+    def distill(ctx : Context, node : MxRack::Site) : Slice(Node)
+      Slice[Site.new.as(Node)]
+    end
+
+    # Handles the `mxrack.mousearea` ground node.
+    def distill(ctx : Context, node : MxRack::Mousearea) : Slice(Node)
+      Slice[Mousearea.new.as(Node)]
+    end
+
+    # Handles the `mxrack.visual` ground node.
+    def distill(ctx : Context, node : MxRack::Visual) : Slice(Node)
+      template = Alloy.compile(Alloy.recognize(node.templateQ, ctx.components))
+      visual = Visual.new(template)
+      Slice[visual.as(Node)]
+    end
+
+    # Handles the `mxrack.p` ground node.
+    def distill(ctx : Context, node : MxRack::VisualPrint) : Slice(Node)
+      node.offspring # We cache Node offspring of (p @x) and similar in recognize!().
+    end
+
+    # Handles the `mxrack.automaton` ground node.
+    def distill(ctx : Context, node : MxRack::AutomatonLeaf) : Slice(Node)
+      # Nested automata shouldn't be aware of the parent's components.
+      components = Slice({Term, Term}).empty
+      subctx = Context.new(ctx.microfold, components)
+
+      # distill() descends into #present rather than #draft. #present is most often
+      # #draft, but sometimes it is a historical snapshot of draft -- or something
+      # else entirely, for that matter . . .
+      children = Pf::Kit.stack_array(Node)
+      distill(ctx, node.present).each do |distilled_child|
+        # Make sure automata participate in the path. Automata do not contribute to
+        # the node address. In fact, automata are a "dead end" for node addresses --
+        # despite this not being reflected anywhere here. But again, unlike node
+        # addresses, paths do continue down.
+        children << IdStep.new(Slice[node.key], Rack::NodeAddr.empty, distilled_child)
+      end
+
+      automaton = Automaton.new(node.original_dict, children.to_unsafe_readonly_slice!)
+      Slice[automaton.as(Node)]
+    end
+
+    # Handles visual ground nodes.
+    def distill(ctx : Context, node : Rack::IGnd) : Slice(Node)
+      unless visual?(ctx.microfold, node.original)
+        return Slice(Node).empty
+      end
+
+      Slice(Node).of(distill(ctx, node.original))
+    end
+
+    # Handles mixture and scope nodes.
+    def distill(ctx : Context, node : Rack::Mixture | Rack::Scope) : Slice(Node)
+      distill(ctx, node.successor)
+    end
+
+    # Handles the `mxrack.ensemble` group node.
+    def distill(ctx : Context, node : MxRack::Ensemble) : Slice(Node)
+      children = Pf::Kit.stack_array(Node)
+      node.fanout.each_node_with_key do |child, key|
+        distill(ctx, child).each do |distilled_child|
+          children << IdStep.new(Slice[Term.of(key)], Rack::NodeAddr[key], distilled_child)
+        end
+      end
+
+      ensemble = Ensemble.new(children.to_unsafe_readonly_slice!)
+      Slice[ensemble.as(Node)]
+    end
+
+    # Handles the `mxrack.window` group node.
+    def distill(ctx : Context, node : MxRack::WindowGroup) : Slice(Node)
+      children = Pf::Kit.stack_array(Node)
+      node.fanout.each_node_with_key do |child, key|
+        distill(ctx, child).each do |distilled_child|
+          children << IdStep.new(Slice[Term.of(key)], Rack::NodeAddr[key], distilled_child)
+        end
+      end
+
+      questions, pairs = questions_and_pairs(node.original_dict)
+      window = Window.new(node.original_dict, children.to_unsafe_readonly_slice!, questions, pairs)
+      Slice[window.as(Node)]
+    end
+
+    # Handles group and circuit nodes.
+    def distill(ctx : Context, node : Rack::IParent) : Slice(Node)
+      children = Pf::Kit.stack_array(Node)
+      node.fanout.each_node_with_key do |child, key|
+        distill(ctx, child).each do |distilled_child|
+          children << IdStep.new(Slice[Term.of(key)], Rack::NodeAddr[key], distilled_child)
+        end
+      end
+
+      unless visual?(ctx.microfold, node.original)
+        return children.to_unsafe_readonly_slice!
+      end
+
+      questions, pairs = questions_and_pairs(node.original_dict)
+      group = Group.new(node.original_dict, children.to_unsafe_readonly_slice!, questions, pairs)
+      Slice[group.as(Node)]
+    end
+
+    # Handles `rack.guard` nodes. Guards can affect visuals (visuals shouldn't permeate
+    # an impassable guard) so we have to keep track of them.
+    def distill(ctx : Context, node : Rack::Guard) : Slice(Node)
+      distill(ctx, node.successor).to_readonly_slice do |distilled_successor|
+        Guard.new(node, distilled_successor).as(Node)
+      end
+    end
+
+    # FIXME: Do not use exceptions for control flow!
+    private class EvalAborted < Exception
+      @callstack = CallStack.empty
+    end
+
+    # The eval function we pass to Nitrene which it then calls whenever it wants
+    # us to evaluate a term. More specifically, this is a *composite* function,
+    # although there is no difference at this level.
+    #
+    # So when Nitrene asks us to evaluate a term, and that term is an edge, we
+    # use the hypergraph to determine the value at the edge, and return that
+    # to Nitrene. If the edge does not exist we blow up with `EvalAborted`.
+    private def evalf(hg : Rack::Hypergraph, addr : Rack::NodeAddr) : Nitrene::Eval
+      Nitrene::Eval.new do |it, vars, expr|
+        # (edge _)  (edge? _)
+        next Nitrene.inert unless dict = expr.as_d?
+        next Nitrene.inert unless dict.itemsonly?
+        next Nitrene.inert unless dict.itemsize == 2
+        next Nitrene.inert unless dict.probably_includes_any?(SYM_EDGE, SYM_EDGEP)
+
+        head, _ = dict
+
+        case head
+        when SYM_EDGE # (edge _), more freq than EDGEP
+          value = hg.occupied_place?(addr, expr).try(&.value)
+          value || raise EvalAborted.new
+        when SYM_EDGEP # (edge? _)
+          _, name = expr
+          edge = Term.of(:edge, name)
+          value = hg.place?(addr, edge).try(&.value?)
+          value ? Term.of(:some, value) : Term.of(:none)
+        else
+          Nitrene.inert
+        end
+      end
+    end
+
+    # :nodoc:
+    def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Term::Dict, pairs : Slice(Pair)) : Term::Dict
+      if pairs.empty?
+        return node
+      end
+
+      node.transaction do |commit|
+        it = Nitrene::Interpreter.new(
+          Nitrene.primitive,
+          Nitrene.either(evalf(hg, addr), Nitrene.composite),
+        )
+
+        pairs.each do |pair|
+          case value = pair.value
+          in Edge
+            # x: @mode
+            expr = value.term
+          in Expr
+            # x: ^(= @mode insert)
+            expr = value.term
+          end
+
+          begin
+            vars = Term[]
+            result = Nitrene.eval(it, vars, expr)
+
+            # For example:
+            #   (cell @name "Bob")
+            #   (cell @hover true)
+            #   (p "Hello" ⏏hover: ^@hover⏏)            -> (p "Hello" ⏏hover: true⏏)
+            #   (p "Hello" ⏏hover: ^(= @name "Alice")⏏) -> (p "Hello" ⏏hover: false⏏)
+            commit.with(pair.key, pair.format.call(result))
+          rescue EvalAborted
+            # Omit if any edge is undefined. For example:
+            #   (module {}
+            #     (p "Hello" ⏏hover: ^@hover⏏)) -> (p "Hello")
+            commit.without(pair.key)
+          end
+        end
+      end
+    end
+
+    alias NodeInstance = Leaf | Site | Mousearea | Group | Window | Ensemble | IdStep
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Leaf | Site | Mousearea) : Slice(NodeInstance)
+      Slice[node.as(NodeInstance)]
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Gnd) : Slice(NodeInstance)
+      instance = instantiate(hg, addr, node.original, node.pairs)
+      leaf = Leaf.new(Term.of(instance), node.questions)
+      Slice[leaf.as(NodeInstance)]
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Visual) : Slice(NodeInstance)
+      rep = Alloy.render_rep(node.template, composite: evalf(hg, addr))
+      rep.to_readonly_slice { |instance| Leaf.new(instance, Slice(Question).empty).as(NodeInstance) }
+    rescue EvalAborted
+      Slice(NodeInstance).empty
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Guard) : Slice(NodeInstance)
+      unless node.ref.passable?(hg, addr)
+        return Slice(NodeInstance).empty
+      end
+
+      instantiate(hg, addr, node.child)
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Group | Window | Ensemble) : Slice(NodeInstance)
+      offspring = Pf::Kit.stack_array(Node)
+
+      node.children.each do |child|
+        instances = instantiate(hg, addr, child)
+        offspring.concat(instances)
+      end
+
+      group = node.copy_with(children: offspring.to_unsafe_readonly_slice!)
+      Slice[group.as(NodeInstance)]
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Automaton) : Slice(NodeInstance)
+      Slice(NodeInstance).empty
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : IdStep) : Slice(NodeInstance)
+      instances = instantiate(hg, Rack::NodeAddr.concat(addr, node.addr), node.successor)
+      instances.to_readonly_slice do |instance|
+        IdStep.new(node.path, node.addr, instance).as(NodeInstance)
+      end
+    end
+
+    # *Instantiates* the given *distilled roots*.
+    #
+    # Instantiation eliminates `Gnd`, `Guard`, and `Visual` nodes by replacing them
+    # with `Leaf`. It also removes `Automaton` nodes. The result is a list of
+    # corresponding *instance roots*.
+    #
+    # Note that while the roots themselves are typed `NodeInstance`, their children
+    # and so forth are still `Node`s. But they are guaranteed to be `NodeInstance`.
+    # You will have to do some casting of `Node`s to `NodeInstance` at the edges.
+    # We do this to avoid constructing brand new NodeInstance trees all the time
+    # (especially when its subtrees don't actually need instantiation).
+    def instantiate(hg : Rack::Hypergraph, distilled_roots : Slice(Node)) : Slice(NodeInstance)
+      offspring = Pf::Kit.stack_array(NodeInstance)
+
+      distilled_roots.each do |node|
+        instances = instantiate(hg, Rack::NodeAddr.empty, node)
+        offspring.concat(instances)
+      end
+
+      offspring.to_unsafe_readonly_slice!
+    end
+
+    alias SituatedNode = SituatedLeaf | SituatedMousearea | SituatedGroup | SituatedWindow
+
+    defrecord SituatedLeaf, path : Slice(Term), original : Term, questions : Slice(Question)
+    defrecord SituatedMousearea, path : Slice(Term)
+
+    defrecord SituatedGroup,
+      path : Slice(Term),
+      head : Term,
+      children : Slice(SituatedNode),
+      questions : Slice(Question),
+      pairspart : Term::Dict,
+      copying: true
+
+    defrecord SituatedWindow,
+      path : Slice(Term),
+      children : Slice(SituatedNode),
+      questions : Slice(Question),
+      pairspart : Term::Dict,
+      copying: true
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Leaf) : Slice(SituatedNode)
+      leaf = SituatedLeaf.new(path, node.original, node.questions)
+      Slice[leaf.as(SituatedNode)]
+    end
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Site) : Slice(SituatedNode)
+      arg = argq.shift?
+      arg ? Slice[arg] : Slice(SituatedNode).empty
+    end
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Mousearea) : Slice(SituatedNode)
+      mousearea = SituatedMousearea.new(path)
+      Slice[mousearea.as(SituatedNode)]
+    end
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Group) : Slice(SituatedNode)
+      unless head = node.original.items.first?
+        return Slice(SituatedNode).empty # ?!
+      end
+
+      situated = Pf::Kit.stack_array(SituatedNode, 8)
+      node.children.each do |child|
+        assert child.is_a?(NodeInstance)
+        situated.concat(situate(path, argq, child))
+      end
+
+      group = SituatedGroup.new(path, head, situated.to_unsafe_readonly_slice!, node.questions, node.original.pairspart)
+      Slice[group.as(SituatedNode)]
+    end
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Window) : Slice(SituatedNode)
+      situated = Pf::Kit.stack_array(SituatedNode, 8)
+      node.children.each do |child|
+        assert child.is_a?(NodeInstance)
+        situated.concat(situate(path, argq, child))
+      end
+
+      window = SituatedWindow.new(path, situated.to_unsafe_readonly_slice!, node.questions, node.original.pairspart)
+      Slice[window.as(SituatedNode)]
+    end
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Ensemble) : Slice(SituatedNode)
+      unless body = node.children.first?
+        return Slice(SituatedNode).empty
+      end
+
+      assert body.is_a?(NodeInstance)
+
+      subargq = Deque(SituatedNode).new
+
+      args = node.children.rest
+      args.each do |arg|
+        assert arg.is_a?(NodeInstance)
+        subargq.concat(situate(path, argq, arg))
+      end
+
+      situate(path, subargq, body)
+    end
+
+    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : IdStep) : Slice(SituatedNode)
+      assert successor = node.successor.as?(NodeInstance)
+      situate(path + node.path, argq, successor)
+    end
+
+    def situate(instantiated_roots : Slice(NodeInstance)) : Slice(SituatedNode)
+      situated = Pf::Kit.stack_array(SituatedNode)
+      instantiated_roots.each do |root|
+        path = Slice(Term).empty
+        argq = Deque(SituatedNode).new
+        situated.concat(situate(path, argq, root))
+      end
+
+      situated.to_unsafe_readonly_slice!
+    end
+
+    defrecord StagingWindow, path : Slice(Term), key : Slice(Term), spec : WindowSpec, scenery : Term
+
+    def render(microfold : Microfold::Codex, node : SituatedLeaf) : {Slice(StagingWindow), Term::Rep}
+      # Fast path
+      if node.questions.empty?
+        return Slice(StagingWindow).empty, Term.rep(node.original)
+      end
+
+      # (p "Hello World" ?w: _)
+      assert dict = node.original.as_d?
+
+      # Replace question pair values with path so that we can reference back
+      # from Scenery::Scene.
+      dict = dict.transaction do |commit|
+        path_term = Term.of(node.path)
+        node.questions.each do |question|
+          commit.with(question.name, path_term)
+        end
+      end
+
+      {Slice(StagingWindow).empty, Term.rep_of(dict)}
+    end
+
+    def render(microfold : Microfold::Codex, node : SituatedMousearea) : {Slice(StagingWindow), Term::Rep}
+      hitarea = Term.of(:hitarea, node.path)
+      {Slice(StagingWindow).empty, Term.rep(hitarea)}
+    end
+
+    private def render_grouplike(path : Slice(Term), head : Term, children : Slice(SituatedNode), questions : Slice(Question), pairspart : Term::Dict, &) : {Slice(StagingWindow), Term}
+      windows = Pf::Kit.stack_array(StagingWindow, 8)
+
+      markup = pairspart.transaction do |commit|
+        # Replace question pair values with path so that we can reference back
+        # from Scenery::Scene.
+        path_term = Term.of(path)
+        questions.each do |question|
+          commit.with(question.name, path_term)
+        end
+
+        commit << head
+        children.each do |child|
+          subwindows, rep = yield child
+          windows.concat(subwindows)
+          commit.concat(rep)
+        end
+      end
+
+      {windows.to_unsafe_readonly_slice!, Term.of(markup)}
+    end
+
+    def render(microfold : Microfold::Codex, node : SituatedGroup) : {Slice(StagingWindow), Term::Rep}
+      windows, markup = render_grouplike(node.path, node.head, node.children, node.questions, node.pairspart) { |child| render(microfold, node) }
+      {windows, Term.rep(markup)}
+    end
+
+    def render(microfold : Microfold::Codex, node : SituatedWindow) : {Slice(StagingWindow), Term::Rep}
+      head = Term.of(:window)
+      windows, markup = render_grouplike(node.path, head, node.children, node.questions, node.pairspart) { |child| render(microfold, child) }
+
+      # Render the resulting Microfold markup to get Scenery. Only after we have Scenery
+      # can we try parsing the window spec. This is because of paris such as `backdrop: _`,
+      # which can be set on the window by Microfold (e.g. `backdrop-black`), and which we
+      # must later read in window_spec().
+      scenery = Microfold.pooled_render(microfold, markup).unwrap
+
+      # When a spec is invalid, this invalidates all nested subwindows. Because they
+      # conceptually belong to the parent window, and the parent window's spec
+      # is malformed, so it isn't a window at all . . .
+      unless spec = MxRack.window_spec?(scenery)
+        return {Slice(StagingWindow).empty, Term.rep}
+      end
+
+      resulting_windows = Pf::Kit.stack_array(StagingWindow, 8)
+
+      windows.each do |window|
+        resulting_window = StagingWindow.new(window.path, window.key.prepend(spec.key), window.spec, window.scenery)
+        resulting_windows << resulting_window
+      end
+
+      resulting_window = StagingWindow.new(node.path, Slice[spec.key], spec, scenery)
+      resulting_windows << resulting_window
+
+      {resulting_windows.to_unsafe_readonly_slice!, Term.rep}
+    end
+
+    def render(microfold : Microfold::Codex, situated_roots : Slice(SituatedNode)) : Slice(StagingWindow)
+      windows = Pf::Kit.stack_array(StagingWindow, 8)
+
+      situated_roots.each do |root|
+        subwindows, _ = render(microfold, root)
+        windows.concat(subwindows)
+      end
+
+      windows.to_unsafe_readonly_slice!
+    end
+  end
+
+  def transcribe(form : WindowForm) : Term
+    case form
+    in .closed?    then Term.of(:closed)
+    in .floating?  then Term.of(:floating)
+    in .minimized? then Term.of(:minimized)
+    in .maximized? then Term.of(:maximized)
+    end
+  end
+
+  def transcribe(cursor : MouseCursor) : Term
+    # If there are multiple aliases we'd just use whichever happens to be
+    # the first according to the map.
+    term, _ = CURSOR_MAP.find! { |_, candidate| candidate == cursor }
+    term
+  end
+
+  def transcribe(window : Window) : Term
+    Term.morph(window.scenery,
+      {:key, window.spec.key},
+      {:title, window.spec.title},
+      {:width, window.spec.width},
+      {:height, window.spec.height},
+      {:cursor, transcribe(window.spec.cursor)},
+      {:backdrop, window.spec.backdrop},
+      {:form, transcribe(window.spec.form)},
+    )
+  end
+
+  def transcribe(windows : Slice(Window)) : Term
+    result = Term::Dict.build do |commit|
+      windows.each do |window|
+        commit << transcribe(window)
+      end
+    end
+    Term.of(result)
+  end
+
+  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
+    node.original
+  end
+
+  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : AutomatonLeaf) : Term
+    path = path.append(node.key)
+    windows = windows(microfold, path, node.present)
+    result = reflect(microfold, path, node.draft)
+    Term.morph(result, {1, 1, :windows, transcribe(windows)})
+  end
+
+  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::Mixture) : Term
+    successor = reflect(microfold, path, node.successor)
+    if successor == node.successor.original
+      return node.original
+    end
+
+    node.fold.call(successor)
+  end
+
+  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::Scope) : Term
+    reflect(microfold, path, node.successor)
+  end
+
+  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::IParent) : Term
+    summary = Rack.summarize(node)
+    unless summary.includes?(AutomatonLeaf)
+      return node.original
+    end
+
+    schedule = Pf::Kit.stack_array({UInt32, Term})
+
+    node.fanout.each_node_with_key do |child, key|
+      successor = reflect(microfold, path.append(Term.of(key)), child)
+      next if child == successor
+
+      schedule << {key, successor}
+    end
+
+    if schedule.empty?
+      return node.original
+    end
+
+    result = node.original_dict.transaction do |commit|
+      schedule.each do |key, successor|
+        commit.with(key, successor)
+      end
+    end
+
+    Term.of(result)
+  end
+
+  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::Guard) : Term
+    raise ""
+  end
+
+  def visualize(microfold : Microfold::Codex, recognizer : Rack::Recognizer, world : Term) : {Slice(Window), Term}
+    circuit = recognizer.recognize_world(world)
+    if circuit.is_a?(Rack::Inert) # E.g. *world* is `42`.
+      return Slice(Window).empty, world
+    end
+
+    path = Slice(Term).empty
+    reflected = reflect(microfold, path, circuit)
+    windows = windows(microfold, path, circuit)
+    {windows, reflected}
+  end
+
+  private def components(sink, node : Rack::Node) : Nil
+    if node.is_a?(Rack::Rule)
+      Term.matchpi?(node.original, %{[rule pattern_ template_]}) do
+        # FIXME: We already have compiled M1 pattern and template in *node*, WTF?
+        sink << {pattern, template}
+      end
+      return
+    end
+
+    case node
+    in Rack::IInert, Rack::IGnd, Rack::IAutonomy, Rack::Scope, Rack::ICircuit
+    in Rack::Mixture
+      components(sink, node.successor)
+    in Rack::IGroup
+      node.fanout.each { |child| components(sink, child) }
+    in Rack::Guard
+      raise ""
+    end
+  end
+
+  # Scans *node* for visual components.
+  def components(node : Rack::ICircuit) : Slice({Term, Term})
+    sink = Pf::Kit.stack_array({Term, Term}, 32)
+    node.fanout.each { |node| components(sink, node) }
+    sink.to_unsafe_readonly_slice!
+  end
+
+  def windows(microfold : Microfold::Codex, path : Slice(Term), circuit : Rack::ICircuit) : Slice(Window)
+    components = components(circuit)
+
+    ctx = Distill::Context.new(microfold, components)
+    distilled_roots = Distill.distill(ctx, circuit).map do |root|
+      Distill::IdStep.new(path, Rack::NodeAddr.empty, root)
+    end
+
+    hg = Rack::Hypergraph.new(circuit)
+    instance_roots = Distill.instantiate(hg, distilled_roots)
+    situated_roots = Distill.situate(instance_roots)
+    staging_windows = Distill.render(microfold, situated_roots)
+
+    if staging_windows.size > 1
+      window_keys = staging_windows.to_bag(&.key)
+    end
+
+    staging_windows.to_readonly_slice do |staging_window|
+      if window_keys.nil? || window_keys.count(staging_window.key) == 1
+        window_key = Term.of(staging_window.key)
+      else
+        # Keys collide! Use the window's path as a key instead. This assumes all
+        # paths are unique, which they are as far as I'm aware.
+        window_key = Term.of(staging_window.path)
+      end
+      spec = staging_window.spec.copy_with(key: window_key)
+      Window.new(spec, staging_window.scenery)
+    end
+  end
+
+  class Machine
+    # :nodoc:
+    def initialize(
+      @outp : IO,
+      @signal : BlockingSignal,
+      @eventq : EventQueue,
+      @argconf : ArgConf,
+      @argv : Term,
+      @mpq : MediaProgramQueue,
+      @wm : WindowManager,
+    )
+      @perf = Perf.new("Frame 0 (seed)")
+      @seed = LiveDocument.new(@argconf.seed_path, entity: "seed")
+      @microfold_doc = LiveDocument.new(NormalPath["runtime/codices/ufold.codex.wwml"], entity: "Microfold codex")
+      @library = LiveDocument.new(NormalPath["runtime/codices/mxrack.codex.wwml"], entity: "library")
+      @draft = VersionedTerm.new(initial: Term.of)
+      @recognizer = MxRecognizer.new
+      @automata = {} of AutomatonPath => Automaton
+    end
+
+    private def update_draft(seed_report : LiveDocument::Reused) : Nil
+      # If seed was reused, keep the current draft.
+    end
+
+    private def update_draft(seed_report : LiveDocument::ReusedWithWarn) : Nil
+      Console.display(@outp, Console::ErrLog.new(seed_report.message.ucfirst))
+      # If seed was reused, keep the current draft.
+    end
+
+    private def update_draft(seed_report : LiveDocument::ReusedWithErr) : Nil
+      Console.display(@outp, Console::ErrLog.new(seed_report.message.ucfirst))
+      # If seed was reused, keep the current draft.
+    end
+
+    private def update_draft(seed_report : LiveDocument::Loaded) : Nil
+      unless merged = LiveDocument.merge3?(seed_report.prev, @draft.latest, seed_report.document)
+        Console.display(@outp, Console::NoteLog.new("Cannot merge changes automatically, do you wish to do a full reload? [y/]"))
+        if gets == "y"
+          @draft.set(seed_report.document)
+          Console.display(@outp, Console::NoteLog.new("Fully reloaded seed"))
+        end
+        return
+      end
+
+      @draft.set(merged)
+      Console.display(@outp, Console::NoteLog.new("Reloaded seed"))
+    end
+
+    private def update_microfold(codex_report : LiveDocument::Reused) : Nil
+      # Keep the current codex.
+    end
+
+    private def update_microfold(codex_report : LiveDocument::ReusedWithWarn) : Nil
+      Console.display(@outp, Console::ErrLog.new(codex_report.message.ucfirst))
+      # Keep the current codex.
+    end
+
+    private def update_microfold(codex_report : LiveDocument::ReusedWithErr) : Nil
+      Console.display(@outp, Console::ErrLog.new(codex_report.message.ucfirst))
+      # Keep the current codex.
+    end
+
+    private def update_microfold(codex_report : LiveDocument::Loaded) : Nil
+      @microfold = Microfold.codex(codex_report.document).unwrap.to_unsafe
+      Console.display(@outp, Console::NoteLog.new(codex_report.message.ucfirst))
+    end
+
+    # TODO: Automaton GC (teardown automaton & delete from @automata when it disappears from the circuit)
+
+    def step_at(library : Term, world : Term, path : AutomatonPath, turn : Term) : Term
+      automaton = @automata.put_if_absent(path) { Automaton.new(path, @signal, @recognizer) }
+      automaton.step(library, world, turn)
+    end
+
+    {% if flag?(:docs) %}
+      # Walks recursively down *node* to each `AutomatonLeaf`. On `AutomatonLeaf`,
+      # calls `step_at`. Returns the resulting *node* term, and a boolean indicating
+      # whether automata were found in *node*. When there are no automata in *node*,
+      # the returned term is the same as *node*'s original term.
+      def step_into(library : Term, node : Rack::Node, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      end
+    {% end %}
+
+    # :nodoc:
+    def step_into(library : Term, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      {node.original, false} # automata not hit
+    end
+
+    # :nodoc:
+    def step_into(library : Term, node : AutomatonLeaf, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      path = path.append(node.key)
+
+      turn = node.workspace[:turn]? || Term.of(:step)
+      if depth == path.size
+        # This automaton is at the target depth.
+        return step_at(library, node.original, path, turn), true # automata hit
+      end
+
+      # Deeper automata must be stepped.
+
+      # Only descend into automata whose turn: step.
+      unless turn == Term.of(:step)
+        return node.original, false # automata not hit
+      end
+
+      step_into(library, node.draft, depth, path)
+    end
+
+    # :nodoc:
+    def step_into(library : Term, node : Rack::Mixture, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      successor, hit = step_into(library, node.successor, depth, path)
+      unless hit
+        return node.original, false # automata not hit
+      end
+
+      {node.fold.call(successor), hit}
+    end
+
+    # :nodoc:
+    def step_into(library : Term, node : Rack::Scope, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      step_into(library, node.successor, depth, path)
+    end
+
+    # :nodoc:
+    def step_into(library : Term, node : Rack::IParent, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      summary = Rack.summarize(node)
+      unless summary.includes?(AutomatonLeaf)
+        return node.original, false # automata not hit
+      end
+
+      hit = false
+      schedule = Pf::Kit.stack_array({UInt32, Term})
+
+      node.fanout.each_node_with_key do |child, key|
+        successor, sub_hit = step_into(library, child, depth, path)
+        next unless sub_hit
+
+        hit = true
+        schedule << {key, successor}
+      end
+
+      result = node.original_dict.transaction do |commit|
+        schedule.each do |key, successor|
+          commit.with(key, successor)
+        end
+      end
+
+      {Term.of(result), hit}
+    end
+
+    # :nodoc:
+    def step_into(library : Term, node : Rack::Guard, depth : UInt32, path : AutomatonPath) : {Term, Bool}
+      raise "TODO (pass hypergraph)"
+    end
+
+    def step(library : Term, world : Term, depth : UInt32) : {Term, Bool}
+      path = AutomatonPath.empty
+      turn = Term.of(:step)
+
+      if depth.zero?
+        return step_at(library, world, path, turn), true # automata hit
+      end
+
+      circuit = @recognizer.recognize_world(world)
+      if circuit.is_a?(Rack::Inert)
+        return world, false # automata not hit
+      end
+
+      step_into(library, circuit, depth, path)
+    end
+
+    # :nodoc:
+    def step_turnover(node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
+      node.original
+    end
+
+    # :nodoc:
+    def step_turnover(node : AutomatonLeaf) : Term
+      Term.case(node.original) do
+        matchpi %{[automaton spec←(_ {¦ turn: step}) _*]} do
+          # Remember to recursively turnover draft children.
+          result = step_turnover(node.draft)
+          # (automaton (_ {turn: ⏏}) _*)
+          Term.morph(result, {1, 1, :turn, :inspect})
+        end
+
+        otherwise { node.original }
+      end
+    end
+
+    # :nodoc:
+    def step_turnover(node : Rack::Mixture) : Term
+      successor = step_turnover(node.successor)
+      if successor == node.successor.original
+        return node.original
+      end
+
+      node.fold.call(successor)
+    end
+
+    # :nodoc:
+    def step_turnover(node : Rack::Scope) : Term
+      step_turnover(node.successor)
+    end
+
+    # :nodoc:
+    def step_turnover(node : Rack::IParent) : Term
+      summary = Rack.summarize(node)
+      unless summary.includes?(AutomatonLeaf)
+        return node.original
+      end
+
+      result = node.original_dict.transaction do |commit|
+        node.fanout.each_node_with_key do |child, key|
+          commit.with(key, step_turnover(child))
+        end
+      end
+      Term.of(result)
+    end
+
+    # :nodoc:
+    def step_turnover(node : Rack::Guard) : Term
+      raise "TODO (pass hypergraph)"
+    end
+
+    # Finalization is required to transition `turn: step` automata to `turn: inspect`
+    # properly. We can't do this as we ascend `step_into`, because we'd block any
+    # nested automata from ever stepping and finalizing (an automaton is passable
+    # only while its `turn: step`).
+    def step_turnover(world : Term) : Term
+      circuit = @recognizer.recognize_world(world)
+      if circuit.is_a?(Rack::Inert)
+        return world
+      end
+
+      step_turnover(circuit)
+    end
+
+    # Steps *world* and all automata in it recursively.
+    def step(library : Term, world : Term) : Term
+      # Evaluate automata top-down, breadth-first (IDDFS).
+      256u32.times do |depth|
+        world, hit = step(library, world, depth)
+        break unless hit
+      end
+
+      step_turnover(world)
+    end
+
+    # :ditto:
+    def step(library : Rack::Root, world : Rack::Inert) : Term
+      world.original
+    end
+
+    def step(frameno : UInt64) : Nil
+      @perf.stage("Update draft") do
+        update_draft(@seed.latest)
+      end
+
+      @perf.stage("Update Microfold codex") do
+        update_microfold(@microfold_doc.latest)
+      end
+
+      @perf.stage("Handle event") do
+        next unless event = @eventq.shift?
+
+        case event
+        in ResourceChanged, MousePlugged, MouseUnplugged
+          @wm.broadcast(event)
+        in WindowReceived
+          next unless key = @wm.key?(event.session_id)
+          next unless session = @wm.join?(key)
+
+          # Let the window session handle *message*. Window sessions have a degree of
+          # autonomy. For example, unless (and until) the circuit handles resizes,
+          # window sessions will, by doing relayout of the currently displayed
+          # window content.
+          session.accept(event.message)
+
+          # Broadcast the event to all automata.
+          @automata.each_value &.enqueue(key, event.message)
+        end
+      end
+
+      @perf.stage("Step automata") do
+        @draft.set(step(@library.latest.document, @draft.latest))
+      end
+
+      @perf.stage("Visualize") do
+        next unless microfold = @microfold # Microfold codex must be initialized
+
+        world = @draft.latest
+        windows, world = MxRack.visualize(microfold, @recognizer, world)
+        @draft.set(world)
+
+        windows.each do |window|
+          session = @wm.connect(window.spec.key)
+          session.submit(window.spec, window.scenery)
+        end
+
+        # We need to populate automata with windows: (...) based on the distilled tree. Things
+        # inside automata must have global paths (e.g. mouseareas aka hitareas).
+      end
+
+      @perf.stage("Pretty print") do
+        next if @argconf.flags.quiet?
+
+        ML.display(@outp, @draft.latest)
+      end
+
+      @perf.stage("GC") do
+        @wm.gc
+        @recognizer.sweep
+        @microfold.try(&.sweep)
+      end
+
+      # Manage performance counters / display statistics.
+      pass do
+        if @argconf.flags.stat?
+          perf_root = @perf.sample
+          perf_root.display(@outp, depth: 0u32)
+        end
+
+        @perf.next("Frame #{frameno + 1}")
+      end
+    end
+
+    def run : Nil
+      epoch = 0u64
+
+      UInt64::MAX.times do |frameno|
+        version0 = @draft.version
+        step(frameno)
+        version1 = @draft.version
+
+        next unless version0 == version1
+        # Circuit not changed.
+
+        next unless @eventq.empty?
+        # No pending events. NOTE: This doesn't appear to be racey. Is it?
+
+        break if @wm.empty? #  && !pending?(circuit, circuits)
+        # Some windows or pending work.
+
+        # Wait.
+        # if deadline = deadline?(circuit, circuits)
+        #   epoch = @signal.wait_until(epoch, timeout: deadline - Time.instant)
+        # else
+        epoch = @signal.wait(epoch)
+        # end
+      end
+    end
+  end
+
+  private def boot(signal : BlockingSignal, eventq : EventQueue) : MediaProgramQueue
+    wg = WaitGroup.new(3) # SDL and two adapters
+
+    mpq = SdlLoop.start(wg, signal, eventq)
+
+    spawn(name: "[MxRack] PathService adapter") do
+      PathService.listen(wg) { eventq << ResourceChanged.new }
+    end
+
+    spawn(name: "[MxRack] HTTPService adapter") do
+      HTTPService.listen(wg) { eventq << ResourceChanged.new }
+    end
+
+    # Wait until everything initializes.
+    wg.wait
+
+    mpq
+  end
+
+  private def watch(outp : IO, argconf : ArgConf) : Nil
+    seed_path = argconf.seed_path
+
+    # Watch seed.
+    if argconf.flags.live?
+      PathMonitorService.add(seed_path.parent)
+      Console.display(outp, Console::InfoLog.new("Watching #{seed_path.parent} for changes to #{seed_path.basename}"))
+    end
+  end
+
+  # A low-level programmatic entry point to MxRack.
+  def run(outp : IO, signal : BlockingSignal, eventq : EventQueue, argconf : ArgConf, argv : Term) : Nil
+    Console.display(outp, Console::MxBanner.new)
+
+    # NOTE: *mpq* is short for *media program queue*.
+    mpq = boot(signal, eventq)
+    wm = WindowManager.new(mpq)
+    Console.display(outp, Console::InfoLog.new("Initialized adapters & SDL"))
+
+    watch(outp, argconf)
+
+    machine = Machine.new(outp, signal, eventq, argconf, argv, mpq, wm)
+    machine.run
+
+    Console.display(outp, Console::InfoLog.new("Circuit reached quiescence"))
+
+    # TODO: teardown
+  end
+
+  # :nodoc:
+  HELP = <<-'HELP'
+  USAGE
+    mxrack [OPTIONS] path/to/seed.wwml
+    mxrack [OPTIONS] path/to/seed.wwml -- [CIRCUIT ARGS]
+
+  SYNOPSIS
+    Media Extensions for Rack. MxRack lets you build interactive applications
+    with Wirewright.
+
+  OPTIONS
+    --quiet
+      Suppress circuit printout before each frame.
+    --stat
+      Print statistics for each frame.
+    --live
+      EXPERIMENTAL: Watch for changes to the seed source and attempt to merge them.
+      Failed merges prompt full reload.
+
+  CIRCUIT ARGS
+    Circuit arguments are passed to the circuit. They can be accessed through
+    the `mxrack.argv` node.
+
+  EXAMPLE
+    $ echo '(window (p "Kaixo mundua!"))' > /tmp/seed.wwml
+    $ mxrack /tmp/seed.wwml
+
+  HELP
+
+  # A high-level programmatic entry point to MxRack.
+  def run(outp : IO, signal : BlockingSignal, eventq : EventQueue, args : Array(String)) : Nil
+    if argsep = args.index { |arg| arg == "--" }
+      args_conf = args[...argsep]
+      argv = Term.of(args[argsep + 1..])
+    else
+      args_conf = args.dup
+      argv = Term.of
+    end
+
+    flags = ArgFlags::None
+    flags |= ArgFlags::Quiet if args_conf.delete("--quiet")
+    flags |= ArgFlags::Stat if args_conf.delete("--stat")
+    flags |= ArgFlags::Live if args_conf.delete("--live")
+
+    unless seed_filename = args_conf.shift?
+      outp << HELP
+      return
+    end
+
+    seed_path = NormalPath[seed_filename]
+
+    run(outp, signal, eventq, ArgConf.new(flags, seed_path), argv)
+  end
+
+  # Entry point to MxRack.
+  def run : Nil
+    ctx = Fiber::ExecutionContext::Isolated.new("MxRack main thread", spawn_context: MT) do
+      signal = BlockingSignal.new
+      events = EventQueue.new(signal)
+      run(STDOUT, signal, events, ARGV)
+    end
+    ctx.wait
+  end
+end
+
+MxRack.run
+
+{% skip_file %}
 
 seed = ML.document(<<-'WWML')
 (form @xf
