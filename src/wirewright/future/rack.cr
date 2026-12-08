@@ -425,7 +425,9 @@ module ::Ww::Rack
       SigThemeMixin
       SigWidget
       SigArgvLeaf
-      SigMouse
+      SigMousePositionNever
+      SigMousePositionDrag
+      SigMousePositionAlways
       SigInputPassive
       SigInputListener
       SigMouseareaPositionActive
@@ -5555,7 +5557,6 @@ module ::Ww::Rack
     def scan(addr : NodeAddr, node : IParent, fn : NodeRef(T) ->) : Nil forall T
       if node.is_a?(ICircuit)
         scan(addr, node.leaf, fn)
-        # id += Rack.summarize(node.leaf).gnd_count
       end
 
       # NOTE: We're using fanout.summary because it's already computed and in memory;
@@ -5565,7 +5566,6 @@ module ::Ww::Rack
 
       node.fanout.each_node_with_key do |child, key|
         scan(addr.append(key), child, fn)
-        # id += Rack.summarize(child).gnd_count
       end
     end
 
