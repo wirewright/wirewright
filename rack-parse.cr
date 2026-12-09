@@ -3,31 +3,31 @@ require "benchmark"
 require "./src/wirewright/mxrack/event"
 require "./src/wirewright/mxrack/wm"
 require "./src/wirewright/mxrack/sdl_loop"
+require "./src/wirewright/mxrack/textoscope"
 
 # - Think about running assembler during repair() because, in a sense, it *is* doing repair...
 # - Try running all rack tests we can, fix bugs
 #     rack-future failures: 36 35 30 19 11 10 9 | 25 20 13 11 2 [preliminary] | 7 11 | 71 35 29 2 [preliminary]
 #
-# Summary:
-#    - we don't need Summary#gnd_count
-#    - can't we fit Summary#flags into NodeSignature??? this should shrink it by 8B,no?
-#
 # --- MxRack ---
 #
-#   - handle questions `?w` etc.
-#     At this most, most of $Input should work!
-#   - handle hit test (mousearea)
-#       Make sure hit tests don't go through automata while present is active,
-#       otherwise they must go into draft!
-#   - handle guards everywhere properly instead of raising!
-#     At this point, all of $Input must work, and all our MxRack examples!!!
 #   - we should remove Input::Focus in favor of Input subclasses with custom node signatures.
 #     E.g. SigInputActive, SigInputInactive, etc.
+#   - handle guards everywhere properly instead of raising!
+#   - handle hit test (mousearea)
+#       Make sure hit tests don't go through automata while present is active,
+#       they must go into draft!
+#
+#  At this point, all of $Input must work!!!
+#
 #   - reset mouse l: _, t: _ after drag on mouse drag
 #       (when all mouse buttons are released? maybe let sdlloop tell us MouseDragEnded?)
-#   - distill() caching!! and rename module Distill (maybe to Visualize?)
+#   - automaton editor support (workspace token, workspace editing)
+#   - how to disable nodes that have an editor with the given token in them?
+#     In recognize()? As a post-edit of the tree after recognize_world()?
 #   - automaton repr
-#       widget
+#       - editing
+#       - widget
 #
 # At this point, most of self-hosted MuSoma should run, except for things that
 # depend on path...reading/report
@@ -338,7 +338,7 @@ module ::Ww::MxRack
     include Rack::IGnd
 
     getter original : Term
-    getter offspring : Slice(Distill::Node)
+    getter offspring : Slice(Visualize::Node)
 
     def initialize(@original, @offspring)
     end
@@ -929,12 +929,12 @@ module ::Ww::MxRack
       end
 
       matchpi %{[p @edge_]} do
-        offspring = Distill.print_edge_gnd(original.as_d, edge)
+        offspring = Visualize.print_edge_gnd(original.as_d, edge)
         VisualPrint.new(original, offspring)
       end
 
       matchpi %{[p (^ expr_)]} do
-        offspring = Distill.print_expr_gnd(original.as_d, expr)
+        offspring = Visualize.print_expr_gnd(original.as_d, expr)
         VisualPrint.new(original, offspring)
       end
 
@@ -982,7 +982,100 @@ module ::Ww::MxRack
     end
   end
 
-  alias AutomatonPath = Slice(Term)
+  struct AutomatonId
+    include Indexable(Term)
+
+    getter size : Int32
+
+    # :nodoc:
+    def initialize(@size, @buffer : Term*)
+      assert @size >= 0
+    end
+
+    def self.empty : AutomatonId
+      new(0, Pointer(Term).null)
+    end
+
+    def self.new(keys : Slice(Term)) : AutomatonId
+      new(keys.size, keys.to_unsafe)
+    end
+
+    def self.[](*keys : Term) : AutomatonId
+      new(keys.to_readonly_slice(&.itself))
+    end
+
+    def unsafe_fetch(index : Int) : Term
+      @buffer[index]
+    end
+
+    # :nodoc:
+    def to_slice : Slice(Term)
+      @buffer.to_slice(@size)
+    end
+
+    def rest : AutomatonId
+      assert present?
+      AutomatonId.new(@size - 1, @buffer + 1)
+    end
+
+    def append(id : Term) : AutomatonId
+      result = to_slice.append(id)
+      AutomatonId.new(result)
+    end
+
+    def +(other : AutomatonId) : AutomatonId
+      result = to_slice + other.to_slice
+      AutomatonId.new(result)
+    end
+
+    def_equals_and_hash to_slice
+  end
+
+  # Nodes can be identified within a *snapshot* of an MxRack circuit (but not across
+  # snapshots -- there is no such way!) by keeping track of the id of the *automaton*
+  # they're embedded in, and their *addr* within that automaton.
+  struct NodeId
+    getter automaton : AutomatonId
+    getter addr : Rack::NodeAddr
+
+    # :nodoc:
+    def initialize(@automaton, @addr)
+    end
+
+    def self.empty : NodeId
+      new(automaton: AutomatonId.empty, addr: Rack::NodeAddr.empty)
+    end
+
+    def self.quote(id : NodeId) : Term
+      Term.of(id.automaton, id.addr)
+    end
+
+    def self.unquote?(idQ : Term) : NodeId?
+      Term.matchpi?(idQ, %{(scopeQ←(_*) addrQ←(_*))}) do
+        next unless addr = Rack::NodeAddr.new?(addrQ.as_d)
+        automaton = AutomatonId.new(scopeQ.items.to_readonly_slice(&.itself))
+        new(automaton, addr)
+      end
+    end
+
+    # NOTE: Appending to `automaton` isn't implemented on purpose: it doesn't make
+    # sense to append to it. You should instead create a brand new `NodeId`, and
+    # use `AutomatonId#append`.
+    def append(key : UInt32) : NodeId
+      append(Rack::NodeAddr[key])
+    end
+
+    def append(addr : Rack::NodeAddr) : NodeId
+      NodeId.new(@automaton, Rack::NodeAddr.concat(@addr, addr))
+    end
+
+    def inspect(io)
+      io << '@'
+      @automaton.join(io, '/')
+      io << ':'
+      @addr.join(io, '—')
+    end
+  end
 
   class Automaton
     defrecord WindowEvent, key : Term, message : WindowMessage | MouseMessage | KeyboardMessage
@@ -1199,19 +1292,6 @@ module ::Ww::MxRack
       schedule = Rack::NodeAddrRouter::Builder(Term).new
       blacklist = Set(Rack::NodeAddr).new
 
-      # When you hit Tab:
-      #   all focused inputs are unfocused
-      #   the successor of the focused input with the largest address, or the first
-      #   input, becomes focused
-      #
-      # When you hit S-Tab:
-      #   all focused inputs are unfocused
-      #   the predecessor of the focused input with the smallest address, or the last
-      #   input, becomes focused
-      #
-      # When you hit Escape:
-      #   all focused inputs are unfocused
-
       # Focus control.
       pass do
         next unless press = event.message.as?(RunePressed)
@@ -1399,17 +1479,21 @@ module ::Ww::MxRack
       Rack.apply(circuit, schedule.router)
     end
 
-    def step(windows : Slice(Window), winprefix : Slice(Term), library : Term, world : Term, turn : Term) : Term
+    # FIXME: Event processing & focus transfer must be done wholly & separately
+    # from step(), because step() can damage window specs from *windows*, upon
+    # whose freshness process() relies!!!!
+    def step(windows : Slice(Window), winprefix : Slice(Term), library : Term, world : Term, turn : Term, focus : Bool) : Term
       unless turn == Term.of(:step)
         return world
       end
 
-      # FIXME: Event processing must be done holistically, separately from step(), because
-      # step() can damage window specs from *windows*, upon whose freshness process() relies!!!!
-      if event = @queue.shift?
+      event = @queue.shift?
+      # If we're not focused, just drop the event.
+      if event && focus
         world = process(windows, winprefix, world, event)
-        world = focus_transfer(world)
       end
+
+      world = focus_transfer(world)
 
       @pool, frameseq = Rack.step(@ctx, @recognizer, @pool, library, world)
       frameseq.last.world
@@ -1432,11 +1516,11 @@ module ::Ww::MxRack
 
   # The first step of obtaining a visual projection of a circuit is to *distill*
   # it. The result is a tree that consists of visual and related nodes.
-  module Distill
+  module Visualize
     extend self
 
     alias Node = Leaf | Gnd | Site | Mousearea | Visual | Guard | Group |
-                 Window | Automaton | Ensemble | IdStep
+                 Window | Automaton | Ensemble | AddrStep | AutomatonIdStep
 
     # The difference between `Leaf` and `Gnd` is that `Leaf` doesn't require further
     # evaluation (of `Pair`s), whereas `Gnd` does.
@@ -1471,21 +1555,45 @@ module ::Ww::MxRack
       children : Slice(Node),
       copying: true
 
-    class IdStep
-      getter path : Slice(Term)
-      getter addr : Rack::NodeAddr
+    class AddrStep
+      getter step : Rack::NodeAddr
       getter successor : Node
 
-      def initialize(@path, @addr, @successor)
+      def initialize(@step, @successor)
       end
 
-      # Compress IdStep-IdStep into a single IdStep.
-      def self.new(path, addr, successor : IdStep) : IdStep
-        if path.empty? && addr.empty? # noop
+      def self.wrap(step : Rack::NodeAddr, successor : Node) : Node
+        if step.empty? # noop
           return successor
         end
 
-        new(path + successor.path, Rack::NodeAddr.concat(addr, successor.addr), successor.successor)
+        # Collapse AddrStep-AddrStep into a single AddrStep.
+        if successor.is_a?(AddrStep)
+          return new(Rack::NodeAddr.concat(step, successor.step), successor.successor)
+        end
+
+        new(step, successor)
+      end
+    end
+
+    class AutomatonIdStep
+      getter step : AutomatonId
+      getter successor : Node
+
+      def initialize(@step, @successor)
+      end
+
+      def self.wrap(step : AutomatonId, successor : Node) : Node
+        if step.empty? # noop
+          return successor
+        end
+
+        # Collapse AutomatonIdStep-AutomatonIdStep into a single AutomatonIdStep.
+        if successor.is_a?(AutomatonIdStep)
+          return new(step + successor.step, successor.successor)
+        end
+
+        new(step, successor)
       end
     end
 
@@ -1694,7 +1802,10 @@ module ::Ww::MxRack
       visual?(microfold, dict)
     end
 
-    defrecord Context, microfold : Microfold::Codex, components : Slice({Term, Term})
+    defrecord Context,
+      cache : DependentCache(Term, Slice(Node)),
+      microfold : Microfold::Codex,
+      components : Slice({Term, Term})
 
     private def distill(ctx : Context, node : Term) : Leaf | Gnd
       unless dict = node.as_d?
@@ -1724,11 +1835,17 @@ module ::Ww::MxRack
       Slice[Mousearea.new.as(Node)]
     end
 
-    # Handles the `mxrack.visual` ground node.
-    def distill(ctx : Context, node : MxRack::Visual) : Slice(Node)
+    private def distill!(ctx : Context, node : MxRack::Visual) : Slice(Node)
       template = Alloy.compile(Alloy.recognize(node.templateQ, ctx.components))
       visual = Visual.new(template)
       Slice[visual.as(Node)]
+    end
+
+    # Handles the `mxrack.visual` ground node.
+    def distill(ctx : Context, node : MxRack::Visual) : Slice(Node)
+      ctx.cache.put_if_absent(node.original) do
+        distill!(ctx, node)
+      end
     end
 
     # Handles the `mxrack.p` ground node.
@@ -1737,21 +1854,21 @@ module ::Ww::MxRack
     end
 
     # Handles the `mxrack.automaton` ground node.
+    #
+    # NOTE: We can't cache AutomatonLeaf because its #original is the same as the #original
+    # of its #draft. Now, *node* is an AutomatonLeaf and #draft is a Root. So we'd have an
+    # unfortunate key collision in the cache.
     def distill(ctx : Context, node : MxRack::AutomatonLeaf) : Slice(Node)
       # Nested automata shouldn't be aware of the parent's components.
       components = Slice({Term, Term}).empty
-      subctx = Context.new(ctx.microfold, components)
+      subctx = Context.new(ctx.cache, ctx.microfold, components)
 
       # distill() descends into #present rather than #draft. #present is most often
       # #draft, but sometimes it is a historical snapshot of draft -- or something
       # else entirely, for that matter . . .
       children = Pf::Kit.stack_array(Node)
       distill(ctx, node.present).each do |distilled_child|
-        # Make sure automata participate in the path. Automata do not contribute to
-        # the node address. In fact, automata are a "dead end" for node addresses --
-        # despite this not being reflected anywhere here. But again, unlike node
-        # addresses, paths do continue down.
-        children << IdStep.new(Slice[node.key], Rack::NodeAddr.empty, distilled_child)
+        children << AutomatonIdStep.wrap(AutomatonId[node.key], distilled_child)
       end
 
       automaton = Automaton.new(node.original_dict, children.to_unsafe_readonly_slice!)
@@ -1772,12 +1889,11 @@ module ::Ww::MxRack
       distill(ctx, node.successor)
     end
 
-    # Handles the `mxrack.ensemble` group node.
-    def distill(ctx : Context, node : MxRack::Ensemble) : Slice(Node)
+    private def distill!(ctx : Context, node : MxRack::Ensemble) : Slice(Node)
       children = Pf::Kit.stack_array(Node)
       node.fanout.each_node_with_key do |child, key|
         distill(ctx, child).each do |distilled_child|
-          children << IdStep.new(Slice[Term.of(key)], Rack::NodeAddr[key], distilled_child)
+          children << AddrStep.wrap(Rack::NodeAddr[key], distilled_child)
         end
       end
 
@@ -1785,12 +1901,18 @@ module ::Ww::MxRack
       Slice[ensemble.as(Node)]
     end
 
-    # Handles the `mxrack.window` group node.
-    def distill(ctx : Context, node : MxRack::WindowGroup) : Slice(Node)
+    # Handles the `mxrack.ensemble` group node.
+    def distill(ctx : Context, node : MxRack::Ensemble) : Slice(Node)
+      ctx.cache.put_if_absent(node.original) do
+        distill!(ctx, node)
+      end
+    end
+
+    private def distill!(ctx : Context, node : MxRack::WindowGroup) : Slice(Node)
       children = Pf::Kit.stack_array(Node)
       node.fanout.each_node_with_key do |child, key|
         distill(ctx, child).each do |distilled_child|
-          children << IdStep.new(Slice[Term.of(key)], Rack::NodeAddr[key], distilled_child)
+          children << AddrStep.wrap(Rack::NodeAddr[key], distilled_child)
         end
       end
 
@@ -1799,12 +1921,18 @@ module ::Ww::MxRack
       Slice[window.as(Node)]
     end
 
-    # Handles group and circuit nodes.
-    def distill(ctx : Context, node : Rack::IParent) : Slice(Node)
+    # Handles the `mxrack.window` group node.
+    def distill(ctx : Context, node : MxRack::WindowGroup) : Slice(Node)
+      ctx.cache.put_if_absent(node.original) do
+        distill!(ctx, node)
+      end
+    end
+
+    private def distill!(ctx : Context, node : Rack::IParent) : Slice(Node)
       children = Pf::Kit.stack_array(Node)
       node.fanout.each_node_with_key do |child, key|
         distill(ctx, child).each do |distilled_child|
-          children << IdStep.new(Slice[Term.of(key)], Rack::NodeAddr[key], distilled_child)
+          children << AddrStep.wrap(Rack::NodeAddr[key], distilled_child)
         end
       end
 
@@ -1815,6 +1943,13 @@ module ::Ww::MxRack
       questions, pairs = questions_and_pairs(node.original_dict)
       group = Group.new(node.original_dict, children.to_unsafe_readonly_slice!, questions, pairs)
       Slice[group.as(Node)]
+    end
+
+    # Handles group and circuit nodes.
+    def distill(ctx : Context, node : Rack::IParent) : Slice(Node)
+      ctx.cache.put_if_absent(node.original) do
+        distill!(ctx, node)
+      end
     end
 
     # Handles `rack.guard` nodes. Guards can affect visuals (visuals shouldn't permeate
@@ -1904,7 +2039,7 @@ module ::Ww::MxRack
       end
     end
 
-    alias NodeInstance = Leaf | Site | Mousearea | Group | Window | Ensemble | IdStep
+    alias NodeInstance = Leaf | Site | Mousearea | Group | Window | Ensemble | AddrStep | AutomatonIdStep
 
     private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Leaf | Site | Mousearea) : Slice(NodeInstance)
       Slice[node.as(NodeInstance)]
@@ -1947,10 +2082,17 @@ module ::Ww::MxRack
       Slice(NodeInstance).empty
     end
 
-    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : IdStep) : Slice(NodeInstance)
-      instances = instantiate(hg, Rack::NodeAddr.concat(addr, node.addr), node.successor)
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : AddrStep) : Slice(NodeInstance)
+      instances = instantiate(hg, Rack::NodeAddr.concat(addr, node.step), node.successor)
       instances.to_readonly_slice do |instance|
-        IdStep.new(node.path, node.addr, instance).as(NodeInstance)
+        AddrStep.wrap(node.step, instance).as(NodeInstance)
+      end
+    end
+
+    private def instantiate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : AutomatonIdStep) : Slice(NodeInstance)
+      instances = instantiate(hg, Rack::NodeAddr.empty, node.successor)
+      instances.to_readonly_slice do |instance|
+        AutomatonIdStep.wrap(node.step, instance).as(NodeInstance)
       end
     end
 
@@ -1978,11 +2120,11 @@ module ::Ww::MxRack
 
     alias SituatedNode = SituatedLeaf | SituatedMousearea | SituatedGroup | SituatedWindow
 
-    defrecord SituatedLeaf, path : Slice(Term), original : Term, questions : Slice(Question)
-    defrecord SituatedMousearea, path : Slice(Term)
+    defrecord SituatedLeaf, id : NodeId, original : Term, questions : Slice(Question)
+    defrecord SituatedMousearea, id : NodeId
 
     defrecord SituatedGroup,
-      path : Slice(Term),
+      id : NodeId,
       head : Term,
       children : Slice(SituatedNode),
       questions : Slice(Question),
@@ -1990,29 +2132,29 @@ module ::Ww::MxRack
       copying: true
 
     defrecord SituatedWindow,
-      path : Slice(Term),
+      id : NodeId,
       key : Term,
       children : Slice(SituatedNode),
       questions : Slice(Question),
       pairspart : Term::Dict,
       copying: true
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Leaf) : Slice(SituatedNode)
-      leaf = SituatedLeaf.new(path, node.original, node.questions)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : Leaf) : Slice(SituatedNode)
+      leaf = SituatedLeaf.new(id, node.original, node.questions)
       Slice[leaf.as(SituatedNode)]
     end
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Site) : Slice(SituatedNode)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : Site) : Slice(SituatedNode)
       arg = argq.shift?
       arg ? Slice[arg] : Slice(SituatedNode).empty
     end
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Mousearea) : Slice(SituatedNode)
-      mousearea = SituatedMousearea.new(path)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : Mousearea) : Slice(SituatedNode)
+      mousearea = SituatedMousearea.new(id)
       Slice[mousearea.as(SituatedNode)]
     end
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Group) : Slice(SituatedNode)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : Group) : Slice(SituatedNode)
       unless head = node.original.items.first?
         return Slice(SituatedNode).empty # ?!
       end
@@ -2020,25 +2162,25 @@ module ::Ww::MxRack
       situated = Pf::Kit.stack_array(SituatedNode, 8)
       node.children.each do |child|
         assert child.is_a?(NodeInstance)
-        situated.concat(situate(path, argq, child))
+        situated.concat(situate(id, argq, child))
       end
 
-      group = SituatedGroup.new(path, head, situated.to_unsafe_readonly_slice!, node.questions, node.original.pairspart)
+      group = SituatedGroup.new(id, head, situated.to_unsafe_readonly_slice!, node.questions, node.original.pairspart)
       Slice[group.as(SituatedNode)]
     end
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Window) : Slice(SituatedNode)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : Window) : Slice(SituatedNode)
       situated = Pf::Kit.stack_array(SituatedNode, 8)
       node.children.each do |child|
         assert child.is_a?(NodeInstance)
-        situated.concat(situate(path, argq, child))
+        situated.concat(situate(id, argq, child))
       end
 
-      window = SituatedWindow.new(path, node.key, situated.to_unsafe_readonly_slice!, node.questions, node.original.pairspart)
+      window = SituatedWindow.new(id, node.key, situated.to_unsafe_readonly_slice!, node.questions, node.original.pairspart)
       Slice[window.as(SituatedNode)]
     end
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : Ensemble) : Slice(SituatedNode)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : Ensemble) : Slice(SituatedNode)
       unless body = node.children.first?
         return Slice(SituatedNode).empty
       end
@@ -2050,29 +2192,33 @@ module ::Ww::MxRack
       args = node.children.rest
       args.each do |arg|
         assert arg.is_a?(NodeInstance)
-        subargq.concat(situate(path, argq, arg))
+        subargq.concat(situate(id, argq, arg))
       end
 
-      situate(path, subargq, body)
+      situate(id, subargq, body)
     end
 
-    private def situate(path : Slice(Term), argq : Deque(SituatedNode), node : IdStep) : Slice(SituatedNode)
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : AddrStep) : Slice(SituatedNode)
       assert successor = node.successor.as?(NodeInstance)
-      situate(path + node.path, argq, successor)
+      situate(id.append(node.step), argq, successor)
+    end
+
+    private def situate(id : NodeId, argq : Deque(SituatedNode), node : AutomatonIdStep) : Slice(SituatedNode)
+      assert successor = node.successor.as?(NodeInstance)
+      situate(NodeId.new(id.automaton + node.step, Rack::NodeAddr.empty), argq, successor)
     end
 
     def situate(instantiated_roots : Slice(NodeInstance)) : Slice(SituatedNode)
       situated = Pf::Kit.stack_array(SituatedNode)
       instantiated_roots.each do |root|
-        path = Slice(Term).empty
         argq = Deque(SituatedNode).new
-        situated.concat(situate(path, argq, root))
+        situated.concat(situate(NodeId.empty, argq, root))
       end
 
       situated.to_unsafe_readonly_slice!
     end
 
-    defrecord StagingWindow, path : Slice(Term), key : Slice(Term), spec : WindowSpec, scenery : Term
+    defrecord StagingWindow, id : NodeId, key : Slice(Term), spec : WindowSpec, scenery : Term
 
     def render(microfold : Microfold::Codex, node : SituatedLeaf) : {Slice(StagingWindow), Term::Rep}
       # Fast path
@@ -2086,9 +2232,9 @@ module ::Ww::MxRack
       # Replace question pair values with path so that we can reference back
       # from Scenery::Scene.
       dict = dict.transaction do |commit|
-        path_term = Term.of(node.path)
+        idQ = NodeId.quote(node.id)
         node.questions.each do |question|
-          commit.with(question.name, path_term)
+          commit.with(question.name, idQ)
         end
       end
 
@@ -2096,19 +2242,19 @@ module ::Ww::MxRack
     end
 
     def render(microfold : Microfold::Codex, node : SituatedMousearea) : {Slice(StagingWindow), Term::Rep}
-      hitarea = Term.of(:hitarea, node.path)
+      hitarea = Term.of(:hitarea, NodeId.quote(node.id))
       {Slice(StagingWindow).empty, Term.rep(hitarea)}
     end
 
-    private def render_grouplike(path : Slice(Term), head : Term, children : Slice(SituatedNode), questions : Slice(Question), pairspart : Term::Dict, &) : {Slice(StagingWindow), Term}
+    private def render_grouplike(id : NodeId, head : Term, children : Slice(SituatedNode), questions : Slice(Question), pairspart : Term::Dict, &) : {Slice(StagingWindow), Term}
       windows = Pf::Kit.stack_array(StagingWindow, 8)
 
       markup = pairspart.transaction do |commit|
         # Replace question pair values with path so that we can reference back
         # from Scenery::Scene.
-        path_term = Term.of(path)
+        idQ = NodeId.quote(id)
         questions.each do |question|
-          commit.with(question.name, path_term)
+          commit.with(question.name, idQ)
         end
 
         commit << head
@@ -2123,13 +2269,13 @@ module ::Ww::MxRack
     end
 
     def render(microfold : Microfold::Codex, node : SituatedGroup) : {Slice(StagingWindow), Term::Rep}
-      windows, markup = render_grouplike(node.path, node.head, node.children, node.questions, node.pairspart) { |child| render(microfold, child) }
+      windows, markup = render_grouplike(node.id, node.head, node.children, node.questions, node.pairspart) { |child| render(microfold, child) }
       {windows, Term.rep(markup)}
     end
 
     def render(microfold : Microfold::Codex, node : SituatedWindow) : {Slice(StagingWindow), Term::Rep}
       head = Term.of(:window)
-      windows, markup = render_grouplike(node.path, head, node.children, node.questions, node.pairspart) { |child| render(microfold, child) }
+      windows, markup = render_grouplike(node.id, head, node.children, node.questions, node.pairspart) { |child| render(microfold, child) }
 
       # Render the resulting Microfold markup to get Scenery. Only after we have Scenery
       # can we try parsing the window spec. This is because of paris such as `backdrop: _`,
@@ -2147,11 +2293,11 @@ module ::Ww::MxRack
       resulting_windows = Pf::Kit.stack_array(StagingWindow, 8)
 
       windows.each do |window|
-        resulting_window = StagingWindow.new(window.path, window.key.prepend(node.key), window.spec, window.scenery)
+        resulting_window = StagingWindow.new(window.id, window.key.prepend(node.key), window.spec, window.scenery)
         resulting_windows << resulting_window
       end
 
-      resulting_window = StagingWindow.new(node.path, Slice[spec.key], spec, scenery)
+      resulting_window = StagingWindow.new(node.id, Slice[spec.key], spec, scenery)
       resulting_windows << resulting_window
 
       {resulting_windows.to_unsafe_readonly_slice!, Term.rep}
@@ -2206,19 +2352,23 @@ module ::Ww::MxRack
     Term.of(result)
   end
 
-  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
+  defrecord ReflectContext,
+    cache : DependentCache(Term, Slice(Visualize::Node)),
+    microfold : Microfold::Codex
+
+  def reflect(ctx : ReflectContext, id : NodeId, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
     node.original
   end
 
-  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : AutomatonLeaf) : Term
-    path = path.append(node.key)
-    windows = windows(microfold, path, node.present)
-    result = reflect(microfold, path, node.draft)
+  def reflect(ctx : ReflectContext, id : NodeId, node : AutomatonLeaf) : Term
+    id = NodeId.new(id.automaton.append(node.key), Rack::NodeAddr.empty)
+    windows = windows(ctx.cache, ctx.microfold, id, node.present)
+    result = reflect(ctx, id, node.draft)
     Term.morph(result, {1, 1, :windows, transcribe(windows)})
   end
 
-  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::Mixture) : Term
-    successor = reflect(microfold, path, node.successor)
+  def reflect(ctx : ReflectContext, id : NodeId, node : Rack::Mixture) : Term
+    successor = reflect(ctx, id, node.successor)
     if successor == node.successor.original
       return node.original
     end
@@ -2226,11 +2376,11 @@ module ::Ww::MxRack
     node.fold.call(successor)
   end
 
-  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::Scope) : Term
-    reflect(microfold, path, node.successor)
+  def reflect(ctx : ReflectContext, id : NodeId, node : Rack::Scope) : Term
+    reflect(ctx, id, node.successor)
   end
 
-  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::IParent) : Term
+  def reflect(ctx : ReflectContext, id : NodeId, node : Rack::IParent) : Term
     summary = Rack.summarize(node)
     unless summary.includes?(AutomatonLeaf)
       return node.original
@@ -2239,7 +2389,7 @@ module ::Ww::MxRack
     schedule = Pf::Kit.stack_array({UInt32, Term})
 
     node.fanout.each_node_with_key do |child, key|
-      successor = reflect(microfold, path.append(Term.of(key)), child)
+      successor = reflect(ctx, id.append(key), child)
       next if child == successor
 
       schedule << {key, successor}
@@ -2258,20 +2408,231 @@ module ::Ww::MxRack
     Term.of(result)
   end
 
-  def reflect(microfold : Microfold::Codex, path : Slice(Term), node : Rack::Guard) : Term
+  def reflect(ctx : ReflectContext, id : NodeId, node : Rack::Guard) : Term
     raise ""
   end
 
-  def visualize(microfold : Microfold::Codex, recognizer : Rack::Recognizer, world : Term) : {Slice(Window), Term}
+  def visualize(cache : DependentCache(Term, Slice(Visualize::Node)), microfold : Microfold::Codex, recognizer : Rack::Recognizer, world : Term) : {Slice(Window), Term}
     circuit = recognizer.recognize_world(world)
     if circuit.is_a?(Rack::Inert) # E.g. *world* is `42`.
       return Slice(Window).empty, world
     end
 
-    path = Slice(Term).empty
-    reflected = reflect(microfold, path, circuit)
-    windows = windows(microfold, path, circuit)
+    id = NodeId.empty
+    reflected = reflect(ReflectContext.new(cache, microfold), id, circuit)
+    windows = windows(cache, microfold, id, circuit)
     {windows, reflected}
+  end
+
+  defrecord Answer, receiver : NodeId, key : Term, value : Term
+
+  private def reply?(node : Scenery::ZStack, box : Scenery::Box, vbox : Scenery::VBox, question : Term) : Term?
+    # |@ mxrack.[visual question]
+    #
+    # |@summary
+    # Appearance questions supported by visual nodes (of the type, e.g., "What is your width?").
+    #
+    # |@block
+    # Visual nodes can respond to a variety of so-called *visual questions*. You
+    # ask these questions in the pairspart of the visual node of interest, and
+    # the node keeps answering them, live, as the application evolves.
+    #
+    # The keys of all visual questions start with `?`. The corresponding values
+    # can be anything at all; they will be overwritten by the answer on
+    # the next frame.
+    #
+    # By convention, we seed questions with `_` (the underscore symbol); although
+    # if you for some reason do not like that, you can use any other symbol or term.
+    # On the next tick, if possible, the seed gets replaced by the node's answer,
+    # which is going to be updated by the node from that point onwards.
+    #
+    # |@example
+    # ```wwml
+    # ;; Frame 0 (seed)
+    #
+    # (window width: 500 height: 400
+    #   (p "Hello World" ?w: _ ?h: _))
+    #
+    # ;; Frame 1
+    #
+    # (window width: 500 height: 400
+    #   (p "Hello World" ?w: ≈500 ?h: ≈400))
+    # ```
+    #
+    # In this example, we are asking the `p` about its width (`?w: _`) and height
+    # (`?h: _`). In the second frame the `p` answers with `500x400`, which is
+    # the same as the size of the window (which the `p` "floods").
+    case question
+    when Term.of(:"?w")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?w: _}
+      #
+      # |@block
+      # Replaces the value of `?w` with the *logical* width of the visual node.
+      # *Logical* sizes are not affected by overflow and transforms.
+      Term.of(box.bounds.w)
+    when Term.of(:"?h")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?h: _}
+      #
+      # |@block
+      # Replaces the value of `?h` with the *logical* height of the visual node.
+      # *Logical* sizes are not affected by overflow and transforms.
+      Term.of(box.bounds.h)
+    when Term.of(:"?l")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?l: _}
+      #
+      # |@block
+      # Replaces the value of `?l` with the absolute (window-space) left position
+      # of the visual node.
+      Term.of(box.bounds.x)
+    when Term.of(:"?r")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?r: _}
+      #
+      # |@block
+      # Replaces the value of `?r` with the absolute (window-space) right position
+      # of the visual node.
+      Term.of(box.bounds.x + box.bounds.w)
+    when Term.of(:"?t")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?t: _}
+      #
+      # |@block
+      # Replaces the value of `?t` with the absolute (window-space) top position
+      # of the visual node.
+      Term.of(box.bounds.y)
+    when Term.of(:"?b")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?b: _}
+      #
+      # |@block
+      # Replaces the value of `?b` with the absolute (window-space) bottom position
+      # of the visual node.
+      Term.of(box.bounds.y + box.bounds.h)
+    when Term.of(:"?visual-w")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?visual-w: _}
+      #
+      # |@block
+      # Replaces the value of `?visual-w` with the *visual* width of the node. Visual
+      # sizes are affected by overflow and transforms.
+      Term.of(vbox.bounds.w)
+    when Term.of(:"?visual-h")
+      # |@ mxrack.[visual question]
+      #
+      # |@pattern
+      # {¦ ?visual-h: _}
+      #
+      # |@block
+      # Replaces the value of `?visual-h` with the *visual* height of the node. Visual
+      # sizes are affected by overflow and transforms.
+      Term.of(vbox.bounds.h)
+    when Term.of(:"?aim-x")
+      return unless clip = Scenery.first?(node, box, Scenery::Clip(Scenery::AimedNode))
+      return unless rect = clip.aim_rect
+
+      Term.of(rect.x)
+    when Term.of(:"?aim-y")
+      return unless clip = Scenery.first?(node, box, Scenery::Clip(Scenery::AimedNode))
+      return unless rect = clip.aim_rect
+
+      Term.of(rect.y)
+    when Term.of(:"?aim-offset-x")
+      return unless clip = Scenery.first?(node, box, Scenery::Clip(Scenery::AimedNode))
+
+      Term.of(clip.aim.x)
+    when Term.of(:"?aim-offset-y")
+      return unless clip = Scenery.first?(node, box, Scenery::Clip(Scenery::AimedNode))
+
+      Term.of(clip.aim.y)
+    when Term.of(:"?navs")
+      Term.of(Textoscope.navs(node, box))
+    when Term.of(:"?nav")
+      navs = Textoscope.navs(node, box)
+      navs.single?
+    end
+  end
+
+  # Leaves
+  private def answers(
+    node : Scenery::Inert | Scenery::RectShape | Scenery::HitArea | Scenery::Pending | Scenery::Img | Scenery::Svg | Scenery::IconGlyph | Scenery::ShapedText,
+    box : Scenery::Box,
+    vbox : Scenery::VBox,
+  ) : Slice(Answer)
+    Slice(Answer).empty
+  end
+
+  private def answers(node : Scenery::ZStack, box : Scenery::Box, vbox : Scenery::VBox) : Slice(Answer)
+    unless info = node.info
+      return answers(node.children, box, vbox)
+    end
+
+    if info.pairs.empty? # Fast path
+      return answers(node.children, box, vbox)
+    end
+
+    answers = Pf::Kit.stack_array(Answer)
+
+    info.pairs.each_entry do |key, value|
+      next unless keysym = key.as_sym?
+      next unless keysym.prefixed_by?('?')
+      next unless receiver = NodeId.unquote?(value)
+
+      answer = reply?(node, box, vbox, key) || Term.of(:_)
+      answers << Answer.new(receiver, key, answer)
+    end
+
+    # Inline answers(node.children, box) to reuse the existing `answers` stack array.
+    node.children.zip(box.children, vbox.children) do |child, child_box, child_vbox|
+      child_box = child_box.translate(box.bounds.tl)
+      child_vbox = Scenery::VBox.new(child_vbox.bounds.translate(vbox.bounds.tl), child_vbox.children)
+      answers.concat(answers(child, child_box, child_vbox))
+    end
+
+    answers.to_unsafe_readonly_slice!
+  end
+
+  # Parents
+  private def answers(
+    node : Scenery::Vantage | Scenery::Padding | Scenery::Align | Scenery::XYStack | Scenery::Composite | Scenery::TransformMatrix | Scenery::Clip | Scenery::Gate,
+    box : Scenery::Box,
+    vbox : Scenery::VBox,
+  ) : Slice(Answer)
+    answers(node.children, box, vbox)
+  end
+
+  private def answers(nodes : Slice(Scenery::AimedNode), box : Scenery::Box, vbox : Scenery::VBox) : Slice(Answer)
+    answers = Pf::Kit.stack_array(Answer)
+
+    nodes.zip(box.children, vbox.children) do |node, node_box, node_vbox|
+      node_box = node_box.translate(box.bounds.tl)
+      node_vbox = Scenery::VBox.new(node_vbox.bounds.translate(vbox.bounds.tl), node_vbox.children)
+      answers.concat(answers(node, node_box, node_vbox))
+    end
+
+    answers.to_unsafe_readonly_slice!
+  end
+
+  def answer_map(scene : Scenery::Scene) : Slice(Answer)
+    # Convert OriginBox -> Box.
+    box = scene.box.translate(Scenery::Point[0, 0])
+    answers(scene.root.node, box, scene.vbox)
   end
 
   private def components(sink, node : Rack::Node) : Nil
@@ -2301,18 +2662,18 @@ module ::Ww::MxRack
     sink.to_unsafe_readonly_slice!
   end
 
-  def windows(microfold : Microfold::Codex, path : Slice(Term), circuit : Rack::ICircuit) : Slice(Window)
+  def windows(cache : DependentCache(Term, Slice(Visualize::Node)), microfold : Microfold::Codex, id : NodeId, circuit : Rack::ICircuit) : Slice(Window)
     components = components(circuit)
 
-    ctx = Distill::Context.new(microfold, components)
-    distilled_roots = Distill.distill(ctx, circuit).map do |root|
-      Distill::IdStep.new(path, Rack::NodeAddr.empty, root)
+    ctx = Visualize::Context.new(cache, microfold, components)
+    distilled_roots = Visualize.distill(ctx, circuit).map do |root|
+      Visualize::AutomatonIdStep.wrap(id.automaton, Visualize::AddrStep.wrap(id.addr, root))
     end
 
     hg = Rack::Hypergraph.new(circuit)
-    instance_roots = Distill.instantiate(hg, distilled_roots)
-    situated_roots = Distill.situate(instance_roots)
-    staging_windows = Distill.render(microfold, situated_roots)
+    instance_roots = Visualize.instantiate(hg, distilled_roots)
+    situated_roots = Visualize.situate(instance_roots)
+    staging_windows = Visualize.render(microfold, situated_roots)
 
     if staging_windows.size > 1
       window_keys = staging_windows.to_bag(&.key)
@@ -2352,9 +2713,10 @@ module ::Ww::MxRack
       )
       @draft = VersionedTerm.new(initial: Term.of)
       @recognizer = MxRecognizer.new
-      @automata = {} of AutomatonPath => Automaton
+      @automata = {} of AutomatonId => Automaton
       @mixin_digests = Slice(Term::Str).empty # FIXME: Term::Digest
       @windows = Slice(Window).empty
+      @visualize_cache = DependentCache(Term, Slice(Visualize::Node)).new
     end
 
     private def update_draft(seed_report : LiveDocument::Reused) : Nil
@@ -2387,9 +2749,9 @@ module ::Ww::MxRack
 
     # TODO: Automaton GC (teardown automaton & delete from @automata when it disappears from the circuit)
 
-    def step_at(library : Term, world : Term, path : AutomatonPath, winprefix : Slice(Term), turn : Term) : Term
-      automaton = @automata.put_if_absent(path) { Automaton.new(@signal, @recognizer) }
-      automaton.step(@windows, winprefix, library, world, turn)
+    def step_at(library : Term, world : Term, auid : AutomatonId, winprefix : Slice(Term), turn : Term, focus : Bool) : Term
+      automaton = @automata.put_if_absent(auid) { Automaton.new(@signal, @recognizer) }
+      automaton.step(@windows, winprefix, library, world, turn, focus)
     end
 
     {% if flag?(:docs) %}
@@ -2397,23 +2759,24 @@ module ::Ww::MxRack
       # calls `step_at`. Returns the resulting *node* term, and a boolean indicating
       # whether automata were found in *node*. When there are no automata in *node*,
       # the returned term is the same as *node*'s original term.
-      def step_into(library : Term, node : Rack::Node, depth : UInt32, path : AutomatonPath, winprefix : Slcie(Term)) : {Term, Bool}
+      def step_into(library : Term, node : Rack::Node, depth : UInt32, auid : AutomatonId, winprefix : Slcie(Term)) : {Term, Bool}
       end
     {% end %}
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into(library : Term, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
       {node.original, false} # automata not hit
     end
 
     # :nodoc:
-    def step_into(library : Term, node : AutomatonLeaf, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
-      path = path.append(node.key)
+    def step_into(library : Term, node : AutomatonLeaf, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+      auid = auid.append(node.key)
 
       turn = node.workspace[:turn]? || Term.of(:step)
-      if depth == path.size
+      if depth == auid.size
         # This automaton is at the target depth.
-        return step_at(library, node.original, path, winprefix, turn), true # automata hit
+        focus = node.workspace[:focus]? == Term.of(true)
+        return step_at(library, node.original, auid, winprefix, turn, focus), true # automata hit
       end
 
       # Deeper automata must be stepped.
@@ -2423,12 +2786,12 @@ module ::Ww::MxRack
         return node.original, false # automata not hit
       end
 
-      step_into(library, node.draft, depth, path, winprefix)
+      step_into(library, node.draft, depth, auid, winprefix)
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::Mixture, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
-      successor, hit = step_into(library, node.successor, depth, path, winprefix)
+    def step_into(library : Term, node : Rack::Mixture, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+      successor, hit = step_into(library, node.successor, depth, auid, winprefix)
       unless hit
         return node.original, false # automata not hit
       end
@@ -2437,25 +2800,25 @@ module ::Ww::MxRack
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::Scope, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
-      step_into(library, node.successor, depth, path, winprefix)
+    def step_into(library : Term, node : Rack::Scope, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+      step_into(library, node.successor, depth, auid, winprefix)
     end
 
     # :nodoc:
-    def step_into(library : Term, node : WindowGroup, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into(library : Term, node : WindowGroup, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
       # NOTE: Since we step *into* *node*, and never stop *at* node, it's fine to
       # append *node*'s own key to winprefix here, even though *node*'s winprefix
       # shouldn't include it yet -- only its children should.
-      step_into_parent(library, node, depth, path, winprefix.append(node.key))
+      step_into_parent(library, node, depth, auid, winprefix.append(node.key))
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::IParent, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
-      step_into_parent(library, node, depth, path, winprefix)
+    def step_into(library : Term, node : Rack::IParent, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+      step_into_parent(library, node, depth, auid, winprefix)
     end
 
     # :nodoc:
-    def step_into_parent(library : Term, node : Rack::IParent, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into_parent(library : Term, node : Rack::IParent, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
       summary = Rack.summarize(node)
       unless summary.includes?(AutomatonLeaf)
         return node.original, false # automata not hit
@@ -2465,7 +2828,7 @@ module ::Ww::MxRack
       schedule = Pf::Kit.stack_array({UInt32, Term})
 
       node.fanout.each_node_with_key do |child, key|
-        successor, sub_hit = step_into(library, child, depth, path, winprefix)
+        successor, sub_hit = step_into(library, child, depth, auid, winprefix)
         next unless sub_hit
 
         hit = true
@@ -2482,17 +2845,19 @@ module ::Ww::MxRack
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::Guard, depth : UInt32, path : AutomatonPath, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into(library : Term, node : Rack::Guard, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
       raise "TODO (pass hypergraph)"
     end
 
     def step(library : Term, world : Term, depth : UInt32) : {Term, Bool}
-      path = AutomatonPath.empty
-      turn = Term.of(:step)
+      auid = AutomatonId.empty
       winprefix = Slice(Term).empty
 
       if depth.zero?
-        return step_at(library, world, path, winprefix, turn), true # automata hit
+        turn = Term.of(:step)
+        # The implicit toplevel automaton is always focused.
+        focus = true
+        return step_at(library, world, auid, winprefix, turn, focus), true # automata hit
       end
 
       circuit = @recognizer.recognize_world(world)
@@ -2500,7 +2865,7 @@ module ::Ww::MxRack
         return world, false # automata not hit
       end
 
-      step_into(library, circuit, depth, path, winprefix)
+      step_into(library, circuit, depth, auid, winprefix)
     end
 
     # :nodoc:
@@ -2621,6 +2986,117 @@ module ::Ww::MxRack
       sink.to_unsafe_readonly_slice!
     end
 
+    private def reply(hg : Rack::Hypergraph, id : AutomatonId, addr : Rack::NodeAddr, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd, fn) : Term
+      node.original
+    end
+
+    private def reply(hg : Rack::Hypergraph, id : AutomatonId, addr : Rack::NodeAddr, node : AutomatonLeaf, fn) : Term
+      # If the automaton is inspecting something else other than the draft, do not descend
+      # into it.
+      unless node.present.same?(node.draft)
+        return node.original
+      end
+
+      id = id.append(node.key)
+
+      # Let *fn* rewrite *draft* if it wants to.
+      draft_world = fn.call(node.draft, id)
+
+      draft_circuit = @recognizer.recognize_world(draft_world)
+      if draft_circuit.is_a?(Rack::Inert)
+        return draft_world
+      end
+
+      # Proceed deeper, into nested automata in *draft circuit*. Note that with
+      # *draft circuit*, which is a Rack::Root, we're guaranteed its Root#original : Term ==
+      # AutomatonLeaf#original : Term.
+      reply(hg, id, addr, draft_circuit, fn)
+    end
+
+    private def reply(hg : Rack::Hypergraph, id : AutomatonId, addr : Rack::NodeAddr, node : Rack::Mixture, fn) : Term
+      successor = reply(hg, id, addr, node.successor, fn)
+      if successor == node.successor.original
+        return node.original
+      end
+
+      node.fold.call(successor)
+    end
+
+    private def reply(hg : Rack::Hypergraph, id : AutomatonId, addr : Rack::NodeAddr, node : Rack::Scope, fn) : Term
+      reply(hg, id, addr, node.successor, fn)
+    end
+
+    private def reply(hg : Rack::Hypergraph, id : AutomatonId, addr : Rack::NodeAddr, node : Rack::IParent, fn) : Term
+      summary = Rack.summarize(node)
+      unless summary.includes?(AutomatonLeaf)
+        return node.original
+      end
+
+      result = node.original_dict.transaction do |commit|
+        node.fanout.each_node_with_key do |child, key|
+          commit.with(key, reply(hg, id, addr, child, fn))
+        end
+      end
+      Term.of(result)
+    end
+
+    private def reply(hg : Rack::Hypergraph, id : AutomatonId, addr : Rack::NodeAddr, node : Rack::Guard, fn) : Term
+      summary = Rack.summarize(node)
+      unless summary.includes?(AutomatonLeaf)
+        return node.original
+      end
+      unless node.passable?(hg, addr)
+        return node.original
+      end
+
+      reply(hg, id, addr, node.successor, fn)
+    end
+
+    def reply(world : Term, &fn : Rack::Root, AutomatonId -> Term) : Term
+      circuit = @recognizer.recognize_world(world)
+      if circuit.is_a?(Rack::Inert)
+        return world
+      end
+
+      # There is an implicit root automaton at the toplevel. It behaves somewhat differently
+      # from `mxrack.automaton`, but it is still an automaton "at its heart".
+      world = fn.call(circuit, AutomatonId.empty)
+
+      # Recognize it again because *fn* might have changed something...
+      circuit = @recognizer.recognize_world(world)
+      if circuit.is_a?(Rack::Inert)
+        return world
+      end
+
+      # Find nested automata.
+      hg = Rack::Hypergraph.new(circuit)
+      reply(hg, AutomatonId.empty, Rack::NodeAddr.empty, circuit, fn)
+    end
+
+    def reply(world : Term, table) : Term
+      reply(world) do |root, id|
+        unless assignments = table[id]?
+          next root.original
+        end
+
+        schedule = Rack::NodeAddrRouter::Builder(Term).new
+
+        assignments.each do |addr, bucket|
+          next unless target = Rack::Hypergraph.descend?(root, addr)
+          next unless original = target.original.as_d? # ?!
+
+          result = original.transaction do |commit|
+            bucket.each do |key, value|
+              commit.with(key, value)
+            end
+          end
+          schedule[addr] = Term.of(result)
+        end
+
+        Rack.apply(root, schedule.router)
+      end
+    end
+
     def step(frameno : UInt64) : Nil
       @perf.stage("Update draft") do
         update_draft(@seed.latest)
@@ -2689,6 +3165,29 @@ module ::Ww::MxRack
         end
       end
 
+      @perf.stage("Answer visual questions") do
+        # FIXME: this is what we should be building in answer_map()!!!
+        table = {} of AutomatonId => Hash(Rack::NodeAddr, Array({Term, Term}))
+
+        @windows.each do |window|
+          session = @wm.connect(window.key)
+          next unless scene = session.scene?
+
+          answers = MxRack.answer_map(scene)
+          answers.each do |answer|
+            assignments = table.put_if_absent(answer.receiver.automaton) do
+              {} of Rack::NodeAddr => Array({Term, Term})
+            end
+            bucket = assignments.put_if_absent(answer.receiver.addr) { [] of {Term, Term} }
+            bucket << {answer.key, answer.value}
+          end
+        end
+
+        next if table.empty?
+
+        @draft.set(reply(@draft.latest, table))
+      end
+
       # TODO: This is fairly slow even in noop cases, check out why? The example
       # I tried is a single $Input, it takes 500µs-1ms per frame even when just
       # moving mouse over the window. Something's wrong... It should be
@@ -2701,7 +3200,7 @@ module ::Ww::MxRack
         next unless microfold = @microfold # Microfold codex must be initialized
 
         world = @draft.latest
-        @windows, world = MxRack.visualize(microfold, @recognizer, world)
+        @windows, world = MxRack.visualize(@visualize_cache, microfold, @recognizer, world)
         @draft.set(world)
 
         @windows.each do |window|
@@ -2725,6 +3224,7 @@ module ::Ww::MxRack
         @wm.gc
         @recognizer.sweep
         @microfold.try(&.sweep)
+        @visualize_cache.sweep
       end
 
       # Manage performance counters / display statistics.

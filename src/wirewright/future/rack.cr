@@ -364,6 +364,8 @@ module ::Ww::Rack
   # maintained manually.
   @[::Flags]
   enum NodeSignature : UInt128
+    ScopedRule
+
     SigGroup
     SigCellEmpty
     SigCellOccupied
@@ -549,7 +551,7 @@ module ::Ww::Rack
             roster = roster.add(edge)
           end
 
-          Summary.with(gnd_count: 1u32, content: signature, roster: roster)
+          Summary.with(content: signature, roster: roster)
         end
       end
     end
@@ -606,7 +608,7 @@ module ::Ww::Rack
       if summary.includes?(Rule)
         summary = summary.copy_with(
           toplevel_rule_digest: 0u64,
-          flags: summary.flags | Summary::Flags::HasScopedRule,
+          content: summary.content | NodeSignature::ScopedRule,
         )
       end
 
@@ -3374,30 +3376,21 @@ module ::Ww::Rack
   # speed up search and traversal. Summaries allow us to take all sorts
   # of shortcuts.
   defrecord Summary,
-    maxlevel : UInt32,
-    gnd_count : UInt32,
     content : NodeSignature,
-    roster : EdgeRoster,
     toplevel_rule_digest : UInt64,
-    flags : Flags,
+    roster : EdgeRoster,
+    maxlevel : UInt32,
     copying: true
 
   struct Summary
-    @[::Flags]
-    enum Flags
-      HasScopedRule
-    end
-
     alias RuleList = Slice(ScopedRule | Rule)
 
     def self.new : Summary
       new(
         maxlevel: 0u32,
-        gnd_count: 0u32,
         content: NodeSignature::None,
         roster: EdgeRoster.new,
         toplevel_rule_digest: 0u64,
-        flags: Flags::None,
       )
     end
 
@@ -3407,18 +3400,16 @@ module ::Ww::Rack
 
     def self.union(a : Summary, b : Summary) : Summary
       maxlevel = Math.max(a.maxlevel, b.maxlevel)
-      gnd_count = a.gnd_count + b.gnd_count
       content = a.content | b.content
       roster = a.roster | b.roster
-      # NOTE: In theory we could combine with an unordered operator here, but I'm
+      # NOTE: In theory we should combine with an unordered operator here, but I'm
       # afraid the result isn't going to be particularly strong. We don't use strong
       # hashes to begin with -- for now -- so using something commutative here is
       # probably going to result in an incredibly low quality hash. Even though
-      # there are very few rules -- their number isn't predicted to exceed thousands --
+      # there are very few rules -- their number isn't expected to exceed thousands --
       # we still want to have an OK hash here.
       toplevel_rule_digest = Int.mix(a.toplevel_rule_digest, b.toplevel_rule_digest)
-      flags = a.flags | b.flags
-      new(maxlevel, gnd_count, content, roster, toplevel_rule_digest, flags)
+      new(content, toplevel_rule_digest, roster, maxlevel)
     end
 
     def includes?(cls : T.class) forall T
@@ -3443,7 +3434,6 @@ module ::Ww::Rack
     roster = EdgeRoster.new # Rules don't participate in any edge
 
     Summary.with(
-      gnd_count: 1u32,
       content: signature,
       roster: roster,
       toplevel_rule_digest: node.digest,
@@ -7186,8 +7176,8 @@ module ::Ww::Rack
       # change, circuit did not change, no scoped rules in both library and circuit. So
       # we can afford to wait a bit until rule scans caused by scoped rules become
       # a slowdown.
-      next if library_summary.flags.has_scoped_rule?
-      next if circuit_summary.flags.has_scoped_rule?
+      next if library_summary.content.scoped_rule?
+      next if circuit_summary.content.scoped_rule?
 
       changed = false
     end

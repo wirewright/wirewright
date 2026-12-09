@@ -362,7 +362,11 @@ module Ww::MxRack
     alias TextAim = QualifiedTextAim | UnqualifiedTextAim
 
     defrecord UnqualifiedTextAim, description : Term
-    defrecord QualifiedTextAim, addr : D7::NodeAddr, description : Term
+    {% if flag?(:neomxrack) %}
+      defrecord QualifiedTextAim, id : NodeId, description : Term
+    {% else %}
+      defrecord QualifiedTextAim, addr : D7::NodeAddr, description : Term
+    {% end %}
 
     # :nodoc:
     def text_aims(node : Scenery::AimedNode, box : Scenery::Box, hit : Scenery::HitEmpty | Scenery::HitLeaf | Scenery::HitAreaLeaf) : Slice(TextAim)
@@ -394,15 +398,27 @@ module Ww::MxRack
 
       pass do
         next unless info = node.info
-        next unless value = info.pairs[:"?aim"]?.as_d?
-        next unless addr = D7::NodeAddr.new?(value)
+        {% if flag?(:neomxrack) %}
+          next unless value = info.pairs[:"?aim"]?
+          next unless id = NodeId.unquote?(value)
 
-        aims.map! do |aim|
-          case aim
-          in QualifiedTextAim   then aim
-          in UnqualifiedTextAim then QualifiedTextAim.new(addr, aim.description)
+          aims.map! do |aim|
+            case aim
+            in QualifiedTextAim   then aim
+            in UnqualifiedTextAim then QualifiedTextAim.new(id, aim.description)
+            end
           end
-        end
+        {% else %}
+          next unless value = info.pairs[:"?aim"]?.as_d?
+          next unless addr = D7::NodeAddr.new?(value)
+
+          aims.map! do |aim|
+            case aim
+            in QualifiedTextAim   then aim
+            in UnqualifiedTextAim then QualifiedTextAim.new(addr, aim.description)
+            end
+          end
+        {% end %}
       end
 
       aims.to_unsafe_readonly_slice!
