@@ -268,8 +268,8 @@ module Ww
     defrecord MouseRemoved, mouse_id : MouseId
     defrecord MouseMoved, window_id : WindowId, mouse_id : MouseId, x : Float32, y : Float32, dx : Float32, dy : Float32, buttons : Slice(MouseButton)
     defrecord MouseButtonUp, window_id : WindowId, mouse_id : MouseId, button : MouseButton, clicks : UInt8
-    defrecord MouseButtonDown, window_id : WindowId, mouse_id : MouseId, button : MouseButton, clicks : UInt8
-    defrecord MouseWheelScrolled, window_id : WindowId, mouse_id : MouseId, dx : Float32, dy : Float32
+    defrecord MouseButtonDown, window_id : WindowId, mouse_id : MouseId, button : MouseButton, clicks : UInt8, x : Float32, y : Float32
+    defrecord MouseWheelScrolled, window_id : WindowId, mouse_id : MouseId, dx : Float32, dy : Float32, x : Float32, y : Float32
 
     alias KeyboardEvent = KeyboardKeyEvent
     alias KeyboardKeyEvent = KeyboardKeyDown | KeyboardKeyUp
@@ -373,6 +373,8 @@ module Ww
           mouse_id: event.wheel.which,
           dx: event.wheel.x * factor,
           dy: event.wheel.y * factor,
+          x: event.wheel.mouse_x,
+          y: event.wheel.mouse_y,
         )
       when .mouse_button_up?
         MouseButtonUp.new(event.button.window_id,
@@ -385,6 +387,8 @@ module Ww
           mouse_id: event.button.which,
           button: MouseButton.new(event.button.button),
           clicks: event.button.clicks,
+          x: event.button.x,
+          y: event.button.y,
         )
       when .text_input?
         TextEntered.new(event.text.window_id, String.new(event.text.text))

@@ -17,7 +17,7 @@ module Ww::MxRack
 
   defrecord MouseMoved, mouse_id : UInt64, x : Magnitude, y : Magnitude
   defrecord MouseDragged, mouse_id : UInt64, x : Magnitude, y : Magnitude
-  defrecord MouseButtonPressed, mouse_id : UInt64, button : Term, clicks : UInt32
+  defrecord MouseButtonPressed, mouse_id : UInt64, button : Term, clicks : UInt32, x : Magnitude, y : Magnitude
   defrecord MouseButtonReleased, mouse_id : UInt64, button : Term
 
   alias KeyboardMessage = KeyPressed | KeyReleased | RunePressed | RuneReleased

@@ -5703,14 +5703,8 @@ module ::Ww::Rack
   end
 
   def apply(node : Mixture, router : NodeAddrRouter) : Term
-    result = apply(node.successor, router)
-
-    # Save on a call to the fold function.
-    if result == node.original
-      return node.original
-    end
-
-    node.fold.call(result)
+    successor = apply(node.successor, router)
+    successor == node.successor.original ? node.original : node.fold.call(successor)
   end
 
   def apply(node : Scope | Guard, router : NodeAddrRouter) : Term
@@ -5726,7 +5720,33 @@ module ::Ww::Rack
   end
 
   def apply(node : IGroup, router : NodeAddrRouter) : Term
-    router.value? || apply_parent(node, router)
+    result = apply_parent(node, router)
+
+    # If there's no parent replacement, we're fine.
+    unless rep = router.value?
+      return result
+    end
+
+    # If there's a parent replacement, we have to merge it with the replacement(s)
+    # possibly made in *result*. We use the diff algorithm for that, with max depth = 1.
+    # We prefer the parent replacement in case of conflicts/failure to diff.
+
+    p = Term.diff?(node.original, rep, depth_limit: 1u32)
+    q = Term.diff?(node.original, result, depth_limit: 1u32)
+
+    if p.nil? || q.nil?
+      return rep # Prefer parent replacement.
+    end
+
+    unless Term::Diff.compatible?(p, q)
+      return rep
+    end
+
+    mutation = Term::Diff::Mutation.new
+    p.each { |action| mutation << action }
+    q.each { |action| mutation << action }
+
+    Term.of(mutation.apply(node.original_dict))
   end
 
   private def apply_parent(node : IParent, router : NodeAddrRouter) : Term

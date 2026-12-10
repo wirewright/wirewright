@@ -11,18 +11,11 @@ require "./src/wirewright/mxrack/textoscope"
 #
 # --- MxRack ---
 #
-#   - deadline() support in main loop (min deadline of @automata)
-#   - BUG: distill() cache must invalidate on change in components!!!
-#   - BUG: tab on input doesn't work but S-Tab does ?!
-#   - BUG: inputs don't see the cursor outside of text, which means selecting before first/
-#     after last is impossible
-#   - BUG: $Scroll appears to not work (esp. in input)?
-#
 #   - automaton editor support (workspace token, workspace editing)
 #   - how to disable nodes that have an editor with the given token in them?
 #     In recognize()? As a post-edit of the tree after recognize_world()?
 #   - automaton repr
-#       - editing
+#       - editing: _
 #       - widget
 #
 # At this point, most of self-hosted MuSoma should run, except for things that
@@ -55,6 +48,10 @@ require "./src/wirewright/mxrack/textoscope"
 #   recognize() memoization, that is keeping us fast -- even smarter! We will take
 #   a hit on small circuit performance, but on very large / poorly compartmentalized
 #   circuits it's a definite advantage -- basically "forced optimal compartmentalization".
+#
+# - BUG: inputs don't see the cursor outside of text, which means selecting before first/
+#   after last is impossible
+#     this is more of an `?aim` problem and it's present in the "reigning" impl of MxRack too.
 
 module ::Ww::MxRack
   extend self
@@ -555,6 +552,16 @@ module ::Ww::MxRack
       Rack::NodeSignature::SigMousePositionAlways |
         Rack::NodeSignature::SigMousePositionDrag |
         Rack::NodeSignature::SigMousePositionNever
+    end
+
+    def self.pressed?(model : Term | Term::Dict) : Bool
+      return false unless model = model.as_d?
+
+      model.includes?(:left) ||
+        model.includes?(:right) ||
+        model.includes?(:middle) ||
+        model.includes?(:back) ||
+        model.includes?(:forward)
     end
 
     def merge_policy : Rack::MergePolicy
@@ -1206,10 +1213,18 @@ module ::Ww::MxRack
   class Automaton
     defrecord WindowEvent, key : Term, message : WindowMessage | MouseMessage | KeyboardMessage
 
-    def initialize(@signal : BlockingSignal, @recognizer : Rack::Recognizer)
+    def initialize(@id : AutomatonId, @signal : BlockingSignal, @recognizer : Rack::Recognizer)
       @ctx = Rack::Context.new(@signal)
       @pool = Rack::RulePool.new
       @queue = Deque(WindowEvent).new
+    end
+
+    def pending? : Bool
+      @queue.present? || @ctx.pending?
+    end
+
+    def deadline? : Time::Instant?
+      @ctx.deadline?
     end
 
     def enqueue(key : Term, message : WindowMessage | MouseMessage | KeyboardMessage) : Nil
@@ -1248,6 +1263,7 @@ module ::Ww::MxRack
     defrecord ReceiveContext,
       hg : Rack::Hypergraph,
       spec : WindowSpec,
+      scene : Scenery::Scene,
       node : WindowGroup,
       addr : Rack::NodeAddr,
       submit : Rack::NodeAddr, Term ->
@@ -1309,7 +1325,7 @@ module ::Ww::MxRack
         )
       end
 
-      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionAlways) do |mousearea, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionAlwaysWithMice) do |mousearea, addr|
         next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
 
         ctx.submit.call(addr,
@@ -1333,8 +1349,12 @@ module ::Ww::MxRack
         )
       end
 
-      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionDrag) do |mousearea, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionDragWithMice) do |mousearea, addr|
         next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
+        # Let the hit machinery define dl: _ and dt: _ first. Only then should we stream
+        # l: _ and t: _.
+        next unless model = mousearea.original[mouse.index]?.as_d?
+        next unless model.includes?(:dl) && model.includes?(:dt)
 
         ctx.submit.call(addr,
           Term.morph(mousearea.original,
@@ -1367,14 +1387,7 @@ module ::Ww::MxRack
 
         pass do
           next unless mouse.is_a?(Mouse::PositionDrag)
-
-          pressed = repr.includes?(:left) ||
-                    repr.includes?(:right) ||
-                    repr.includes?(:middle) ||
-                    repr.includes?(:back) ||
-                    repr.includes?(:forward)
-
-          next if pressed
+          next if Mouse.pressed?(repr)
 
           # Clear drag l, t when all mouse buttons are released.
           repr = repr.without(:l).without(:t)
@@ -1391,17 +1404,10 @@ module ::Ww::MxRack
 
         pass do
           next unless mousearea.is_a?(Mousearea::PositionDrag)
+          next if Mouse.pressed?(repr)
 
-          pressed = repr.includes?(:left) ||
-                    repr.includes?(:right) ||
-                    repr.includes?(:middle) ||
-                    repr.includes?(:back) ||
-                    repr.includes?(:forward)
-
-          next if pressed
-
-          # Clear drag l, t when all mouse buttons are released.
-          repr = repr.without(:l).without(:t)
+          # Clear drag l, t, dl, dt when all mouse buttons are released.
+          repr = repr.without(:l).without(:t).without(:dl).without(:dt)
         end
 
         ctx.submit.call(addr, Term.morph(mousearea.original, {mouse.index, repr}))
@@ -1467,10 +1473,13 @@ module ::Ww::MxRack
       end
     end
 
-    def process(windows : Slice(Window), winprefix : Slice(Term), world : Term, event : WindowEvent) : Term
+    def process(wm : WindowManager, windows : Slice(Window), winprefix : Slice(Term), world : Term, event : WindowEvent) : Term
       # Filter based on window prefix of the automaton.
       return world unless winquery = event.key.as_d?
       return world unless winquery.items.starts_with?(winprefix)
+
+      return world unless session = wm.join?(event.key)
+      return world unless window_scene = session.scene?
 
       # Find the corresponding Window object.
       window = windows.find { |candidate| candidate.key == winquery }
@@ -1503,17 +1512,14 @@ module ::Ww::MxRack
         case press.rune
         when Term.of(:key, :tab)
           inputs = Pf::Kit.stack_array({Input::Focusable, Rack::NodeAddr})
-          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Active) do |input, addr|
-            inputs << {input, addr}
-          end
-          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Inactive) do |input, addr|
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Focusable) do |input, addr|
             inputs << {input, addr}
           end
 
           next if inputs.empty?
 
           # Focus first input if none are active.
-          if inputs.none?(Input::Active)
+          if inputs.none? { |input, _| input.is_a?(Input::Active) }
             input, addr = inputs.first
             schedule[addr] = Term.morph(input.original, {:focus, :wanted})
             blacklist << addr
@@ -1543,17 +1549,14 @@ module ::Ww::MxRack
           end
         when Term.of(:key, :tab, shift: true)
           inputs = Pf::Kit.stack_array({Input::Focusable, Rack::NodeAddr})
-          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Active) do |input, addr|
-            inputs << {input, addr}
-          end
-          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Inactive) do |input, addr|
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Focusable) do |input, addr|
             inputs << {input, addr}
           end
 
           next if inputs.empty?
 
           # Focus last input if none are active.
-          if inputs.none?(Input::Active)
+          if inputs.none? { |input, _| input.is_a?(Input::Active) }
             input, addr = inputs.last
             schedule[addr] = Term.morph(input.original, {:focus, :wanted})
             blacklist << addr
@@ -1595,7 +1598,7 @@ module ::Ww::MxRack
         schedule[addr] = proposal
       end
 
-      ctx = ReceiveContext.new(hg, window.spec, window_node, window_addr, submit)
+      ctx = ReceiveContext.new(hg, window.spec, window_scene, window_node, window_addr, submit)
       receive!(ctx, event.message)
 
       Rack.apply(circuit, schedule.router)
@@ -1672,9 +1675,9 @@ module ::Ww::MxRack
     end
 
     # FIXME: Event processing & focus transfer must be done wholly & separately
-    # from step(), because step() can damage window specs from *windows*, upon
+    # from step(), because step() can damage window specs from *windows*, on
     # whose freshness process() relies!!!!
-    def step(windows : Slice(Window), winprefix : Slice(Term), library : Term, world : Term, turn : Term, focus : Bool) : Term
+    def step(wm : WindowManager, windows : Slice(Window), winprefix : Slice(Term), library : Term, world : Term, turn : Term, focus : Bool) : Term
       unless turn == Term.of(:step)
         return world
       end
@@ -1682,7 +1685,7 @@ module ::Ww::MxRack
       event = @queue.shift?
       # If we're not focused, just drop the event.
       if event && focus
-        world = process(windows, winprefix, world, event)
+        world = process(wm, windows, winprefix, world, event)
       end
 
       world = focus_transfer(world)
@@ -1859,6 +1862,73 @@ module ::Ww::MxRack
       Slice[gnd.as(Node)]
     end
 
+    struct ComponentArray
+      alias Fingerprint = UInt128
+
+      # Thes *fingerprint* of this component array used mainly for cache invalidation.
+      getter fingerprint : Fingerprint
+
+      def initialize(@components : Slice({Term, Term}))
+        buffer = uninitialized UInt8[4096]
+        digester = IO::Digest128.new(buffer.to_slice)
+
+        @components.each do |pattern, body|
+          # FIXME: Use the stronger Term.digest() in the future (when it's actually stronger!)
+          IO::ByteFormat::BigEndian.encode(Term.hashcode(pattern), digester)
+          IO::ByteFormat::BigEndian.encode(Term.hashcode(body), digester)
+        end
+
+        digester.flush
+        @fingerprint = digester.digest
+      end
+
+      def to_slice : Slice({Term, Term})
+        @components
+      end
+    end
+
+    private def components!(sink, hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node) : Nil
+      if node.is_a?(Rack::Rule)
+        Term.matchpi?(node.original, %{[rule pattern_ template_]}) do
+          # FIXME: We already have compiled M1 pattern and template in *node*, WTF?
+          sink << {pattern, template}
+        end
+        return
+      end
+
+      case node
+      in Rack::IInert, Rack::IGnd, Rack::IAutonomy, Rack::Scope, Rack::ICircuit
+      in Rack::Mixture
+        components!(sink, hg, addr, node.successor)
+      in Rack::IGroup
+        summary = Rack.summarize(node)
+        return unless summary.includes?(Rack::Rule)
+
+        node.fanout.each_node_with_key do |child, key|
+          components!(sink, hg, addr.append(key), child)
+        end
+      in Rack::Guard
+        summary = Rack.summarize(node)
+        return unless summary.includes?(Rack::Rule)
+        return unless node.passable?(hg, addr)
+
+        components!(sink, hg, addr, node.successor)
+      end
+    end
+
+    # Scans *circuit* for visual components.
+    def components(circuit : Rack::ICircuit) : ComponentArray
+      sink = Pf::Kit.stack_array({Term, Term}, 32)
+
+      hg = Rack::Hypergraph.new(circuit)
+      addr = Rack::NodeAddr.empty
+      circuit.fanout.each do |node|
+        components!(sink, hg, addr, node)
+      end
+
+      ComponentArray.new(sink.to_unsafe_readonly_slice!)
+    end
+
     # Returns `true` if *node* is a *visual* node, that is, a node that must be
     # retained for visualization purposes.
     #
@@ -1994,12 +2064,9 @@ module ::Ww::MxRack
       visual?(microfold, dict)
     end
 
-    defrecord Context,
-      cache : DependentCache(Term, Slice(Node)),
-      microfold : Microfold::Codex,
-      components : Slice({Term, Term})
+    alias DistillCache = DependentCache({ComponentArray::Fingerprint, Term}, Slice(Node))
 
-    private def distill(ctx : Context, node : Term) : Leaf | Gnd
+    private def distill(node : Term) : Leaf | Gnd
       unless dict = node.as_d?
         return Leaf.new(node, Slice(Question).empty)
       end
@@ -2008,40 +2075,42 @@ module ::Ww::MxRack
       pairs.empty? ? Leaf.new(node, questions) : Gnd.new(dict, questions, pairs)
     end
 
+    defrecord DistillContext, cache : DistillCache, microfold : Microfold::Codex
+
     # Handles visual inert nodes such as `(p "Hello World")`.
-    def distill(ctx : Context, node : Rack::IInert | Rack::IAutonomy) : Slice(Node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : Rack::IInert | Rack::IAutonomy) : Slice(Node)
       unless visual?(ctx.microfold, node.original)
         return Slice(Node).empty
       end
 
-      Slice(Node).of(distill(ctx, node.original))
+      Slice(Node).of(distill(node.original))
     end
 
     # Handles the `mxrack.site` ground node.
-    def distill(ctx : Context, node : MxRack::Site) : Slice(Node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::Site) : Slice(Node)
       Slice[Site.new.as(Node)]
     end
 
     # Handles the `mxrack.mousearea` ground node.
-    def distill(ctx : Context, node : MxRack::Mousearea) : Slice(Node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::Mousearea) : Slice(Node)
       Slice[Mousearea.new(node.opacity).as(Node)]
     end
 
-    private def distill!(ctx : Context, node : MxRack::Visual) : Slice(Node)
-      template = Alloy.compile(Alloy.recognize(node.templateQ, ctx.components))
+    private def distill!(ctx : DistillContext, components : ComponentArray, node : MxRack::Visual) : Slice(Node)
+      template = Alloy.compile(Alloy.recognize(node.templateQ, components.to_slice))
       visual = Visual.new(template)
       Slice[visual.as(Node)]
     end
 
     # Handles the `mxrack.visual` ground node.
-    def distill(ctx : Context, node : MxRack::Visual) : Slice(Node)
-      ctx.cache.put_if_absent(node.original) do
-        distill!(ctx, node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::Visual) : Slice(Node)
+      ctx.cache.put_if_absent({components.fingerprint, node.original}) do
+        distill!(ctx, components, node)
       end
     end
 
     # Handles the `mxrack.p` ground node.
-    def distill(ctx : Context, node : MxRack::VisualPrint) : Slice(Node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::VisualPrint) : Slice(Node)
       node.offspring # We cache Node offspring of (p @x) and similar in recognize!().
     end
 
@@ -2050,16 +2119,17 @@ module ::Ww::MxRack
     # NOTE: We can't cache AutomatonLeaf because its #original is the same as the #original
     # of its #draft. Now, *node* is an AutomatonLeaf and #draft is a Root. So we'd have an
     # unfortunate key collision in the cache.
-    def distill(ctx : Context, node : MxRack::AutomatonLeaf) : Slice(Node)
-      # Nested automata shouldn't be aware of the parent's components.
-      components = Slice({Term, Term}).empty
-      subctx = Context.new(ctx.cache, ctx.microfold, components)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::AutomatonLeaf) : Slice(Node)
+      subctx = DistillContext.new(ctx.cache, ctx.microfold)
+      # Nested automata shouldn't be aware of the parent's components. They should only
+      # be aware of their own.
+      components = components(node.present)
 
       # distill() descends into #present rather than #draft. #present is most often
       # #draft, but sometimes it is a historical snapshot of draft -- or something
       # else entirely, for that matter . . .
       children = Pf::Kit.stack_array(Node)
-      distill(ctx, node.present).each do |distilled_child|
+      distill(ctx, components, node.present).each do |distilled_child|
         children << AutomatonIdStep.wrap(AutomatonId[node.key], distilled_child)
       end
 
@@ -2068,23 +2138,23 @@ module ::Ww::MxRack
     end
 
     # Handles visual ground nodes.
-    def distill(ctx : Context, node : Rack::IGnd) : Slice(Node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : Rack::IGnd) : Slice(Node)
       unless visual?(ctx.microfold, node.original)
         return Slice(Node).empty
       end
 
-      Slice(Node).of(distill(ctx, node.original))
+      Slice(Node).of(distill(node.original))
     end
 
     # Handles mixture and scope nodes.
-    def distill(ctx : Context, node : Rack::Mixture | Rack::Scope) : Slice(Node)
-      distill(ctx, node.successor)
+    def distill(ctx : DistillContext, components : ComponentArray, node : Rack::Mixture | Rack::Scope) : Slice(Node)
+      distill(ctx, components, node.successor)
     end
 
-    private def distill!(ctx : Context, node : MxRack::Ensemble) : Slice(Node)
+    private def distill!(ctx : DistillContext, components : ComponentArray, node : MxRack::Ensemble) : Slice(Node)
       children = Pf::Kit.stack_array(Node)
       node.fanout.each_node_with_key do |child, key|
-        distill(ctx, child).each do |distilled_child|
+        distill(ctx, components, child).each do |distilled_child|
           children << AddrStep.wrap(Rack::NodeAddr[key], distilled_child)
         end
       end
@@ -2094,16 +2164,16 @@ module ::Ww::MxRack
     end
 
     # Handles the `mxrack.ensemble` group node.
-    def distill(ctx : Context, node : MxRack::Ensemble) : Slice(Node)
-      ctx.cache.put_if_absent(node.original) do
-        distill!(ctx, node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::Ensemble) : Slice(Node)
+      ctx.cache.put_if_absent({components.fingerprint, node.original}) do
+        distill!(ctx, components, node)
       end
     end
 
-    private def distill!(ctx : Context, node : MxRack::WindowGroup) : Slice(Node)
+    private def distill!(ctx : DistillContext, components : ComponentArray, node : MxRack::WindowGroup) : Slice(Node)
       children = Pf::Kit.stack_array(Node)
       node.fanout.each_node_with_key do |child, key|
-        distill(ctx, child).each do |distilled_child|
+        distill(ctx, components, child).each do |distilled_child|
           children << AddrStep.wrap(Rack::NodeAddr[key], distilled_child)
         end
       end
@@ -2114,16 +2184,16 @@ module ::Ww::MxRack
     end
 
     # Handles the `mxrack.window` group node.
-    def distill(ctx : Context, node : MxRack::WindowGroup) : Slice(Node)
-      ctx.cache.put_if_absent(node.original) do
-        distill!(ctx, node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : MxRack::WindowGroup) : Slice(Node)
+      ctx.cache.put_if_absent({components.fingerprint, node.original}) do
+        distill!(ctx, components, node)
       end
     end
 
-    private def distill!(ctx : Context, node : Rack::IParent) : Slice(Node)
+    private def distill!(ctx : DistillContext, components : ComponentArray, node : Rack::IParent) : Slice(Node)
       children = Pf::Kit.stack_array(Node)
       node.fanout.each_node_with_key do |child, key|
-        distill(ctx, child).each do |distilled_child|
+        distill(ctx, components, child).each do |distilled_child|
           children << AddrStep.wrap(Rack::NodeAddr[key], distilled_child)
         end
       end
@@ -2138,16 +2208,16 @@ module ::Ww::MxRack
     end
 
     # Handles group and circuit nodes.
-    def distill(ctx : Context, node : Rack::IParent) : Slice(Node)
-      ctx.cache.put_if_absent(node.original) do
-        distill!(ctx, node)
+    def distill(ctx : DistillContext, components : ComponentArray, node : Rack::IParent) : Slice(Node)
+      ctx.cache.put_if_absent({components.fingerprint, node.original}) do
+        distill!(ctx, components, node)
       end
     end
 
     # Handles `rack.guard` nodes. Guards can affect visuals (visuals shouldn't permeate
     # an impassable guard) so we have to keep track of them.
-    def distill(ctx : Context, node : Rack::Guard) : Slice(Node)
-      distill(ctx, node.successor).to_readonly_slice do |distilled_successor|
+    def distill(ctx : DistillContext, components : ComponentArray, node : Rack::Guard) : Slice(Node)
+      distill(ctx, components, node.successor).to_readonly_slice do |distilled_successor|
         Guard.new(node, distilled_successor).as(Node)
       end
     end
@@ -2545,7 +2615,7 @@ module ::Ww::MxRack
   end
 
   defrecord ReflectContext,
-    cache : DependentCache(Term, Slice(Visualize::Node)),
+    cache : Visualize::DistillCache,
     microfold : Microfold::Codex,
     hg : Rack::Hypergraph
 
@@ -2615,7 +2685,7 @@ module ::Ww::MxRack
     reflect(ctx, id, node.successor)
   end
 
-  def visualize(cache : DependentCache(Term, Slice(Visualize::Node)), microfold : Microfold::Codex, recognizer : Rack::Recognizer, world : Term) : {Slice(Window), Term}
+  def visualize(cache : Visualize::DistillCache, microfold : Microfold::Codex, recognizer : Rack::Recognizer, world : Term) : {Slice(Window), Term}
     circuit = recognizer.recognize_world(world)
     if circuit.is_a?(Rack::Inert) # E.g. *world* is `42`.
       return Slice(Window).empty, world
@@ -2839,53 +2909,11 @@ module ::Ww::MxRack
     answers(scene.root.node, box, scene.vbox)
   end
 
-  private def components!(sink, hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node) : Nil
-    if node.is_a?(Rack::Rule)
-      Term.matchpi?(node.original, %{[rule pattern_ template_]}) do
-        # FIXME: We already have compiled M1 pattern and template in *node*, WTF?
-        sink << {pattern, template}
-      end
-      return
-    end
+  def windows(cache : Visualize::DistillCache, microfold : Microfold::Codex, id : NodeId, circuit : Rack::ICircuit) : Slice(Window)
+    components = Visualize.components(circuit)
 
-    case node
-    in Rack::IInert, Rack::IGnd, Rack::IAutonomy, Rack::Scope, Rack::ICircuit
-    in Rack::Mixture
-      components!(sink, hg, addr, node.successor)
-    in Rack::IGroup
-      summary = Rack.summarize(node)
-      return unless summary.includes?(Rack::Rule)
-
-      node.fanout.each_node_with_key do |child, key|
-        components!(sink, hg, addr.append(key), child)
-      end
-    in Rack::Guard
-      summary = Rack.summarize(node)
-      return unless summary.includes?(Rack::Rule)
-      return unless node.passable?(hg, addr)
-
-      components!(sink, hg, addr, node.successor)
-    end
-  end
-
-  # Scans *circuit* for visual components.
-  def components(circuit : Rack::ICircuit) : Slice({Term, Term})
-    sink = Pf::Kit.stack_array({Term, Term}, 32)
-
-    hg = Rack::Hypergraph.new(circuit)
-    addr = Rack::NodeAddr.empty
-    circuit.fanout.each do |node|
-      components!(sink, hg, addr, node)
-    end
-
-    sink.to_unsafe_readonly_slice!
-  end
-
-  def windows(cache : DependentCache(Term, Slice(Visualize::Node)), microfold : Microfold::Codex, id : NodeId, circuit : Rack::ICircuit) : Slice(Window)
-    components = components(circuit)
-
-    ctx = Visualize::Context.new(cache, microfold, components)
-    distilled_roots = Visualize.distill(ctx, circuit).map do |root|
+    ctx = Visualize::DistillContext.new(cache, microfold)
+    distilled_roots = Visualize.distill(ctx, components, circuit).map do |root|
       Visualize::AutomatonIdStep.wrap(id.automaton, Visualize::AddrStep.wrap(id.addr, root))
     end
 
@@ -2935,7 +2963,7 @@ module ::Ww::MxRack
       @automata = {} of AutomatonId => Automaton
       @mixin_digests = Slice(Term::Str).empty # FIXME: Term::Digest
       @windows = Slice(Window).empty
-      @visualize_cache = DependentCache(Term, Slice(Visualize::Node)).new
+      @distill_cache = Visualize::DistillCache.new
     end
 
     private def update_draft(seed_report : LiveDocument::Reused) : Nil
@@ -2969,8 +2997,8 @@ module ::Ww::MxRack
     # TODO: Automaton GC (teardown automaton & delete from @automata when it disappears from the circuit)
 
     def step_at(library : Term, auid : AutomatonId, winprefix : Slice(Term), world : Term, turn : Term, focus : Bool) : Term
-      automaton = @automata.put_if_absent(auid) { Automaton.new(@signal, @recognizer) }
-      automaton.step(@windows, winprefix, library, world, turn, focus)
+      automaton = @automata.put_if_absent(auid) { Automaton.new(auid, @signal, @recognizer) }
+      automaton.step(@wm, @windows, winprefix, library, world, turn, focus)
     end
 
     {% if flag?(:docs) %}
@@ -3354,35 +3382,56 @@ module ::Ww::MxRack
       each_mousearea(hg, addr, circuit, fn)
     end
 
-    def reply(world : Term, table, membership) : Term
+    def reply(world : Term, table, hits : Slice(MouseHit), captured) : Term
       reply(world) do |root, automaton_id|
         schedule = Rack::NodeAddrRouter::Builder(Term).new
 
-        # Sync mouseareas with mousearea *membership* info.
-        if membership
-          each_mousearea(root) do |mousearea, addr|
-            members = membership[NodeId.new(automaton_id, addr)]?
+        # Sync mouseareas with hit info.
+        each_mousearea(root) do |mousearea, addr|
+          id = NodeId.new(automaton_id, addr)
 
-            node = mousearea.original.as_d
-
-            mousearea.mice.reverse_each do |mouse|
-              next if members && mouse.id.in?(members)
-
-              # (mousearea ... ⏏(mouse 0)⏏ ...) -> (mousearea ... ⏏ ...)
-              node = node.replace(mouse.index...mouse.index + 1, Term.rep)
-            end
-
-            if members
-              members.each do |member|
-                next if mousearea.mice.any? { |mouse| mouse.id == member }
-
-                # (mousearea ... ⏏) -> (mousearea ... ⏏(mouse 0)⏏)
-                node = node.append({:mouse, member})
-              end
-            end
-
-            schedule[addr] = Term.of(node)
+          members = Pf::Kit.stack_array(MouseHit, 4)
+          hits.each do |hit|
+            next unless hit.mousearea.id == id
+            members << hit
           end
+
+          node = mousearea.original.as_d
+
+          mousearea.mice.reverse_each do |mouse|
+            next if members.any? { |member| member.mouse_id == mouse.id }
+            next if mouse.id.in?(captured)
+
+            # (mousearea ... ⏏(mouse 0)⏏ ...) -> (mousearea ... ⏏ ...)
+            node = node.replace(mouse.index...mouse.index + 1, Term.rep)
+          end
+
+          members.each do |member|
+            next if mousearea.mice.any? { |mouse| mouse.id == member.mouse_id }
+
+            # (mousearea ... ⏏) -> (mousearea ... ⏏(mouse 0)⏏)
+            #
+            # We append so as to not mess up the indices.
+            node = node.append({:mouse, member.mouse_id})
+          end
+
+          if mousearea.is_a?(Mousearea::PositionDragWithMice)
+            mousearea.mice.each do |mouse|
+              next unless member = members.find { |member| member.mouse_id == mouse.id }
+              next unless model = node[mouse.index]?.as_d?
+              next if model.includes?(:dl) && model.includes?(:dt)
+              next unless Mouse.pressed?(model)
+
+              point = member.mousearea.point
+
+              node = Term.morph(node,
+                {mouse.index, :dl, point.x},
+                {mouse.index, :dt, point.y},
+              )
+            end
+          end
+
+          schedule[addr] = Term.of(node)
         end
 
         # Apply assignments.
@@ -3403,6 +3452,8 @@ module ::Ww::MxRack
         Rack.apply(root, schedule.router)
       end
     end
+
+    defrecord MouseHit, mouse_id : UInt64, mousearea : Mousearea::Hit
 
     def step(frameno : UInt64) : Nil
       @perf.stage("Update draft") do
@@ -3456,7 +3507,7 @@ module ::Ww::MxRack
 
         @perf.stage("Visualize") do
           world = @draft.latest
-          @windows, world = MxRack.visualize(@visualize_cache, microfold, @recognizer, world)
+          @windows, world = MxRack.visualize(@distill_cache, microfold, @recognizer, world)
           @draft.set(world)
         end
 
@@ -3469,7 +3520,8 @@ module ::Ww::MxRack
 
         # FIXME: this is what we should be building in answer_map()!!!
         table = {} of AutomatonId => Hash(Rack::NodeAddr, Array({Term, Term}))
-        membership = nil
+        hits = Pf::Kit.stack_array(MouseHit)
+        captured = Set(UInt64).new
 
         @perf.stage("Gather answers and hits") do
           @windows.each do |window|
@@ -3506,22 +3558,19 @@ module ::Ww::MxRack
                 bucket << {Term.of(:"?aim"), text_aim.description}
               end
 
-              next if session.mouse_pressed?(mouse_id)
+              if session.mouse_pressed?(mouse_id)
+                captured << mouse_id
+              end
 
-              membership ||= {} of NodeId => Set(UInt64)
-              mouseareas = Mousearea.hits(hit_tree)
-              mouseareas.each do |mousearea|
-                bucket = membership.put_if_absent(mousearea.id) { Set(UInt64).new }
-                bucket << mouse_id
+              Mousearea.hits(hit_tree).each do |hit|
+                hits << MouseHit.new(mouse_id, hit)
               end
             end
           end
         end
 
         @perf.stage("Broadcast answers") do
-          next if table.empty?
-
-          @draft.set(reply(@draft.latest, table, membership))
+          @draft.set(reply(@draft.latest, table, hits.to_unsafe_readonly_slice!, captured))
         end
       end
 
@@ -3570,7 +3619,7 @@ module ::Ww::MxRack
         @wm.gc
         @recognizer.sweep
         @microfold.try(&.sweep)
-        @visualize_cache.sweep
+        @distill_cache.sweep
       end
 
       # Manage performance counters / display statistics.
@@ -3582,6 +3631,21 @@ module ::Ww::MxRack
 
         @perf.next("Frame #{frameno + 1}")
       end
+    end
+
+    def pending? : Bool
+      @wm.has_windows? || @automata.any? { |_, automaton| automaton.pending? }
+    end
+
+    def deadline? : Time::Instant?
+      nearest = nil
+
+      @automata.each do |_, automaton|
+        next unless deadline = automaton.deadline?
+        nearest = nearest ? Math.min(nearest, deadline) : deadline
+      end
+
+      nearest
     end
 
     def run : Nil
@@ -3598,18 +3662,23 @@ module ::Ww::MxRack
         next unless @eventq.empty?
         # No pending events. NOTE: This doesn't appear to be racey. Is it?
 
-        # NOTE: Do not break out on version=0, which is the initial draft. We want to
-        # wait until the seed loads, and only become quiescent on the seed. Not on
-        # the initial draft!!
-        break if @wm.empty? && !version1.zero? #  && !pending?(circuit, circuits)
-        # Some windows or pending work.
+        if deadline = deadline?
+          now = Time.instant
+          epoch = @signal.wait_until(epoch, timeout: deadline - now)
+          next
+        end
 
-        # Wait.
-        # if deadline = deadline?(circuit, circuits)
-        #   epoch = @signal.wait_until(epoch, timeout: deadline - Time.instant)
-        # else
-        epoch = @signal.wait(epoch)
-        # end
+        # No deadlined wait so let's do an indefinite wait.
+        #
+        # NOTE: Do not break out on version=0, which is the initial draft (different from
+        # the seed!). We want to wait until the seed loads, and only become quiescent
+        # on the seed -- not on the initial draft!!
+        if pending? || version1.zero?
+          epoch = @signal.wait(epoch)
+          next
+        end
+
+        break
       end
     end
   end

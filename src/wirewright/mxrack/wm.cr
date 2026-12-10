@@ -749,6 +749,10 @@ module Ww::MxRack
       @sessions.empty?
     end
 
+    def has_windows? : Bool
+      @sessions.present?
+    end
+
     # Relays *event* to all active window sessions (`WindowSession#accept`).
     def broadcast(event : Event) : Nil
       @sessions.each { |_, session| session.accept(event) }

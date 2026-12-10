@@ -471,7 +471,7 @@ module Ww::MxRack
 
     private def handle(window_id : UInt64, handle : WindowHandle, event : SDL::MouseButtonDown) : Nil
       button = mouse_button(event.button)
-      @eventq << WindowReceived.new(window_id, MouseButtonPressed.new(event.mouse_id, button, event.clicks.to_u32))
+      @eventq << WindowReceived.new(window_id, MouseButtonPressed.new(event.mouse_id, button, event.clicks.to_u32, event.x, event.y))
     end
 
     private def handle(window_id : UInt64, handle : WindowHandle, event : SDL::MouseWheelScrolled) : Nil
@@ -481,18 +481,18 @@ module Ww::MxRack
       #
       # > The amount scrolled vertically, positive away from the user and negative toward the user.
       if event.dy < 0
-        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-dn"), (-event.dy).to_u32)
+        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-dn"), (-event.dy).to_u32, event.x, event.y)
       elsif event.dy > 0
-        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-up"), event.dy.to_u32)
+        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-up"), event.dy.to_u32, event.x, event.y)
       end
 
       # https://wiki.libsdl.org/SDL3/SDL_MouseWheelEvent
       #
       # > The amount scrolled horizontally, positive to the right and negative to the left.
       if event.dx < 0
-        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-left"), (-event.dx).to_u32)
+        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-left"), (-event.dx).to_u32, event.x, event.y)
       elsif event.dx > 0
-        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-right"), event.dx.to_u32)
+        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-right"), event.dx.to_u32, event.x, event.y)
       end
 
       pressed.each do |message|
