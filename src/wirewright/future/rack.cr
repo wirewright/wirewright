@@ -419,7 +419,7 @@ module ::Ww::Rack
     SigSlotOccupied
     SigTemplateLeaf
 
-    # Unfortunately, Crystal doesn't allow us to extend flags enums separately,
+    # Unfortunately, Crystal doesn't allow us to extend Flags enums from MxRack,
     # so we have to use this...
     {% if flag?(:neomxrack) %}
       SigSite
@@ -427,13 +427,26 @@ module ::Ww::Rack
       SigThemeMixin
       SigWidget
       SigArgvLeaf
+
       SigMousePositionNever
       SigMousePositionDrag
       SigMousePositionAlways
-      SigInputPassive
-      SigInputListener
-      SigMouseareaPositionActive
-      SigMouseareaPositionInactive
+
+      SigMouseareaPositionNeverWithoutMice
+      SigMouseareaPositionDragWithoutMice
+      SigMouseareaPositionAlwaysWithoutMice
+
+      SigMouseareaPositionNeverWithMice
+      SigMouseareaPositionDragWithMice
+      SigMouseareaPositionAlwaysWithMice
+
+      SigInputInactive
+      SigInputActive
+      SigInputWanted
+      SigInputAlwaysActive
+      SigInputAlwaysInactive
+      SigInputSeized
+
       SigWindowGroup
       SigAutomatonLeaf
       SigVisual

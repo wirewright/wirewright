@@ -620,7 +620,7 @@ highlight-high: "#524f67"
              <> {thumb-dl⫽t: ^(clamp thumb-dl⫽t 0 ..= (- view-w⫽h thumb-w⫽h))}
 
            ;; Maintain thumb visibility.
-           {¦ x⫽y-visible_ ±thumb-w⫽h ±view-w⫽h}
+           {¦ x⫽y-visible_ thumb-w⫽h: (%number _ > 0) ±view-w⫽h}
              <> {x⫽y-visible: ^(> (abs (- thumb-w⫽h view-w⫽h)) 1)}∥)))
 
 

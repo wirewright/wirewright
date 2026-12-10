@@ -11,17 +11,13 @@ require "./src/wirewright/mxrack/textoscope"
 #
 # --- MxRack ---
 #
-#   - we should remove Input::Focus in favor of Input subclasses with custom node signatures.
-#     E.g. SigInputActive, SigInputInactive, etc.
-#   - handle guards everywhere properly instead of raising!
-#   - handle hit test (mousearea)
-#       Make sure hit tests don't go through automata while present is active,
-#       they must go into draft!
+#   - deadline() support in main loop (min deadline of @automata)
+#   - BUG: distill() cache must invalidate on change in components!!!
+#   - BUG: tab on input doesn't work but S-Tab does ?!
+#   - BUG: inputs don't see the cursor outside of text, which means selecting before first/
+#     after last is impossible
+#   - BUG: $Scroll appears to not work (esp. in input)?
 #
-#  At this point, all of $Input must work!!!
-#
-#   - reset mouse l: _, t: _ after drag on mouse drag
-#       (when all mouse buttons are released? maybe let sdlloop tell us MouseDragEnded?)
 #   - automaton editor support (workspace token, workspace editing)
 #   - how to disable nodes that have an editor with the given token in them?
 #     In recognize()? As a post-edit of the tree after recognize_world()?
@@ -431,16 +427,16 @@ module ::Ww::MxRack
 
     # Calls *fn* with each *window*-owned node of type `T` and its address (i.e.,
     # doesn't descend into subwindows).
-    def self.each_own(hg : Rack::Hypergraph, addr : Rack::NodeAddr, window : WindowGroup, cls : T.class, &fn : T, Rack::NodeAddr ->) : Nil forall T
+    def self.each_subordinate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, window : WindowGroup, cls : T.class, &fn : T, Rack::NodeAddr ->) : Nil forall T
       summary = Rack.summarize(window)
       return unless summary.includes?(T)
 
       window.fanout.each_node_with_key do |child, key|
-        each_own_rec(hg, addr.append(key), child, fn)
+        each_subordinate_rec(hg, addr.append(key), child, fn)
       end
     end
 
-    private def self.each_own_rec(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node, fn : T, Rack::NodeAddr ->) : Nil forall T
+    private def self.each_subordinate_rec(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node, fn : T, Rack::NodeAddr ->) : Nil forall T
       if node.is_a?(T)
         fn.call(node, addr)
         return
@@ -452,20 +448,20 @@ module ::Ww::MxRack
       case node
       in Rack::IInert, Rack::IAutonomy, Rack::IGnd
       in Rack::Mixture, Rack::Scope
-        each_own_rec(hg, addr, node.successor, fn)
+        each_subordinate_rec(hg, addr, node.successor, fn)
       in Rack::IParent
         summary = Rack.summarize(node)
         return unless summary.includes?(T)
 
         node.fanout.each_node_with_key do |child, key|
-          each_own_rec(hg, addr.append(key), child, fn)
+          each_subordinate_rec(hg, addr.append(key), child, fn)
         end
       in Rack::Guard
         summary = Rack.summarize(node)
         return unless summary.includes?(T)
         return unless node.passable?(hg, addr)
 
-        each_own_rec(hg, addr, node.successor, fn)
+        each_subordinate_rec(hg, addr, node.successor, fn)
       end
     end
 
@@ -600,14 +596,19 @@ module ::Ww::MxRack
 
     getter original : Term
     getter keys : Slice(Key)
-    getter focus : Focus
+    # getter focus : Focus
     getter? runic : Bool
 
-    def initialize(@original, @keys, @focus, @runic)
+    def initialize(@original, @keys, @runic)
     end
 
     def self.signature : Rack::NodeSignature
-      Rack::NodeSignature::SigInputPassive | Rack::NodeSignature::SigInputListener
+      Rack::NodeSignature::SigInputInactive |
+        Rack::NodeSignature::SigInputActive |
+        Rack::NodeSignature::SigInputWanted |
+        Rack::NodeSignature::SigInputAlwaysActive |
+        Rack::NodeSignature::SigInputAlwaysInactive |
+        Rack::NodeSignature::SigInputSeized
     end
 
     def merge_policy : Rack::MergePolicy
@@ -619,111 +620,95 @@ module ::Ww::MxRack
 
     defrecord Key, index : UInt32, repr : Term
 
-    # |@ mxrack.input.focus
-    #
-    # |@summary
-    # The possible values for the `focus: _` pair, which controls whether and how
-    # an `mxrack.input` node receives keys and runes.
-    enum Focus
-      # |@ mxrack.[input focus]
-      #
-      # |@pattern
-      # false
-      #
-      # |@block
-      # The input is not linked to the keyboard, can be a recipient of focus, can be
-      # a donor of focus.
-      Inactive
-
-      # |@ mxrack.[input focus]
-      #
-      # |@pattern
-      # true
-      #
-      # |@block
-      # The input is linked to the keyboard, can be a recipient of focus, can be
-      # a donor of focus.
-      Active
-
-      # |@ mxrack.[input focus]
-      #
-      # |@pattern
-      # wanted
-      #
-      # |@block
-      # The input is not linked to the keyboard. It is politely asking all focused
-      # inputs to donate their focus to itself.
-      Wanted
-
-      # |@ mxrack.[input focus]
-      #
-      # |@pattern
-      # always
-      #
-      # |@block
-      # The input is linked to the keyboard. It cannot be a recipient or donor
-      # of focus. Even if another input seizes focus, this input will continue
-      # receiving keys.
-      AlwaysActive
-
-      # |@ mxrack.[input focus]
-      #
-      # |@pattern
-      # disabled
-      #
-      # |@block
-      # The input is not linked to the keyboard. It cannot be a recipient or donor
-      # of focus.
-      AlwaysInactive
-
-      # |@ mxrack.[input focus]
-      #
-      # |@pattern
-      # seized
-      #
-      # |@block
-      # The input is linked to the keyboard. It cannot be a recipient or donor
-      # of focus. It will refuse all `wanted` requests and will blur all focused
-      # (`focus: true`) inputs while active. `focus: seized` does not affect
-      # `focus: always` inputs.
-      Seized
-
-      def should_receive_keys? : Bool
-        active? || always_active? || seized?
-      end
-    end
-
-    # Returns the `Focus` that *term* stands for, if any.
-    def self.focus?(term : Term) : Focus?
-      case term
-      when Term.of(false)     then Focus::Inactive
-      when Term.of(true)      then Focus::Active
-      when Term.of(:wanted)   then Focus::Wanted
-      when Term.of(:always)   then Focus::AlwaysActive
-      when Term.of(:disabled) then Focus::AlwaysInactive
-      when Term.of(:seized)   then Focus::Seized
-      end
-    end
-
-    # Representation of passive input nodes, for example `(input)` or
-    # `(keyboard focus: wanted)`.
-    class Passive < Input
+    module Focusable
       def self.signature : Rack::NodeSignature
-        Rack::NodeSignature::SigInputPassive
+        # NOTE: Must be in sync with includer signatures!
+        Rack::NodeSignature::SigInputInactive |
+          Rack::NodeSignature::SigInputActive
       end
     end
 
-    # Representation of active input nodes, for example `(input focus: true)` or
-    # `(keyboard focus: always)`.
-    class Listener < Input
+    module KeyReceiver
       def self.signature : Rack::NodeSignature
-        Rack::NodeSignature::SigInputListener
+        # NOTE: Must be in sync with includer signatures!
+        Rack::NodeSignature::SigInputActive |
+          Rack::NodeSignature::SigInputAlwaysActive |
+          Rack::NodeSignature::SigInputSeized
+      end
+    end
+
+    class Inactive < Input
+      include Focusable
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputInactive
+      end
+    end
+
+    class Active < Input
+      include Focusable
+      include KeyReceiver
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputActive
+      end
+    end
+
+    class Wanted < Input
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputWanted
+      end
+    end
+
+    class AlwaysActive < Input
+      include KeyReceiver
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputAlwaysActive
+      end
+    end
+
+    class AlwaysInactive < Input
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputAlwaysInactive
+      end
+    end
+
+    class Seized < Input
+      include KeyReceiver
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigInputSeized
       end
     end
   end
 
-  module Mousearea
+  abstract class Mousearea
     include Rack::IGnd
+
+    defrecord Mouse, index : UInt32, id : UInt64
+
+    enum Opacity
+      Transparent
+      Fallthrough
+      Opaque
+
+      def self.quote(opacity : Opacity) : Term
+        case opacity
+        in .transparent? then Term.of(:transparent)
+        in .fallthrough? then Term.of(:fallthrough)
+        in .opaque?      then Term.of(:opaque)
+        end
+      end
+
+      def self.unquote?(term : Term) : Opacity?
+        case term
+        when Term.of(:transparent) then Opacity::Transparent
+        when Term.of(:fallthrough) then Opacity::Fallthrough
+        when Term.of(:opaque)      then Opacity::Opaque
+        end
+      end
+    end
 
     getter original : Term
     getter mice : Slice(Mouse)
@@ -733,8 +718,83 @@ module ::Ww::MxRack
     end
 
     def self.signature : Rack::NodeSignature
-      Rack::NodeSignature::SigMouseareaPositionInactive |
-        Rack::NodeSignature::SigMouseareaPositionActive
+      PositionNever.signature | PositionDrag.signature | PositionAlways.signature
+    end
+
+    defrecord Hit,
+      id : NodeId,
+      opacity : Mousearea::Opacity,
+      point : Scenery::Point
+
+    enum HitOpacity
+      Transparent
+      Opaque
+    end
+
+    private def self.hits3(node : Scenery::HitEmpty) : {Slice(Hit), Slice(Hit), HitOpacity}
+      {Slice(Hit).empty, Slice(Hit).empty, HitOpacity::Transparent}
+    end
+
+    private def self.hits3(node : Scenery::HitTextLeaf | Scenery::HitLeaf) : {Slice(Hit), Slice(Hit), HitOpacity}
+      {Slice(Hit).empty, Slice(Hit).empty, HitOpacity::Opaque}
+    end
+
+    private def self.hits3(node : Scenery::HitAreaLeaf) : {Slice(Hit), Slice(Hit), HitOpacity}
+      pass do
+        next unless info = node.payload.as_itemsonly_d?
+        next unless info.itemsize == 2
+
+        idQ, opacityQ = info
+        next unless id = NodeId.unquote?(idQ)
+        next unless opacity = Mousearea::Opacity.unquote?(opacityQ)
+
+        hit = Hit.new(id, opacity, node.part.tl)
+
+        case opacity
+        in .transparent?
+          return Slice[hit], Slice(Hit).empty, HitOpacity::Transparent
+        in .fallthrough?
+          return Slice(Hit).empty, Slice[hit], HitOpacity::Transparent
+        in .opaque?
+          return Slice[hit], Slice(Hit).empty, HitOpacity::Opaque
+        end
+      end
+
+      {Slice(Hit).empty, Slice(Hit).empty, HitOpacity::Transparent}
+    end
+
+    private def self.hits3(node : Scenery::HitGroup) : {Slice(Hit), Slice(Hit), HitOpacity}
+      ordinary_hits = Pf::Kit.stack_array(Hit)
+      fallthrough_hits = Pf::Kit.stack_array(Hit)
+
+      # Iterate in front-to-back order.
+      node.children.reverse_each do |child|
+        ordinary_child_hits, fallthrough_child_hits, opacity = hits3(child)
+        ordinary_hits.concat(ordinary_child_hits)
+        fallthrough_hits.concat(fallthrough_child_hits)
+
+        case opacity
+        in .transparent?
+        in .opaque?
+          return ordinary_hits.to_unsafe_readonly_slice!, fallthrough_hits.to_unsafe_readonly_slice!, HitOpacity::Opaque
+        end
+      end
+
+      {ordinary_hits.to_unsafe_readonly_slice!, fallthrough_hits.to_unsafe_readonly_slice!, HitOpacity::Transparent}
+    end
+
+    # Returns information about mouseareas that are currently hovered over (hit),
+    # according to the given Scenery hit tree *node*.
+    def self.hits(node : Scenery::HitNode) : Slice(Hit)
+      ordinary_hits, fallthrough_hits, _ = hits3(node)
+
+      # If there's no ordinary (opaque) mousearea hit, then return transparent
+      # and fallthrough ones (if any).
+      if ordinary_hits.all?(&.opacity.transparent?)
+        return ordinary_hits + fallthrough_hits
+      end
+
+      ordinary_hits
     end
 
     def merge_policy : Rack::MergePolicy
@@ -744,31 +804,86 @@ module ::Ww::MxRack
     def each_edge(& : Term ->) : Nil
     end
 
-    defrecord Mouse, index : UInt32, id : UInt64
+    # NOTE: We do it the brute-force way. I don't think overcomplicating this
+    # is worthwhile...
 
-    enum Opacity
-      Transparent
-      Fallthrough
-      Opaque
-    end
-
-    # Represents an `mxrack.mousearea` with `position: always` or `position: drag`
-    # while drag is active.
-    class PositionActive
-      include Mousearea
-
+    module PositionNever
       def self.signature : Rack::NodeSignature
-        Rack::NodeSignature::SigMouseareaPositionActive
+        Rack::NodeSignature::SigMouseareaPositionNeverWithMice |
+          Rack::NodeSignature::SigMouseareaPositionNeverWithoutMice
       end
     end
 
-    # Represents an `mxrack.mousearea` with `position: never` or `position: drag`
-    # while drag is inactive.
-    class PositionInactive
-      include Mousearea
+    module PositionDrag
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionDragWithMice |
+          Rack::NodeSignature::SigMouseareaPositionDragWithoutMice
+      end
+    end
+
+    module PositionAlways
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionAlwaysWithMice |
+          Rack::NodeSignature::SigMouseareaPositionAlwaysWithoutMice
+      end
+    end
+
+    module WithMice
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionNeverWithMice |
+          Rack::NodeSignature::SigMouseareaPositionDragWithMice |
+          Rack::NodeSignature::SigMouseareaPositionAlwaysWithMice
+      end
+    end
+
+    class PositionNeverWithoutMice < Mousearea
+      include PositionNever
 
       def self.signature : Rack::NodeSignature
-        Rack::NodeSignature::SigMouseareaPositionInactive
+        Rack::NodeSignature::SigMouseareaPositionNeverWithoutMice
+      end
+    end
+
+    class PositionNeverWithMice < Mousearea
+      include PositionNever
+      include WithMice
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionNeverWithMice
+      end
+    end
+
+    class PositionDragWithoutMice < Mousearea
+      include PositionDrag
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionDragWithoutMice
+      end
+    end
+
+    class PositionDragWithMice < Mousearea
+      include PositionDrag
+      include WithMice
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionDragWithMice
+      end
+    end
+
+    class PositionAlwaysWithoutMice < Mousearea
+      include PositionAlways
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionAlwaysWithoutMice
+      end
+    end
+
+    class PositionAlwaysWithMice < Mousearea
+      include PositionAlways
+      include WithMice
+
+      def self.signature : Rack::NodeSignature
+        Rack::NodeSignature::SigMouseareaPositionAlwaysWithMice
       end
     end
   end
@@ -848,8 +963,6 @@ module ::Ww::MxRack
         %{(head←input _* ⍊ focus: (%optional false focusQ_))},
         %{(head←keyboard _* ⍊ focus: (%optional false focusQ_))},
       ) do
-        continue unless focus = Input.focus?(focusQ)
-
         keysQ = original.items.move(1)
         keys = keysQ.to_compact_readonly_slice do |keyQ, index|
           Term.matchpi?(keyQ, %{[rune _]}, %{[key _]}) do
@@ -860,10 +973,15 @@ module ::Ww::MxRack
 
         runic = head == Term.of(:input)
 
-        if focus.should_receive_keys?
-          Input::Listener.new(original, keys, focus, runic)
+        case focusQ
+        when Term.of(false)   then Input::Inactive.new(original, keys, runic)
+        when Term.of(true)    then Input::Active.new(original, keys, runic)
+        when Term.of(:wanted) then Input::Wanted.new(original, keys, runic)
+        when Term.of(:always) then Input::AlwaysActive.new(original, keys, runic)
+        when Term.of(:seized) then Input::Seized.new(original, keys, runic)
         else
-          Input::Passive.new(original, keys, focus, runic)
+          # `focus: disabled` or unrecognized
+          Input::AlwaysInactive.new(original, keys, runic)
         end
       end
 
@@ -893,15 +1011,23 @@ module ::Ww::MxRack
 
         case position
         when Term.of(:always)
-          Mousearea::PositionActive.new(original, mice, opacity)
-        when Term.of(:drag)
-          if mice.present?
-            Mousearea::PositionActive.new(original, mice, opacity)
+          if mice.empty?
+            Mousearea::PositionAlwaysWithoutMice.new(original, mice, opacity)
           else
-            Mousearea::PositionInactive.new(original, mice, opacity)
+            Mousearea::PositionAlwaysWithMice.new(original, mice, opacity)
+          end
+        when Term.of(:drag)
+          if mice.empty?
+            Mousearea::PositionDragWithoutMice.new(original, mice, opacity)
+          else
+            Mousearea::PositionDragWithMice.new(original, mice, opacity)
           end
         else
-          Mousearea::PositionInactive.new(original, mice, opacity)
+          if mice.empty?
+            Mousearea::PositionNeverWithoutMice.new(original, mice, opacity)
+          else
+            Mousearea::PositionNeverWithMice.new(original, mice, opacity)
+          end
         end
       end
 
@@ -1132,9 +1258,18 @@ module ::Ww::MxRack
       end
 
       if message.hover == false # Mouse moved out of window, not dragging
-        # Unset l: _ and t: _ on position: always mice.
-        WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
+        # Unset `l: _` and `t: _` on `position: always` and `position: drag` mice. We don't do
+        # this for `position: never` mice because we don't control their `l: _`, `t: _`.
+        WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
           ctx.submit.call(addr, Term.morph(mouse.original, {:l, nil}, {:t, nil}))
+        end
+        WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionDrag) do |mouse, addr|
+          ctx.submit.call(addr, Term.morph(mouse.original, {:l, nil}, {:t, nil}))
+        end
+
+        # Clear `mousearea` nodes when window loses all mice.
+        WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea) do |mousearea, addr|
+          ctx.submit.call(addr, Term.of(mousearea.original.replace(1u32...mousearea.original.uitemsize, Term.rep)))
         end
       end
     end
@@ -1163,20 +1298,31 @@ module ::Ww::MxRack
     end
 
     def receive!(ctx : ReceiveContext, message : MouseMoved) : Nil
-      WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
         next unless mouse.accepts?(message.mouse_id)
 
         ctx.submit.call(addr,
           Term.morph(mouse.original,
             {:l, message.x},
             {:t, message.y},
+          ),
+        )
+      end
+
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionAlways) do |mousearea, addr|
+        next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
+
+        ctx.submit.call(addr,
+          Term.morph(mousearea.original,
+            {mouse.index, :l, message.x},
+            {mouse.index, :t, message.y},
           ),
         )
       end
     end
 
     def receive!(ctx : ReceiveContext, message : MouseDragged) : Nil
-      WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Mouse::PositionDrag) do |mouse, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionDrag) do |mouse, addr|
         next unless mouse.accepts?(message.mouse_id)
 
         ctx.submit.call(addr,
@@ -1186,21 +1332,79 @@ module ::Ww::MxRack
           ),
         )
       end
+
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionDrag) do |mousearea, addr|
+        next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
+
+        ctx.submit.call(addr,
+          Term.morph(mousearea.original,
+            {mouse.index, :l, message.x},
+            {mouse.index, :t, message.y},
+          ),
+        )
+      end
     end
 
     def receive!(ctx : ReceiveContext, message : MouseButtonPressed) : Nil
-      WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
         next unless mouse.accepts?(message.mouse_id)
 
         ctx.submit.call(addr, Term.morph(mouse.original, {message.button, message.clicks}))
       end
+
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::WithMice) do |mousearea, addr|
+        next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
+
+        ctx.submit.call(addr, Term.morph(mousearea.original, {mouse.index, message.button, message.clicks}))
+      end
     end
 
     def receive!(ctx : ReceiveContext, message : MouseButtonReleased) : Nil
-      WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
         next unless mouse.accepts?(message.mouse_id)
 
-        ctx.submit.call(addr, Term.morph(mouse.original, {message.button, nil}))
+        repr = mouse.original.without(message.button)
+
+        pass do
+          next unless mouse.is_a?(Mouse::PositionDrag)
+
+          pressed = repr.includes?(:left) ||
+                    repr.includes?(:right) ||
+                    repr.includes?(:middle) ||
+                    repr.includes?(:back) ||
+                    repr.includes?(:forward)
+
+          next if pressed
+
+          # Clear drag l, t when all mouse buttons are released.
+          repr = repr.without(:l).without(:t)
+        end
+
+        ctx.submit.call(addr, Term.of(repr))
+      end
+
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::WithMice) do |mousearea, addr|
+        next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
+        next unless repr = mousearea.original[mouse.index]?.as_d?
+
+        repr = repr.without(message.button)
+
+        pass do
+          next unless mousearea.is_a?(Mousearea::PositionDrag)
+
+          pressed = repr.includes?(:left) ||
+                    repr.includes?(:right) ||
+                    repr.includes?(:middle) ||
+                    repr.includes?(:back) ||
+                    repr.includes?(:forward)
+
+          next if pressed
+
+          # Clear drag l, t when all mouse buttons are released.
+          repr = repr.without(:l).without(:t)
+        end
+
+        ctx.submit.call(addr, Term.morph(mousearea.original, {mouse.index, repr}))
       end
     end
 
@@ -1210,7 +1414,7 @@ module ::Ww::MxRack
       in RunePressed then repr = message.rune
       end
 
-      WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Input::Listener) do |input, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Input::KeyReceiver) do |input, addr|
         next if message.is_a?(KeyPressed) && input.runic?
         next if message.is_a?(RunePressed) && !input.runic?
 
@@ -1246,7 +1450,7 @@ module ::Ww::MxRack
       in RuneReleased then repr = message.rune
       end
 
-      WindowGroup.each_own(ctx.hg, ctx.addr, ctx.node, Input::Listener) do |input, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Input::KeyReceiver) do |input, addr|
         next if message.is_a?(KeyReleased) && input.runic?
         next if message.is_a?(RuneReleased) && !input.runic?
 
@@ -1298,16 +1502,18 @@ module ::Ww::MxRack
 
         case press.rune
         when Term.of(:key, :tab)
-          inputs = Pf::Kit.stack_array({Input, Rack::NodeAddr})
-          WindowGroup.each_own(hg, window_addr, window_node, Input) do |input, addr|
-            next unless input.focus.inactive? || input.focus.active?
+          inputs = Pf::Kit.stack_array({Input::Focusable, Rack::NodeAddr})
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Active) do |input, addr|
+            inputs << {input, addr}
+          end
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Inactive) do |input, addr|
             inputs << {input, addr}
           end
 
           next if inputs.empty?
 
           # Focus first input if none are active.
-          if inputs.none? { |input, _| input.focus.active? }
+          if inputs.none?(Input::Active)
             input, addr = inputs.first
             schedule[addr] = Term.morph(input.original, {:focus, :wanted})
             blacklist << addr
@@ -1317,24 +1523,18 @@ module ::Ww::MxRack
           # active inactive _ -> wanted
           # _ active inactive -> inactive
           inputs.each_with_index do |(input, addr), index|
-            if input.is_a?(Input::Passive)
+            if input.is_a?(Input::Inactive)
               pred, _ = inputs[(index - 1) % inputs.size]
-              next unless pred.is_a?(Input::Listener)
-
-              assert pred.focus.active?
-              assert input.focus.inactive?
+              next unless pred.is_a?(Input::Active)
 
               schedule[addr] = Term.morph(input.original, {:focus, :wanted})
               blacklist << addr
               next
             end
 
-            if input.is_a?(Input::Listener)
+            if input.is_a?(Input::Active)
               succ, _ = inputs[(index + 1) % inputs.size]
-              next unless succ.is_a?(Input::Passive)
-
-              assert input.focus.active?
-              assert succ.focus.inactive?
+              next unless succ.is_a?(Input::Inactive)
 
               schedule[addr] = Term.of(input.original.without(:focus).replace(1u32...input.original.uitemsize, Term.rep))
               blacklist << addr
@@ -1342,16 +1542,18 @@ module ::Ww::MxRack
             end
           end
         when Term.of(:key, :tab, shift: true)
-          inputs = Pf::Kit.stack_array({Input, Rack::NodeAddr})
-          WindowGroup.each_own(hg, window_addr, window_node, Input) do |input, addr|
-            next unless input.focus.inactive? || input.focus.active?
+          inputs = Pf::Kit.stack_array({Input::Focusable, Rack::NodeAddr})
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Active) do |input, addr|
+            inputs << {input, addr}
+          end
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Inactive) do |input, addr|
             inputs << {input, addr}
           end
 
           next if inputs.empty?
 
           # Focus last input if none are active.
-          if inputs.none? { |input, _| input.focus.active? }
+          if inputs.none?(Input::Active)
             input, addr = inputs.last
             schedule[addr] = Term.morph(input.original, {:focus, :wanted})
             blacklist << addr
@@ -1361,24 +1563,18 @@ module ::Ww::MxRack
           # _ inactive active -> wanted
           # inactive active _ -> inactive
           inputs.each_with_index do |(input, addr), index|
-            if input.is_a?(Input::Listener)
+            if input.is_a?(Input::Active)
               pred, _ = inputs[(index - 1) % inputs.size]
-              next unless pred.is_a?(Input::Passive)
-
-              assert pred.focus.inactive?
-              assert input.focus.active?
+              next unless pred.is_a?(Input::Inactive)
 
               schedule[addr] = Term.of(input.original.without(:focus).replace(1u32...input.original.uitemsize, Term.rep))
               blacklist << addr
               next
             end
 
-            if input.is_a?(Input::Passive)
+            if input.is_a?(Input::Inactive)
               succ, _ = inputs[(index + 1) % inputs.size]
-              next unless succ.is_a?(Input::Listener)
-
-              assert input.focus.inactive?
-              assert succ.focus.active?
+              next unless succ.is_a?(Input::Active)
 
               schedule[addr] = Term.morph(input.original, {:focus, :wanted})
               blacklist << addr
@@ -1386,9 +1582,7 @@ module ::Ww::MxRack
             end
           end
         when Term.of(:key, :escape)
-          WindowGroup.each_own(hg, window_addr, window_node, Input::Listener) do |input, addr|
-            next unless input.focus.active?
-
+          WindowGroup.each_subordinate(hg, window_addr, window_node, Input::Active) do |input, addr|
             schedule[addr] = Term.of(input.original.without(:focus).replace(1u32...input.original.uitemsize, Term.rep))
             blacklist << addr
           end
@@ -1408,34 +1602,31 @@ module ::Ww::MxRack
     end
 
     def focus_transfer!(schedule, hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : WindowGroup) : Nil
-      seized = false
       wanted = false
-      WindowGroup.each_own(hg, addr, node, Input) do |input, _|
-        case input.focus
-        when .seized?
-          seized = true
-        when .wanted?
-          wanted = true
-        end
+      WindowGroup.each_subordinate(hg, addr, node, Input::Wanted) do
+        wanted = true
       end
 
       return unless wanted
 
+      seized = false
+      WindowGroup.each_subordinate(hg, addr, node, Input::Seized) do
+        seized = true
+      end
+
       if seized
-        WindowGroup.each_own(hg, addr, node, Input) do |input, input_addr|
-          case input.focus
-          when .wanted?, .active?
-            schedule[input_addr] = Term.morph(input.original, {:focus, nil})
-          end
+        WindowGroup.each_subordinate(hg, addr, node, Input::Wanted) do |input, input_addr|
+          schedule[input_addr] = Term.morph(input.original, {:focus, nil})
+        end
+        WindowGroup.each_subordinate(hg, addr, node, Input::Active) do |input, input_addr|
+          schedule[input_addr] = Term.morph(input.original, {:focus, nil})
         end
       else
-        WindowGroup.each_own(hg, addr, node, Input) do |input, input_addr|
-          case input.focus
-          when .wanted?
-            schedule[input_addr] = Term.morph(input.original, {:focus, true})
-          when .active?
-            schedule[input_addr] = Term.morph(input.original, {:focus, nil})
-          end
+        WindowGroup.each_subordinate(hg, addr, node, Input::Wanted) do |input, input_addr|
+          schedule[input_addr] = Term.morph(input.original, {:focus, true})
+        end
+        WindowGroup.each_subordinate(hg, addr, node, Input::Active) do |input, input_addr|
+          schedule[input_addr] = Term.morph(input.original, {:focus, nil})
         end
       end
     end
@@ -1473,8 +1664,9 @@ module ::Ww::MxRack
       end
 
       hg = Rack::Hypergraph.new(circuit)
+      addr = Rack::NodeAddr.empty
       schedule = Rack::NodeAddrRouter::Builder(Term).new
-      focus_transfer!(schedule, hg, Rack::NodeAddr.empty, circuit)
+      focus_transfer!(schedule, hg, addr, circuit)
 
       Rack.apply(circuit, schedule.router)
     end
@@ -1527,7 +1719,7 @@ module ::Ww::MxRack
     defrecord Leaf, original : Term, questions : Slice(Question)
     defrecord Gnd, original : Term::Dict, questions : Slice(Question), pairs : Slice(Pair)
     defrecord Site
-    defrecord Mousearea
+    defrecord Mousearea, opacity : MxRack::Mousearea::Opacity
     defrecord Visual, template : Alloy::CompiledTemplate
 
     defcase Guard, ref : Rack::Guard, child : Node
@@ -1832,7 +2024,7 @@ module ::Ww::MxRack
 
     # Handles the `mxrack.mousearea` ground node.
     def distill(ctx : Context, node : MxRack::Mousearea) : Slice(Node)
-      Slice[Mousearea.new.as(Node)]
+      Slice[Mousearea.new(node.opacity).as(Node)]
     end
 
     private def distill!(ctx : Context, node : MxRack::Visual) : Slice(Node)
@@ -2121,7 +2313,7 @@ module ::Ww::MxRack
     alias SituatedNode = SituatedLeaf | SituatedMousearea | SituatedGroup | SituatedWindow
 
     defrecord SituatedLeaf, id : NodeId, original : Term, questions : Slice(Question)
-    defrecord SituatedMousearea, id : NodeId
+    defrecord SituatedMousearea, id : NodeId, opacity : MxRack::Mousearea::Opacity
 
     defrecord SituatedGroup,
       id : NodeId,
@@ -2150,7 +2342,7 @@ module ::Ww::MxRack
     end
 
     private def situate(id : NodeId, argq : Deque(SituatedNode), node : Mousearea) : Slice(SituatedNode)
-      mousearea = SituatedMousearea.new(id)
+      mousearea = SituatedMousearea.new(id, node.opacity)
       Slice[mousearea.as(SituatedNode)]
     end
 
@@ -2242,7 +2434,7 @@ module ::Ww::MxRack
     end
 
     def render(microfold : Microfold::Codex, node : SituatedMousearea) : {Slice(StagingWindow), Term::Rep}
-      hitarea = Term.of(:hitarea, NodeId.quote(node.id))
+      hitarea = Term.of(:hitarea, {NodeId.quote(node.id), MxRack::Mousearea::Opacity.quote(node.opacity)})
       {Slice(StagingWindow).empty, Term.rep(hitarea)}
     end
 
@@ -2354,7 +2546,8 @@ module ::Ww::MxRack
 
   defrecord ReflectContext,
     cache : DependentCache(Term, Slice(Visualize::Node)),
-    microfold : Microfold::Codex
+    microfold : Microfold::Codex,
+    hg : Rack::Hypergraph
 
   def reflect(ctx : ReflectContext, id : NodeId, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
     node.original
@@ -2363,6 +2556,8 @@ module ::Ww::MxRack
   def reflect(ctx : ReflectContext, id : NodeId, node : AutomatonLeaf) : Term
     id = NodeId.new(id.automaton.append(node.key), Rack::NodeAddr.empty)
     windows = windows(ctx.cache, ctx.microfold, id, node.present)
+    hg = Rack::Hypergraph.new(node.draft)
+    subctx = ReflectContext.new(ctx.cache, ctx.microfold, hg)
     result = reflect(ctx, id, node.draft)
     Term.morph(result, {1, 1, :windows, transcribe(windows)})
   end
@@ -2409,7 +2604,15 @@ module ::Ww::MxRack
   end
 
   def reflect(ctx : ReflectContext, id : NodeId, node : Rack::Guard) : Term
-    raise ""
+    summary = Rack.summarize(node)
+    unless summary.includes?(AutomatonLeaf)
+      return node.original
+    end
+    unless node.passable?(ctx.hg, id.addr)
+      return node.original
+    end
+
+    reflect(ctx, id, node.successor)
   end
 
   def visualize(cache : DependentCache(Term, Slice(Visualize::Node)), microfold : Microfold::Codex, recognizer : Rack::Recognizer, world : Term) : {Slice(Window), Term}
@@ -2419,7 +2622,8 @@ module ::Ww::MxRack
     end
 
     id = NodeId.empty
-    reflected = reflect(ReflectContext.new(cache, microfold), id, circuit)
+    hg = Rack::Hypergraph.new(circuit)
+    reflected = reflect(ReflectContext.new(cache, microfold, hg), id, circuit)
     windows = windows(cache, microfold, id, circuit)
     {windows, reflected}
   end
@@ -2635,7 +2839,7 @@ module ::Ww::MxRack
     answers(scene.root.node, box, scene.vbox)
   end
 
-  private def components(sink, node : Rack::Node) : Nil
+  private def components!(sink, hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node) : Nil
     if node.is_a?(Rack::Rule)
       Term.matchpi?(node.original, %{[rule pattern_ template_]}) do
         # FIXME: We already have compiled M1 pattern and template in *node*, WTF?
@@ -2647,18 +2851,33 @@ module ::Ww::MxRack
     case node
     in Rack::IInert, Rack::IGnd, Rack::IAutonomy, Rack::Scope, Rack::ICircuit
     in Rack::Mixture
-      components(sink, node.successor)
+      components!(sink, hg, addr, node.successor)
     in Rack::IGroup
-      node.fanout.each { |child| components(sink, child) }
+      summary = Rack.summarize(node)
+      return unless summary.includes?(Rack::Rule)
+
+      node.fanout.each_node_with_key do |child, key|
+        components!(sink, hg, addr.append(key), child)
+      end
     in Rack::Guard
-      raise ""
+      summary = Rack.summarize(node)
+      return unless summary.includes?(Rack::Rule)
+      return unless node.passable?(hg, addr)
+
+      components!(sink, hg, addr, node.successor)
     end
   end
 
-  # Scans *node* for visual components.
-  def components(node : Rack::ICircuit) : Slice({Term, Term})
+  # Scans *circuit* for visual components.
+  def components(circuit : Rack::ICircuit) : Slice({Term, Term})
     sink = Pf::Kit.stack_array({Term, Term}, 32)
-    node.fanout.each { |node| components(sink, node) }
+
+    hg = Rack::Hypergraph.new(circuit)
+    addr = Rack::NodeAddr.empty
+    circuit.fanout.each do |node|
+      components!(sink, hg, addr, node)
+    end
+
     sink.to_unsafe_readonly_slice!
   end
 
@@ -2749,7 +2968,7 @@ module ::Ww::MxRack
 
     # TODO: Automaton GC (teardown automaton & delete from @automata when it disappears from the circuit)
 
-    def step_at(library : Term, world : Term, auid : AutomatonId, winprefix : Slice(Term), turn : Term, focus : Bool) : Term
+    def step_at(library : Term, auid : AutomatonId, winprefix : Slice(Term), world : Term, turn : Term, focus : Bool) : Term
       automaton = @automata.put_if_absent(auid) { Automaton.new(@signal, @recognizer) }
       automaton.step(@windows, winprefix, library, world, turn, focus)
     end
@@ -2759,24 +2978,24 @@ module ::Ww::MxRack
       # calls `step_at`. Returns the resulting *node* term, and a boolean indicating
       # whether automata were found in *node*. When there are no automata in *node*,
       # the returned term is the same as *node*'s original term.
-      def step_into(library : Term, node : Rack::Node, depth : UInt32, auid : AutomatonId, winprefix : Slcie(Term)) : {Term, Bool}
+      def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::Node) : {Term, Bool}
       end
     {% end %}
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : {Term, Bool}
       {node.original, false} # automata not hit
     end
 
     # :nodoc:
-    def step_into(library : Term, node : AutomatonLeaf, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
-      auid = auid.append(node.key)
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : AutomatonLeaf) : {Term, Bool}
+      id = NodeId.new(id.automaton.append(node.key), Rack::NodeAddr.empty)
 
       turn = node.workspace[:turn]? || Term.of(:step)
-      if depth == auid.size
+      if depth == id.automaton.size
         # This automaton is at the target depth.
         focus = node.workspace[:focus]? == Term.of(true)
-        return step_at(library, node.original, auid, winprefix, turn, focus), true # automata hit
+        return step_at(library, id.automaton, winprefix, node.original, turn, focus), true # automata hit
       end
 
       # Deeper automata must be stepped.
@@ -2786,12 +3005,13 @@ module ::Ww::MxRack
         return node.original, false # automata not hit
       end
 
-      step_into(library, node.draft, depth, auid, winprefix)
+      hg = Rack::Hypergraph.new(node.draft)
+      step_into(library, hg, id, depth, winprefix, node.draft)
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::Mixture, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
-      successor, hit = step_into(library, node.successor, depth, auid, winprefix)
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::Mixture) : {Term, Bool}
+      successor, hit = step_into(library, hg, id, depth, winprefix, node.successor)
       unless hit
         return node.original, false # automata not hit
       end
@@ -2800,25 +3020,25 @@ module ::Ww::MxRack
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::Scope, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
-      step_into(library, node.successor, depth, auid, winprefix)
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::Scope) : {Term, Bool}
+      step_into(library, hg, id, depth, winprefix, node.successor)
     end
 
     # :nodoc:
-    def step_into(library : Term, node : WindowGroup, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : WindowGroup) : {Term, Bool}
       # NOTE: Since we step *into* *node*, and never stop *at* node, it's fine to
       # append *node*'s own key to winprefix here, even though *node*'s winprefix
       # shouldn't include it yet -- only its children should.
-      step_into_parent(library, node, depth, auid, winprefix.append(node.key))
+      step_into_parent(library, hg, id, depth, winprefix.append(node.key), node)
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::IParent, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
-      step_into_parent(library, node, depth, auid, winprefix)
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::IParent) : {Term, Bool}
+      step_into_parent(library, hg, id, depth, winprefix, node)
     end
 
     # :nodoc:
-    def step_into_parent(library : Term, node : Rack::IParent, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
+    def step_into_parent(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::IParent) : {Term, Bool}
       summary = Rack.summarize(node)
       unless summary.includes?(AutomatonLeaf)
         return node.original, false # automata not hit
@@ -2828,7 +3048,7 @@ module ::Ww::MxRack
       schedule = Pf::Kit.stack_array({UInt32, Term})
 
       node.fanout.each_node_with_key do |child, key|
-        successor, sub_hit = step_into(library, child, depth, auid, winprefix)
+        successor, sub_hit = step_into(library, hg, id.append(key), depth, winprefix, child)
         next unless sub_hit
 
         hit = true
@@ -2845,8 +3065,17 @@ module ::Ww::MxRack
     end
 
     # :nodoc:
-    def step_into(library : Term, node : Rack::Guard, depth : UInt32, auid : AutomatonId, winprefix : Slice(Term)) : {Term, Bool}
-      raise "TODO (pass hypergraph)"
+    def step_into(library : Term, hg : Rack::Hypergraph, id : NodeId, depth : UInt32, winprefix : Slice(Term), node : Rack::Guard) : {Term, Bool}
+      summary = Rack.summarize(node)
+      unless summary.includes?(AutomatonLeaf)
+        return node.original, false # automata not hit
+      end
+
+      unless node.passable?(hg, id.addr)
+        return node.original, false # automata not hit
+      end
+
+      step_into(library, hg, id, depth, winprefix, node.successor)
     end
 
     def step(library : Term, world : Term, depth : UInt32) : {Term, Bool}
@@ -2857,7 +3086,7 @@ module ::Ww::MxRack
         turn = Term.of(:step)
         # The implicit toplevel automaton is always focused.
         focus = true
-        return step_at(library, world, auid, winprefix, turn, focus), true # automata hit
+        return step_at(library, auid, winprefix, world, turn, focus), true # automata hit
       end
 
       circuit = @recognizer.recognize_world(world)
@@ -2865,20 +3094,23 @@ module ::Ww::MxRack
         return world, false # automata not hit
       end
 
-      step_into(library, circuit, depth, auid, winprefix)
+      hg = Rack::Hypergraph.new(circuit)
+      step_into(library, hg, NodeId.empty, depth, winprefix, circuit)
     end
 
     # :nodoc:
-    def step_turnover(node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
+    def step_turnover(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::IInert | Rack::IAutonomy | Rack::IGnd) : Term
       node.original
     end
 
     # :nodoc:
-    def step_turnover(node : AutomatonLeaf) : Term
+    def step_turnover(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : AutomatonLeaf) : Term
       Term.case(node.original) do
         matchpi %{[automaton spec←(_ {¦ turn: step}) _*]} do
           # Remember to recursively turnover draft children.
-          result = step_turnover(node.draft)
+          hg = Rack::Hypergraph.new(node.draft)
+          addr = Rack::NodeAddr.empty
+          result = step_turnover(hg, addr, node.draft)
           # (automaton (_ {turn: ⏏}) _*)
           Term.morph(result, {1, 1, :turn, :inspect})
         end
@@ -2888,8 +3120,8 @@ module ::Ww::MxRack
     end
 
     # :nodoc:
-    def step_turnover(node : Rack::Mixture) : Term
-      successor = step_turnover(node.successor)
+    def step_turnover(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Mixture) : Term
+      successor = step_turnover(hg, addr, node.successor)
       if successor == node.successor.original
         return node.original
       end
@@ -2898,12 +3130,12 @@ module ::Ww::MxRack
     end
 
     # :nodoc:
-    def step_turnover(node : Rack::Scope) : Term
-      step_turnover(node.successor)
+    def step_turnover(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Scope) : Term
+      step_turnover(hg, addr, node.successor)
     end
 
     # :nodoc:
-    def step_turnover(node : Rack::IParent) : Term
+    def step_turnover(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::IParent) : Term
       summary = Rack.summarize(node)
       unless summary.includes?(AutomatonLeaf)
         return node.original
@@ -2911,15 +3143,24 @@ module ::Ww::MxRack
 
       result = node.original_dict.transaction do |commit|
         node.fanout.each_node_with_key do |child, key|
-          commit.with(key, step_turnover(child))
+          commit.with(key, step_turnover(hg, addr.append(key), child))
         end
       end
       Term.of(result)
     end
 
     # :nodoc:
-    def step_turnover(node : Rack::Guard) : Term
-      raise "TODO (pass hypergraph)"
+    def step_turnover(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Guard) : Term
+      summary = Rack.summarize(node)
+      unless summary.includes?(AutomatonLeaf)
+        return node.original
+      end
+
+      unless node.passable?(hg, addr)
+        return node.original
+      end
+
+      step_turnover(hg, addr, node.successor)
     end
 
     # Finalization is required to transition `turn: step` automata to `turn: inspect`
@@ -2932,7 +3173,9 @@ module ::Ww::MxRack
         return world
       end
 
-      step_turnover(circuit)
+      hg = Rack::Hypergraph.new(circuit)
+      addr = Rack::NodeAddr.empty
+      step_turnover(hg, addr, circuit)
     end
 
     # Steps *world* and all automata in it recursively.
@@ -2951,7 +3194,7 @@ module ::Ww::MxRack
       world.original
     end
 
-    private def themes(sink : Pf::Kit::HybridArray, node : Rack::Node) : Nil
+    private def themes!(sink : Pf::Kit::HybridArray, hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node) : Nil
       if node.is_a?(ThemeMixin)
         sink << node.contribution
         return
@@ -2960,16 +3203,20 @@ module ::Ww::MxRack
       case node
       in Rack::IInert, Rack::IAutonomy, Rack::IGnd
       in Rack::Mixture, Rack::Scope
-        themes(sink, node.successor)
+        themes!(sink, hg, addr, node.successor)
       in Rack::IParent
         summary = Rack.summarize(node)
         return unless summary.includes?(ThemeMixin)
 
-        node.fanout.each do |child|
-          themes(sink, child)
+        node.fanout.each_node_with_key do |child, key|
+          themes!(sink, hg, addr.append(key), child)
         end
       in Rack::Guard
-        raise "todo"
+        summary = Rack.summarize(node)
+        return unless summary.includes?(ThemeMixin)
+        return unless node.passable?(hg, addr)
+
+        themes!(sink, hg, addr, node.successor)
       end
     end
 
@@ -2980,7 +3227,9 @@ module ::Ww::MxRack
         circuit = @recognizer.recognize_world(world)
         next if circuit.is_a?(Rack::Inert)
 
-        themes(sink, circuit)
+        hg = Rack::Hypergraph.new(circuit)
+        addr = Rack::NodeAddr.empty
+        themes!(sink, hg, addr, circuit)
       end
 
       sink.to_unsafe_readonly_slice!
@@ -3073,24 +3322,82 @@ module ::Ww::MxRack
       reply(hg, AutomatonId.empty, Rack::NodeAddr.empty, circuit, fn)
     end
 
-    def reply(world : Term, table) : Term
-      reply(world) do |root, id|
-        unless assignments = table[id]?
-          next root.original
-        end
+    private def each_mousearea(hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : Rack::Node, fn) : Nil
+      if node.is_a?(Mousearea)
+        fn.call(node, addr)
+        return
+      end
 
+      case node
+      in Rack::IInert, Rack::IAutonomy, Rack::IGnd
+      in Rack::Mixture, Rack::Scope
+        each_mousearea(hg, addr, node.successor, fn)
+      in Rack::IParent
+        summary = Rack.summarize(node)
+        return unless summary.includes?(Mousearea)
+
+        node.fanout.each_node_with_key do |child, key|
+          each_mousearea(hg, addr.append(key), child, fn)
+        end
+      in Rack::Guard
+        summary = Rack.summarize(node)
+        return unless summary.includes?(Mousearea)
+        return unless node.passable?(hg, addr)
+
+        each_mousearea(hg, addr, node.successor, fn)
+      end
+    end
+
+    def each_mousearea(circuit : Rack::ICircuit, &fn : Mousearea, Rack::NodeAddr ->) : Nil
+      hg = Rack::Hypergraph.new(circuit)
+      addr = Rack::NodeAddr.empty
+      each_mousearea(hg, addr, circuit, fn)
+    end
+
+    def reply(world : Term, table, membership) : Term
+      reply(world) do |root, automaton_id|
         schedule = Rack::NodeAddrRouter::Builder(Term).new
 
-        assignments.each do |addr, bucket|
-          next unless target = Rack::Hypergraph.descend?(root, addr)
-          next unless original = target.original.as_d? # ?!
+        # Sync mouseareas with mousearea *membership* info.
+        if membership
+          each_mousearea(root) do |mousearea, addr|
+            members = membership[NodeId.new(automaton_id, addr)]?
 
-          result = original.transaction do |commit|
-            bucket.each do |key, value|
-              commit.with(key, value)
+            node = mousearea.original.as_d
+
+            mousearea.mice.reverse_each do |mouse|
+              next if members && mouse.id.in?(members)
+
+              # (mousearea ... ⏏(mouse 0)⏏ ...) -> (mousearea ... ⏏ ...)
+              node = node.replace(mouse.index...mouse.index + 1, Term.rep)
             end
+
+            if members
+              members.each do |member|
+                next if mousearea.mice.any? { |mouse| mouse.id == member }
+
+                # (mousearea ... ⏏) -> (mousearea ... ⏏(mouse 0)⏏)
+                node = node.append({:mouse, member})
+              end
+            end
+
+            schedule[addr] = Term.of(node)
           end
-          schedule[addr] = Term.of(result)
+        end
+
+        # Apply assignments.
+        if assignments = table[automaton_id]?
+          assignments.each do |addr, bucket|
+            next unless target = Rack::Hypergraph.descend?(root, addr)
+            next unless original = target.original.as_d? # ?!
+
+            result = original.transaction do |commit|
+              bucket.each do |key, value|
+                commit.with(key, value)
+              end
+            end
+            schedule[addr] = Term.of(result)
+          end
         end
 
         Rack.apply(root, schedule.router)
@@ -3144,7 +3451,81 @@ module ::Ww::MxRack
         end
       end
 
-      @perf.stage("Handle event") do
+      @perf.stage("Step visuals") do
+        next unless microfold = @microfold # Microfold codex must be initialized
+
+        @perf.stage("Visualize") do
+          world = @draft.latest
+          @windows, world = MxRack.visualize(@visualize_cache, microfold, @recognizer, world)
+          @draft.set(world)
+        end
+
+        @perf.stage("Submit Scenery to WM") do
+          @windows.each do |window|
+            session = @wm.connect(window.key)
+            session.submit(window.spec, window.scenery)
+          end
+        end
+
+        # FIXME: this is what we should be building in answer_map()!!!
+        table = {} of AutomatonId => Hash(Rack::NodeAddr, Array({Term, Term}))
+        membership = nil
+
+        @perf.stage("Gather answers and hits") do
+          @windows.each do |window|
+            session = @wm.connect(window.key)
+            next unless scene = session.scene?
+
+            answers = MxRack.answer_map(scene)
+            answers.each do |answer|
+              assignments = table.put_if_absent(answer.receiver.automaton) do
+                {} of Rack::NodeAddr => Array({Term, Term})
+              end
+              bucket = assignments.put_if_absent(answer.receiver.addr) { [] of {Term, Term} }
+              bucket << {answer.key, answer.value}
+            end
+
+            session.each_mouse_position do |mouse_id, mouse_point|
+              # NOTE: We use the single-click query to get all nodes that were hit. Using
+              # point query here would only get the topmost one. But we want to handle
+              # occlusion ourselves to support `opacity: _` in mouseareas!
+              hit_query = Scenery::HitQuery.new(mouse_point, mouse_point, :single)
+              hit_tree = Scenery.hit(scene, hit_query)
+
+              # NOTE: This must go after assignments from *answers* because they will reset
+              # ?aim, which we update (set) below for each text that was hit. This way, all
+              # *un*hit texts are reset by *answers*, and then all hit texts are set below!
+              text_aims = Textoscope.text_aims(scene.root.node, scene.box.translate(Scenery::Point[0, 0]), hit_tree)
+              text_aims.each do |text_aim|
+                next unless text_aim.is_a?(Textoscope::QualifiedTextAim)
+
+                assignments = table.put_if_absent(text_aim.id.automaton) do
+                  {} of Rack::NodeAddr => Array({Term, Term})
+                end
+                bucket = assignments.put_if_absent(text_aim.id.addr) { [] of {Term, Term} }
+                bucket << {Term.of(:"?aim"), text_aim.description}
+              end
+
+              next if session.mouse_pressed?(mouse_id)
+
+              membership ||= {} of NodeId => Set(UInt64)
+              mouseareas = Mousearea.hits(hit_tree)
+              mouseareas.each do |mousearea|
+                bucket = membership.put_if_absent(mousearea.id) { Set(UInt64).new }
+                bucket << mouse_id
+              end
+            end
+          end
+        end
+
+        @perf.stage("Broadcast answers") do
+          next if table.empty?
+
+          @draft.set(reply(@draft.latest, table, membership))
+        end
+      end
+
+      @perf.stage("Broadcast latest event") do
         next unless event = @eventq.shift?
 
         case event
@@ -3165,51 +3546,16 @@ module ::Ww::MxRack
         end
       end
 
-      @perf.stage("Answer visual questions") do
-        # FIXME: this is what we should be building in answer_map()!!!
-        table = {} of AutomatonId => Hash(Rack::NodeAddr, Array({Term, Term}))
-
-        @windows.each do |window|
-          session = @wm.connect(window.key)
-          next unless scene = session.scene?
-
-          answers = MxRack.answer_map(scene)
-          answers.each do |answer|
-            assignments = table.put_if_absent(answer.receiver.automaton) do
-              {} of Rack::NodeAddr => Array({Term, Term})
-            end
-            bucket = assignments.put_if_absent(answer.receiver.addr) { [] of {Term, Term} }
-            bucket << {answer.key, answer.value}
-          end
-        end
-
-        next if table.empty?
-
-        @draft.set(reply(@draft.latest, table))
-      end
-
       # TODO: This is fairly slow even in noop cases, check out why? The example
       # I tried is a single $Input, it takes 500µs-1ms per frame even when just
       # moving mouse over the window. Something's wrong... It should be
       # single digit µs
+      #     The culprit appears to be Rack.situate?(). It then goes to descend() and
+      #     scan_scope(). To address this, we need to: speed up edge/place lookups (somehow!),
+      #     and/or think about caching them, and improve NodeAddr representation so that
+      #     it fits longer paths inline -- some of the cost is in NodeAddr allocation.
       @perf.stage("Step automata") do
         @draft.set(step(@codices.mxrack.latest.document, @draft.latest))
-      end
-
-      @perf.stage("Visualize") do
-        next unless microfold = @microfold # Microfold codex must be initialized
-
-        world = @draft.latest
-        @windows, world = MxRack.visualize(@visualize_cache, microfold, @recognizer, world)
-        @draft.set(world)
-
-        @windows.each do |window|
-          session = @wm.connect(window.key)
-          session.submit(window.spec, window.scenery)
-        end
-
-        # We need to populate automata with windows: (...) based on the distilled tree. Things
-        # inside automata must have global paths (e.g. mouseareas aka hitareas).
       end
 
       @perf.stage("Pretty print") do
@@ -3294,6 +3640,9 @@ module ::Ww::MxRack
     if argconf.flags.live?
       PathMonitorService.add(seed_path.parent)
       Console.display(outp, Console::InfoLog.new("Watching #{seed_path.parent} for changes to #{seed_path.basename}"))
+
+      PathMonitorService.add(NormalPath["runtime/codices"])
+      Console.display(outp, Console::InfoLog.new("Watching runtime/codices for changes to codices"))
     end
   end
 
