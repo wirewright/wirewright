@@ -81,6 +81,10 @@ require "./wirewright/harmony"
   require "./wirewright/mxrack"
 {% end %}
 
+{% if flag?(:neomxrack) %}
+  require "./wirewright/future/mxrack"
+{% end %}
+
 Log.setup_from_env(
   default_level: :warn,
   backend: Log::IOBackend.new(STDERR),

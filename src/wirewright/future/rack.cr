@@ -73,6 +73,15 @@ module ::Ww::Rack
 
       NodeAddr.new(newaddr)
     end
+
+    def inspect(io)
+      if @addr.empty?
+        io << 'ø'
+        return
+      end
+
+      @addr.join(io, '—')
+    end
   end
 
   struct NodeAddrRouter(T)
@@ -448,9 +457,15 @@ module ::Ww::Rack
       SigInputSeized
 
       SigWindowGroup
-      SigAutomatonLeaf
       SigVisual
       SigVisualPrint
+
+      SigAutomatonVisualize
+      SigAutomatonPrint
+      SigAutomatonProcess
+      SigAutomatonStep
+
+      SigReprGnd
     {% end %}
   end
 
@@ -518,7 +533,7 @@ module ::Ww::Rack
     end
   end
 
-  alias Node = IInert | IGnd | Mixture | Scope | ICircuit | IGroup | IAutonomy | Guard
+  alias Node = IInert | IGnd | Mixture | Scope | ICircuit | IGroup | Guard
 
   # Represents an inert (data) node. Inert nodes are nodes not recognized by
   # Rack or its extensions.
@@ -672,10 +687,6 @@ module ::Ww::Rack
     def map(& : Node -> Node) : Group
       Group.new(@original_dict, @fanout.map { |child| yield child })
     end
-  end
-
-  module IAutonomy
-    abstract def original : Term
   end
 
   module Guard
@@ -1581,7 +1592,7 @@ module ::Ww::Rack
     defrecord OutletEntry, addr : NodeAddr, original : Term, key : Term, value : Term?, readonly : Bool
     defrecord FieldEntry, addr : NodeAddr, original : Term, key : Term, value : Term?, readonly : Bool
 
-    private def self.scan(hg : Hypergraph, addr : NodeAddr, node : IInert | IAutonomy, ordptr : UInt32*, fn)
+    private def self.scan(hg : Hypergraph, addr : NodeAddr, node : IInert, ordptr : UInt32*, fn)
     end
 
     private def self.scan(hg : Hypergraph, addr : NodeAddr, node : IGnd, ordptr : UInt32*, fn)
@@ -3438,7 +3449,7 @@ module ::Ww::Rack
     end
   end
 
-  def summarize(node : IInert | IAutonomy) : Summary
+  def summarize(node : IInert) : Summary
     Summary.new
   end
 
@@ -3705,8 +3716,8 @@ module ::Ww::Rack
     keys
   end
 
-  # Attempts to recognize a Rack node in the given *original* term. Recognizes
-  # child nodes (if any) using *recognizer*.
+  # Recognizes *original* using the Rack recognizer, and the children of *original*
+  # (if any) using the given *recognizer*.
   def recognize!(recognizer : Recognizer, original : Term) : Node
     Term.case(original) do
       matchpi %{[cell @edge_]} do
@@ -4827,7 +4838,7 @@ module ::Ww::Rack
 
   MAX_STEP_DEPTH = 512u32
 
-  private def gather!(level, hg : Hypergraph, node : IInert | IGnd | IAutonomy, addr : NodeAddr, depth : UInt32) : Nil
+  private def gather!(level, hg : Hypergraph, node : IInert | IGnd, addr : NodeAddr, depth : UInt32) : Nil
   end
 
   private def gather!(level, hg : Hypergraph, node : Mixture | Scope, addr : NodeAddr, depth : UInt32) : Nil
@@ -5198,7 +5209,7 @@ module ::Ww::Rack
       addr.each_with_index do |key, key_index|
         loop do
           case node
-          in IInert, IGnd, IAutonomy
+          in IInert, IGnd
             raise KeyError.new
           in Mixture
             node = node.successor
@@ -5532,7 +5543,7 @@ module ::Ww::Rack
     end
 
     # :nodoc:
-    def scan(addr : NodeAddr, node : IInert | IAutonomy, fn) : Nil
+    def scan(addr : NodeAddr, node : IInert, fn) : Nil
     end
 
     # :nodoc:
@@ -5573,7 +5584,7 @@ module ::Ww::Rack
     end
 
     # :nodoc:
-    def scan_scope(addr : NodeAddr, edge : Term, node : IInert | IAutonomy, fn) : Nil
+    def scan_scope(addr : NodeAddr, edge : Term, node : IInert, fn) : Nil
     end
 
     # :nodoc:
@@ -5644,7 +5655,7 @@ module ::Ww::Rack
       addr.each do |index|
         loop do
           case node
-          in IInert, IGnd, IAutonomy
+          in IInert, IGnd
             return
           in Mixture, Scope, Guard
             node = node.successor
@@ -5670,7 +5681,7 @@ module ::Ww::Rack
       addr.each do |index|
         loop do
           case node
-          in IInert, IGnd, IAutonomy
+          in IInert, IGnd
             raise KeyError.new
           in Mixture, Scope, Guard
             node = node.successor
@@ -5685,7 +5696,7 @@ module ::Ww::Rack
 
       loop do
         case node
-        in IInert, IAutonomy, IParent
+        in IInert, IParent
           raise KeyError.new
         in IGnd
           return node
@@ -5698,7 +5709,7 @@ module ::Ww::Rack
     end
   end
 
-  def apply(node : IInert | IGnd | IAutonomy, router : NodeAddrRouter) : Term
+  def apply(node : IInert | IGnd, router : NodeAddrRouter) : Term
     router.value? || node.original
   end
 
@@ -5765,7 +5776,7 @@ module ::Ww::Rack
     Term.of(result)
   end
 
-  def broadcast(changes : Deque, node : IInert | IGnd | IAutonomy, depth : UInt32) : Term
+  def broadcast(changes : Deque, node : IInert | IGnd, depth : UInt32) : Term
     node.original
   end
 
@@ -5834,7 +5845,7 @@ module ::Ww::Rack
 
   private def nested_seal(node : Node) : Node
     case node
-    in IInert, IGnd, IAutonomy
+    in IInert, IGnd
       node
     in Mixture, Scope, Guard
       node.map { |successor| nested_seal(successor) }
@@ -5959,6 +5970,14 @@ module ::Ww::Rack
     time_now : Time::Span,
     time_periods : Set(Time::Span),
     time_deadlines : Set(Time::Span)
+
+  alias Advance = ContextEpoch, Hypergraph, Array(Txn) ->
+
+  def advance : Advance
+    ->(epoch : Rack::ContextEpoch, hg : Hypergraph, txns : Array(Txn)) do
+      advance(epoch, hg, txns)
+    end
+  end
 
   # Runs the main symbolic physics pass.
   def advance(epoch : ContextEpoch, hg : Hypergraph, txns : Array(Txn)) : Nil
@@ -6775,7 +6794,7 @@ module ::Ww::Rack
   # Represents a snapshot of a symbolic *world* at the *subframe* granularity.
   defrecord Subframe, world : Term
 
-  def step(ctx : Context, recognizer : Recognizer, pool : RulePool, library : Term, world : Term) : {RulePool, Slice(Frame | Subframe)}
+  def step(ctx : Context, recognizer : Recognizer, pool : RulePool, library : Term, world : Term, *, advance : Indexable(Advance) = {Rack.advance}) : {RulePool, Slice(Frame | Subframe)}
     library_root = recognizer.recognize_world(library)
 
     assembled = false
@@ -6800,7 +6819,13 @@ module ::Ww::Rack
 
     ctx.epoch do |epoch|
       _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
-      subframes, world = step(recognizer, world) { |hg, txns| advance(epoch, hg, txns) }
+
+      subframes, world = step(recognizer, world) do |hg, txns|
+        advance.each do |fn|
+          fn.call(epoch, hg, txns)
+        end
+      end
+
       _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
 
       history.concat(subframes)
@@ -6968,7 +6993,7 @@ module ::Ww::Rack
       end
 
       case node
-      in IInert, IGnd, IAutonomy
+      in IInert, IGnd
       in Mixture
         collect(rules, hg, scope, addr, node.successor)
       in Scope
@@ -7148,7 +7173,7 @@ module ::Ww::Rack
     end
 
     case node
-    in IInert, IGnd, IAutonomy
+    in IInert, IGnd
     in Mixture, Scope
       walk(hg, addr, node.successor, depth_limit, fn)
     in IParent
@@ -7172,7 +7197,7 @@ module ::Ww::Rack
     end
 
     case node
-    in IInert, IGnd, IAutonomy
+    in IInert, IGnd
     in Mixture, Scope
       walk(addr, node.successor, depth_limit, fn)
     in IParent
@@ -7348,7 +7373,7 @@ module ::Ww::Rack
 
   private def fuse_map(nodes : Hash, addr : NodeAddr, node : Node) : Nil
     case node
-    in IInert, IAutonomy, IGnd
+    in IInert, IGnd
       nodes[addr] = node.original
     in Mixture, Scope
       fuse_map(nodes, addr, node.successor)

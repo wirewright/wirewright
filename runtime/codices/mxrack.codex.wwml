@@ -931,4 +931,4 @@ highlight-high: "#524f67"
          ;;| and doesn't lose a dragging mouse once it's outside the mousearea. In our specific
          ;;| case this may occur when you do selection dragging.
          (node (@mouse [mousearea mouse_])
-           (mousearea position: drag))))
+           (mousearea position: drag opacity: fallthrough))))

@@ -4,7 +4,9 @@ module Ww::MxRack
   defrecord ResourceChanged
   defrecord MousePlugged, mouse_id : UInt64
   defrecord MouseUnplugged, mouse_id : UInt64
-  defrecord WindowReceived, session_id : UInt64, message : WindowMessage | MouseMessage | KeyboardMessage
+  defrecord WindowReceived, session_id : UInt64, message : Message
+
+  alias Message = WindowMessage | MouseMessage | KeyboardMessage
 
   alias WindowMessage = WindowSizeChanged | WindowHoverChanged | WindowFocusChanged | WindowFormChanged
 
