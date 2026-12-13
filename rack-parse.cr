@@ -11,27 +11,12 @@ require "./src/wirewright/mxrack/textoscope"
 #
 # --- MxRack ---
 #
-#   - automaton
-#     - how to route generic events (received by the root window) to windows/nodes
-#       inside automata? how should it work? now the problem is much more cleanly
-#       seen but it's still a problem
-#     - implement what was reply() before on Automaton. process() should receive visual_hits
-#       and so forth for each automaton, and we update things inside the automaton's
-#       tree according to our automaton id.
-#     - (automaton (@src @program -> (manipulate µ) -> @dst))
-#     - repr widget
-#     - how can we link everything up to replicate what we had in self-hosted MuSoma?
-#       I think we'll have to duplicate to musoma.future.wwml and implement it there.
-#
-#   - ArgvLeaf
-#
-# - mousearea position: always should compute dl, dt (what are they?!).
-#   Moreover, l: _ and t: _ are computed differently than expected, too...
-#     - zoom doesn't work;
-#     - panning and divider are buggy
+# - automaton: repr widget
 #
 # At this point, most of self-hosted MuSoma should run, except for things that
 # depend on path...reading/report
+#   - how can we link everything up to replicate what we had in self-hosted MuSoma?
+#     I think we'll have to duplicate to musoma.future.wwml and implement it there.
 #
 # --- Finalize implementation of Rack ---
 #
@@ -45,6 +30,10 @@ require "./src/wirewright/mxrack/textoscope"
 # - (hard) harmony: resource
 # - (hard) harmony: path...reading, path...report
 # - (hard) harmony: db
+#
+# Remove `rack.schema` for simplicity, it isn't used anywhere and is barely tested. We can
+# always add it later when we actually need it. Instead, introduce `rawjson` and `jsonp`
+# formats. We should also have `xml`, `html`.
 #
 # - (boring) harmony: server
 # - (boring) harmony: client
@@ -75,7 +64,12 @@ module ::Ww::MxRack
 
     @token : Term::Num
 
-    def initialize(@id : AutomatonId, @signal : BlockingSignal, @recognizer : Recognizer)
+    # Returns the *argument vector* of this automaton. The toplevel automaton's argv
+    # is obtained from command-line arguments to MxRack. Argvs of nested automata are
+    # obtained by other means -- depending on how the automaton is created and stepped.
+    getter argv : Term::Dict
+
+    def initialize(@id : AutomatonId, @signal : BlockingSignal, @recognizer : Recognizer, @argv)
       @ctx = Rack::Context.new(@signal)
       @pool = Rack::RulePool.new
       @queue = Deque(WindowEvent).new
@@ -83,9 +77,13 @@ module ::Ww::MxRack
       @repr_recognizer = ReprRecognizer.new(@token)
     end
 
+    def has_pending_events? : Bool
+      @queue.present?
+    end
+
     # Returns `true` if this automaton is not ready for quiescence.
     def pending? : Bool
-      @queue.present? || @ctx.pending?
+      has_pending_events? || @ctx.pending?
     end
 
     # Returns the nearest instant to wait for, or `nil` if no such instant exists.
@@ -102,7 +100,8 @@ module ::Ww::MxRack
     def nested(automata : Hash, key : Term) : Automaton
       nested_id = @id.append(key)
       automata.put_if_absent(nested_id) do
-        Automaton.new(nested_id, @signal, @recognizer)
+        # TODO: Should we have a way to provide argv to nested automata?
+        Automaton.new(nested_id, @signal, @recognizer, argv: Term[])
       end
     end
 
@@ -110,90 +109,219 @@ module ::Ww::MxRack
       @queue << WindowEvent.new(key, message)
     end
 
-    private def process(
-      hg : Rack::Hypergraph,
-      root : Rack::Root,
-      spec : WindowSpec,
-      wnode : WindowGroup,
-      waddr : Rack::NodeAddr,
-      focused : Bool,
-      message : Message,
-    ) : Term
-      if !focused && message.is_a?(KeyboardMessage)
-        return root.original
+    private def reflect(ixfb : InteractionFeedback, world : Term) : Term
+      root = @recognizer.recognize_world(world)
+      if root.is_a?(Rack::Inert)
+        return world
       end
 
       schedule = Rack::NodeAddrRouter::Builder(Term).new
-      blacklist = Set(Rack::NodeAddr).new
 
-      # Focus control.
-      pass do
-        next unless press = message.as?(RunePressed)
+      # Sync mouseareas with hit info.
+      Rack.walk(root, Mousearea) do |mousearea, addr|
+        id = NodeId.new(@id, addr)
 
-        case press.rune
-        when Term.of(:key, :tab)
-          MxRack.focus_next(hg, waddr, wnode) do |addr, proposal|
-            schedule[addr] = proposal
-            blacklist << addr
-          end
-        when Term.of(:key, :tab, shift: true)
-          MxRack.focus_prev(hg, waddr, wnode) do |addr, proposal|
-            schedule[addr] = proposal
-            blacklist << addr
-          end
-        when Term.of(:key, :escape)
-          MxRack.focus_escape(hg, waddr, wnode) do |addr, proposal|
-            schedule[addr] = proposal
-            blacklist << addr
-          end
+        members = Pf::Kit.stack_array(Mousearea::MouseHit, 4)
+        ixfb.hits.each do |hit|
+          next unless hit.mousearea.id == id
+          members << hit
         end
+
+        node = mousearea.original.as_d
+
+        mousearea.mice.reverse_each do |mouse|
+          next if members.any? { |member| member.mouse_id == mouse.id }
+          next if mouse.id.in?(ixfb.mice_captured)
+
+          # (mousearea ... ⏏(mouse 0)⏏ ...) -> (mousearea ... ⏏ ...)
+          node = node.replace(mouse.index...mouse.index + 1, Term.rep)
+        end
+
+        members.each do |member|
+          next if mousearea.mice.any? { |mouse| mouse.id == member.mouse_id }
+
+          # (mousearea ... ⏏) -> (mousearea ... ⏏(mouse 0)⏏)
+          #
+          # We append so as to not mess up the indices.
+          node = node.append({:mouse, member.mouse_id})
+        end
+
+        unless mousearea.is_a?(Mousearea::PositionDragWithMice) || mousearea.is_a?(Mousearea::PositionAlwaysWithMice)
+          schedule[addr] = Term.of(node)
+          next false # do not descend (it wouldn't make sense anyway, Mousearea is not a parent)
+        end
+
+        mousearea.mice.each do |mouse|
+          next unless member = members.find { |member| member.mouse_id == mouse.id }
+          next unless model = node[mouse.index]?.as_d?
+
+          if mousearea.is_a?(Mousearea::PositionDragWithMice) && !Mouse.pressed?(model)
+            # Clear dl, dt when all buttons are released.
+            node = Term.morph(node,
+              {mouse.index, :dl, nil},
+              {mouse.index, :dt, nil},
+            )
+            next
+          end
+
+          # Maintain dl, dt while one or more buttons are pressed on position: drag
+          # mice; maintain them always on position: always mice.
+          point = member.mousearea.point
+          node = Term.morph(node,
+            {mouse.index, :dl, point.x},
+            {mouse.index, :dt, point.y},
+          )
+        end
+
+        schedule[addr] = Term.of(node)
+
+        false # do not descend
       end
 
-      # Direct event message to the WindowGroup node.
-      MxRack.handle(hg, spec, wnode, waddr, message) do |addr, proposal|
-        next if addr.in?(blacklist)
-        schedule[addr] = proposal
+      # Apply assignments.
+      if assignments = ixfb.answers[@id]?
+        assignments.each do |addr, bucket|
+          next unless target = Rack::Hypergraph.descend?(root, addr)
+          next unless original = target.original.as_d? # ?!
+
+          result = original.transaction do |commit|
+            bucket.each do |key, value|
+              commit.with(key, value)
+            end
+          end
+          schedule[addr] = Term.of(result)
+        end
       end
 
       Rack.apply(root, schedule.router)
     end
 
-    private def process(windows : Slice(GlobalWindow), world : Term, focused : Bool, event : WindowEvent) : Term
-      Term.case(event.key) do
-        matchpi %{(rxid←(_*) key←(_*))} do
-          # Make sure the event is targeting a window that belongs to this automaton.
-          continue unless @id.equals?(rxid.items) { |a, b| a == b }
+    # Focus control.
+    private def focusctl(hg : Rack::Hypergraph, waddr : Rack::NodeAddr, wnode : WindowGroup, message : Message, &submit : Rack::NodeAddr, Term ->) : Nil
+      return unless message.is_a?(RunePressed)
 
-          # Find the corresponding Window object. Windows in *windows* are identified
-          # by teh full, global key.
-          window = windows.find { |candidate| candidate.key == event.key }
-          continue if window.nil?
-
-          # Find the corresponding WindowGroup node.
-          root = @recognizer.recognize_world(world)
-          continue if root.is_a?(Rack::Inert)
-
-          hg = Rack::Hypergraph.new(root)
-          continue unless receiver = WindowGroup.query?(hg, key.items, root) # ?!
-
-          wnode, waddr = receiver
-          process(hg, root, window.spec, wnode, waddr, focused, event.message)
-        end
-
-        otherwise do
-          world
-        end
+      case message.rune
+      when Term.of(:key, :tab)
+        MxRack.focus_next(hg, waddr, wnode, &submit)
+      when Term.of(:key, :tab, shift: true)
+        MxRack.focus_prev(hg, waddr, wnode, &submit)
+      when Term.of(:key, :escape)
+        MxRack.focus_escape(hg, waddr, wnode, &submit)
       end
     end
 
-    # Processes zero or one enqueued event.
-    def process(windows : Slice(GlobalWindow), world : Term, focused : Bool) : Term
-      if event = @queue.shift?
-        world = process(windows, world, focused, event)
+    # Process variant when window spec is not known (for virtual windows created by
+    # automaton...visualize).
+    private def process(hg : Rack::Hypergraph, root : Rack::Root, wnode : WindowGroup, waddr : Rack::NodeAddr, message : Message) : Term
+      schedule = Rack::NodeAddrRouter::Builder(Term).new
+      blacklist = Set(Rack::NodeAddr).new
+
+      focusctl(hg, waddr, wnode, message) do |addr, proposal|
+        schedule[addr] = proposal
+        blacklist << addr
       end
 
-      # Notice how focus transfer occurs regardless of whether the automaton
-      # is *focused*.
+      submit = ->(addr : Rack::NodeAddr, proposal : Term) do
+        return if addr.in?(blacklist)
+        schedule[addr] = proposal
+      end
+
+      ctx = MxRack::HandleContext.new(hg, wnode, waddr, submit)
+      MxRack.handle(ctx, message)
+
+      Rack.apply(root, schedule.router)
+    end
+
+    # Process variant with known window spec (for OS windows created by the implicit
+    # toplevel automaton).
+    private def process(hg : Rack::Hypergraph, root : Rack::Root, spec : WindowSpec, wnode : WindowGroup, waddr : Rack::NodeAddr, message : Message) : Term
+      schedule = Rack::NodeAddrRouter::Builder(Term).new
+      blacklist = Set(Rack::NodeAddr).new
+
+      focusctl(hg, waddr, wnode, message) do |addr, proposal|
+        schedule[addr] = proposal
+        blacklist << addr
+      end
+
+      submit = ->(addr : Rack::NodeAddr, proposal : Term) do
+        return if addr.in?(blacklist)
+        schedule[addr] = proposal
+      end
+
+      ctx = MxRack::HandleContext.new(hg, wnode, waddr, submit)
+      if message.is_a?(WindowMessage)
+        MxRack.handle(ctx, spec, message)
+      else
+        MxRack.handle(ctx, message)
+      end
+
+      Rack.apply(root, schedule.router)
+    end
+
+    # Handles one window event for the toplevel automaton (i.e., assuming real OS windows).
+    #
+    # NOTE: This must only be called on the toplevel automaton.
+    def process(windows : Slice(GlobalWindow), ixfb : InteractionFeedback, world : Term) : Term
+      assert @id.empty?
+
+      world = reflect(ixfb, world)
+
+      pass do
+        next unless event = @queue.shift?
+        next unless receiver = event.key.as_itemsonly_d?
+
+        # Find the corresponding Window object.
+        next unless window = windows.find { |candidate| candidate.key == receiver }
+
+        # Find the corresponding WindowGroup node.
+        root = @recognizer.recognize_world(world)
+        next if root.is_a?(Rack::Inert)
+
+        hg = Rack::Hypergraph.new(root)
+        next unless row = WindowGroup.query?(hg, receiver.items, root) # ?!
+
+        wnode, waddr = row
+        world = process(hg, root, window.spec, wnode, waddr, event.message)
+      end
+
+      MxRack.focus_transfer(@recognizer, world)
+    end
+
+    # Handles one window event for a nested automaton (automaton...process).
+    #
+    # NOTE: This must only be called on a nested automaton.
+    def process(world : Term, ixfb : InteractionFeedback, focus : Term?) : Term
+      assert @id.present?
+
+      world = reflect(ixfb, world)
+
+      pass do
+        next unless event = @queue.shift?
+
+        message = event.message
+
+        # This automaton's windows are virtual and can even be nonexistent
+        # (as in, no corresponding automaton...visualize). In any case,
+        # the only events we can handle are those not pertaining to windows;
+        # and *focus* is used to decide which window to deliver the event to.
+        # If it is unavailable, the event is dropped; window events are
+        # similarly dropped.
+        next unless focus = focus.as_d?
+        next if message.is_a?(WindowMessage)
+
+        root = @recognizer.recognize_world(world)
+        next if root.is_a?(Rack::Inert)
+
+        hg = Rack::Hypergraph.new(root)
+        # Notice how we find the *focused* window, not the one from `event.key`. The latter
+        # doesn't concern us at all here, because it refers to the toplevel OS window that
+        # originally received the event.
+        next unless row = WindowGroup.query?(hg, focus.items, root) # ?!
+
+        wnode, waddr = row
+        world = process(hg, root, wnode, waddr, message)
+      end
+
       MxRack.focus_transfer(@recognizer, world)
     end
 
@@ -223,12 +351,31 @@ module ::Ww::MxRack
     end
   end
 
+  def manipulate(matchee : Term, addr : Rack::NodeAddr, backsys : Slice({Term, Term}), index : UInt32) : Term
+    if index == addr.size
+      return M1.backmap(backsys, matchee)
+    end
+
+    unless dict = matchee.as_d?
+      return matchee
+    end
+
+    key = addr[index]
+    unless value0 = dict[key]?
+      return matchee
+    end
+
+    value1 = manipulate(value0, addr, backsys, index + 1)
+    Term.of(dict.with(key, value1))
+  end
+
   class Automaton
     defcase FrameContext,
       distill_cache : Visualize::DistillCache,
       microfold : Microfold::Codex,
       automata : Hash(AutomatonId, Automaton),
       windows : Slice(GlobalWindow),
+      ixfb : InteractionFeedback,
       library : Term
 
     def self.advance(frame : FrameContext, host : Automaton) : Rack::Advance
@@ -238,6 +385,11 @@ module ::Ww::MxRack
     end
 
     def self.advance(frame : FrameContext, host : Automaton, hg : Rack::Hypergraph, txns : Array(Rack::Txn)) : Nil
+      hg.each(ArgvLeaf) do |argv_leaf|
+        # (argv ⏏)
+        txns << Rack.txn(argv_leaf, {1, host.argv})
+      end
+
       hg.each(AutomatonPrint) do |au|
         next unless input = hg.occupied_place?(au.addr, au.node.src)
         next unless output = hg.empty_place?(au.addr, au.node.dst)
@@ -267,42 +419,76 @@ module ::Ww::MxRack
         )
       end
 
-      hg.each(AutomatonProcess) do |au|
+      hg.each(AutomatonManipulate) do |au|
+        next unless program = hg.occupied_place?(au.addr, au.node.program)
         next unless input = hg.occupied_place?(au.addr, au.node.src)
         next unless output = hg.empty_place?(au.addr, au.node.dst)
 
-        focused = false
-        if focus = hg.occupied_place?(au.addr, au.node.focus)
-          focused = M1.probe?(Term[], au.node.pattern, focus.value)
+        Term.matchpi?(program.value, %{(addrQ←(_*) _*)}) do
+          next unless addr = Rack::NodeAddr.new?(addrQ.as_d)
+
+          backsysQ = program.value.items.move(1)
+          backsys = backsysQ.to_compact_readonly_slice do |item|
+            Term.matchpi?(item, %{[backmap pattern_ backspec_]}) do
+              {pattern, backspec}
+            end
+          end
+
+          world0 = input.value
+          world1 = MxRack.manipulate(world0, addr, backsys, index: 0u32)
+
+          txns << Rack.txn(
+            input.write(Term.rep),
+            output.write(Term.rep(world1)),
+          )
         end
-
-        guest = host.nested(frame.automata, au.node.key)
-
-        world0 = input.value
-        world1 = guest.process(frame.windows, world0, focused)
-
-        txns << Rack.txn(
-          input.write(Term.rep),
-          output.write(Term.rep(world1)),
-        )
       end
 
       hg.each(AutomatonStep) do |au|
         next unless input = hg.occupied_place?(au.addr, au.node.src)
         next unless output = hg.empty_place?(au.addr, au.node.dst)
+        focus = hg.occupied_place?(au.addr, au.node.focus).try(&.value)
 
         guest = host.nested(frame.automata, au.node.key)
 
         world0 = input.value
-        world1 = guest.step(frame, world0)
+        world1 = guest.process(world0, frame.ixfb, focus)
+        world2 = guest.step(frame, world1)
+
+        world_fingerprint = Term.digest(world2)
+
+        # Clog if there's no change.
+        clog = false
+        pass do
+          next if guest.has_pending_events?
+          next unless au.node.last_wrote? == world_fingerprint
+
+          # NOTE: If *guest* defines some timers and similar, they will be picked
+          # up by the outermost run loop, and waited for. When the wait expires,
+          # the run loop will evaluate the circuit again. It will descend down here
+          # and fire process() and step() on *guest*. If they manage to change the circuit,
+          # this block will be skipped, and the automaton will unclog. Otherwise,
+          # the automaton will remain clogged.
+
+          clog = true
+        end
+
+        next if clog
 
         txns << Rack.txn(
+          # (automaton _ ⏏)
+          Rack.txn(au, {2, world_fingerprint}),
           input.write(Term.rep),
-          output.write(Term.rep(world1)),
+          output.write(Term.rep(world2)),
         )
       end
     end
   end
+
+  defrecord InteractionFeedback,
+    answers : Hash(AutomatonId, Hash(Rack::NodeAddr, Array({Term, Term}))),
+    hits : Slice(Mousearea::MouseHit),
+    mice_captured : Set(UInt64)
 
   class Machine
     defrecord CodexDocumentSet,
@@ -318,7 +504,7 @@ module ::Ww::MxRack
       @signal : BlockingSignal,
       @eventq : EventQueue,
       @argconf : ArgConf,
-      @argv : Term,
+      @argv : Term::Dict,
       @mpq : MediaProgramQueue,
       @wm : WindowManager,
     )
@@ -490,8 +676,7 @@ module ::Ww::MxRack
         end
       end
 
-      # pp! visual_answers
-      # pp! visual_hits
+      ixfb = InteractionFeedback.new(visual_answers, visual_hits.to_unsafe_readonly_slice!, mice_captured)
 
       # TODO: This is fairly slow even in noop cases, check out why? The example
       # I tried is a single $Input, it takes 500µs-1ms per frame even when just
@@ -505,11 +690,11 @@ module ::Ww::MxRack
         next unless microfold = @microfold # Microfold codex must be initialized
 
         root_id = AutomatonId.empty
-        root_automaton = @automata.put_if_absent(root_id) { Automaton.new(root_id, @signal, @recognizer) }
+        root_automaton = @automata.put_if_absent(root_id) { Automaton.new(root_id, @signal, @recognizer, @argv) }
 
         library = @codices.mxrack.latest.document
-        frame_context = Automaton::FrameContext.new(@distill_cache, microfold, @automata, @windows, library)
-        @draft.set(root_automaton.process(@windows, @draft.latest, focused: true))
+        @draft.set(root_automaton.process(@windows, ixfb, @draft.latest))
+        frame_context = Automaton::FrameContext.new(@distill_cache, microfold, @automata, @windows, ixfb, library)
         @draft.set(root_automaton.step(frame_context, @draft.latest))
       end
 

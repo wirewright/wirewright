@@ -464,6 +464,7 @@ module ::Ww::Rack
       SigAutomatonPrint
       SigAutomatonProcess
       SigAutomatonStep
+      SigAutomatonManipulate
 
       SigReprGnd
     {% end %}

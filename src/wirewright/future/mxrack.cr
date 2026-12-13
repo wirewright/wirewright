@@ -718,7 +718,7 @@ module Ww::MxRack
 
     # Represents a mousearea `Hit` that was made by a specific mouse, namely
     # one with the given *mouse id*.
-    defrecord MouseHit, mouse_id : UInt64, hit : Hit
+    defrecord MouseHit, mouse_id : UInt64, mousearea : Hit
 
     defrecord Hit,
       id : NodeId,
@@ -893,42 +893,16 @@ module Ww::MxRack
 
     getter original : Term
     getter key : Term
+    getter focus : Term
     getter src : Term
     getter dst : Term
+    getter? last_wrote : Term?
 
-    def initialize(@original, @key, @src, @dst)
+    def initialize(@original, @key, @focus, @src, @dst, @last_wrote)
     end
 
     def self.signature : Rack::NodeSignature
       Rack::NodeSignature::SigAutomatonStep
-    end
-
-    def merge_policy : Rack::MergePolicy
-      Rack::MergeDiff.new(0u32)
-    end
-
-    def each_edge(& : Term ->) : Nil
-      yield src
-      yield dst
-    end
-  end
-
-  # Representation of the `process` function variant of the `mxrack.automaton` node.
-  class AutomatonProcess
-    include Rack::IGnd
-
-    getter original : Term
-    getter key : Term
-    getter focus : Term
-    getter pattern : M1::Op::Any
-    getter src : Term
-    getter dst : Term
-
-    def initialize(@original, @key, @focus, @pattern, @src, @dst)
-    end
-
-    def self.signature : Rack::NodeSignature
-      Rack::NodeSignature::SigAutomatonProcess
     end
 
     def merge_policy : Rack::MergePolicy
@@ -990,6 +964,34 @@ module Ww::MxRack
 
     def each_edge(& : Term ->) : Nil
       yield src
+      yield dst
+    end
+  end
+
+  # Representation of the `manipulate` function variant of the `mxrack.automaton` node.
+  class AutomatonManipulate
+    include Rack::IGnd
+
+    getter original : Term
+    getter key : Term
+    getter src : Term
+    getter program : Term
+    getter dst : Term
+
+    def initialize(@original, @key, @src, @program, @dst)
+    end
+
+    def self.signature : Rack::NodeSignature
+      Rack::NodeSignature::SigAutomatonManipulate
+    end
+
+    def merge_policy : Rack::MergePolicy
+      Rack::MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+      yield src
+      yield program
       yield dst
     end
   end
@@ -1073,9 +1075,45 @@ module Ww::MxRack
         end
       end
 
+      # - a mouse *joins* a mousearea when it enters its visual bounds
+      # - a mouse *leaves* a mousearea when it escapes its visual bounds
+      # - a mouse with one or more buttons pressed is *captured* by its mousearea
+      # - a captured mouse doesn't leave its mousearea when it leaves the mousearea's
+      #   bounds. only after the buttons are all released, does the mouse leave its
+      #   mousearea -- assuming the buttons are released over a point outside of
+      #   the mousearea's visual bounds -- and possibly join another one.
+      # - A mousearea offers a live view of mice that are currently over it. A mousearea
+      #   is effectively a live collection of models of hardware mice (usually just one mouse).
+      #   Each model looks like the standalone mouse device `mxrack.mouse`, except the argument
+      #   is not a *filter* but an actual mouse id (so `*` will never appear).
+      # - With position: never, each mouse will only provide information about the buttons
+      #   that are currently held.
+      # - Within a position: drag mousearea, on mouse drag (mouse move with one or more buttons held),
+      #   a mouse will provide information about its screen-space position (`l: _number`, `t: _number`)
+      #   and its mousearea-space position (`dl: _`, `dt: _`). For the latter, imagine the mousearea
+      #   as a transparent box. Mouseareas are affected by layout, have size, and so forth. More importantly,
+      #   mouseareas can be occluded: a mousearea underneath a text or a rectangle is said to be *occluded*,
+      #   that is, in a sense, invisible, and therefore, it cannot be interacted with. You are expected to
+      #   put mouseareas on top of the relevant content, most often using Microfold's `flow-none` or `mxrack.box`,
+      #   using the `scenery.z-stack` node, or by other means. All of `l: _`, `t: _`, `dl: _`, and `dt: _`
+      #   are cleared when the mouse buttons are released -- assuming the mouse remains over the mousearea.
+      # - Within a position: always mousearea, a mouse will provide information about its screen-space (`l: _`, `t: _`)
+      #   and mousearea-space position (`dl: _`, `dt: _`) at all times -- subject to standard mousearea semantics, namely,
+      #   *while the mouse is over the mousearea*.
+      # - Note that while a captured mouse is outside its mousearea's bounds, its `dl: _` and `dt: _` are
+      #   not going to be updated.
+      # - Mouseareas have *opacity*. *Opacity* defines how a mousearea occludes mouseareas below it.
+      # - A *transparent* mousearea doesn't occlude mouseareas below it: it is "penetrable". Both it
+      #   and the mousearea(s) below it, if any, receive views of hovering mice.
+      # - A *fallthrough* mousearea looks at whether a hovering mouse is hovering over an *opaque*
+      #   mousearea below it. If so, it "cedes" the mouse to the lower mousearea. Otherwise, it handles
+      #   the mouse itself. If there's a "stack" of fallthrough mouseareas, either an opaque mousearea
+      #   at the bottom claims the view of the hovering mouse, or *all* fallthrough mouseareas along
+      #   the path do.
+      # - An *opaque* mousearea occludes all mouseareas below it.
       matchpi(<<-'WWML') do
       (mousearea _*
-        ⍊ position_: (%optional never (%any never always drag))
+        ⍊ position_: (%optional never (%any never drag always))
           opacity_: (%optional opaque (%any transparent fallthrough opaque)))
       WWML
         miceQ = original.items.move(1)
@@ -1168,13 +1206,13 @@ module Ww::MxRack
         AutomatonPrint.new(original, key, src, dst)
       end
 
-      matchpi %{[automaton ((@focus_ patternQ_) @src_ -> (process key_) -> @dst_)]} do
-        pattern = M1.operator(patternQ)
-        AutomatonProcess.new(original, key, focus, pattern, src, dst)
+      matchpi %{[automaton (@src_ @program_ -> (manipulate key_) -> @dst_)]} do
+        AutomatonManipulate.new(original, key, src, program, dst)
       end
 
-      matchpi %{[automaton (@src_ -> (step key_) -> @dst_)]} do
-        AutomatonStep.new(original, key, src, dst)
+      matchpi %{[automaton (@focus_ @src_ -> (step key_) -> @dst_) _?]} do
+        last_wrote = original[2]?
+        AutomatonStep.new(original, key, focus, src, dst, last_wrote)
       end
 
       matchpi %{[head_ _*]} do
@@ -2211,8 +2249,7 @@ module Ww::MxRack
       # Keys collide! Suppress all colliding windows.
       next unless window_keys.nil? || window_keys.count(staging_window.key) == 1
 
-      global_key = Term.of(staging_window.id.automaton, staging_window.key)
-      GlobalWindow.new(global_key, staging_window.spec, staging_window.scenery)
+      GlobalWindow.new(Term.of(staging_window.key), staging_window.spec, staging_window.scenery)
     end
   end
 
@@ -2233,13 +2270,12 @@ module Ww::MxRack
   # :nodoc:
   defrecord HandleContext,
     hg : Rack::Hypergraph,
-    spec : WindowSpec,
     node : WindowGroup,
     addr : Rack::NodeAddr,
     submit : Rack::NodeAddr, Term ->
 
-  private def handle(ctx : HandleContext, message : WindowHoverChanged) : Nil
-    if ctx.spec.flags.wants_hover?
+  def handle(ctx : HandleContext, spec : WindowSpec, message : WindowHoverChanged) : Nil
+    if spec.flags.wants_hover?
       ctx.submit.call(ctx.addr, Term.morph(ctx.node.original, {:hover, message.hover}))
     end
 
@@ -2254,26 +2290,26 @@ module Ww::MxRack
       end
 
       # Clear `mousearea` nodes when window loses all mice.
-      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea) do |mousearea, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::WithMice) do |mousearea, addr|
         ctx.submit.call(addr, Term.of(mousearea.original.replace(1u32...mousearea.original.uitemsize, Term.rep)))
       end
     end
   end
 
-  private def handle(ctx : HandleContext, message : WindowFocusChanged) : Nil
-    if ctx.spec.flags.wants_focus?
+  def handle(ctx : HandleContext, spec : WindowSpec, message : WindowFocusChanged) : Nil
+    if spec.flags.wants_focus?
       ctx.submit.call(ctx.addr, Term.morph(ctx.node.original, {:focus, message.focus}))
     end
   end
 
-  private def handle(ctx : HandleContext, message : WindowFormChanged) : Nil
-    if ctx.spec.flags.wants_form?
+  def handle(ctx : HandleContext, spec : WindowSpec, message : WindowFormChanged) : Nil
+    if spec.flags.wants_form?
       ctx.submit.call(ctx.addr, Term.morph(ctx.node.original, {:form, MxRack.transcribe(message.form)}))
     end
   end
 
-  private def handle(ctx : HandleContext, message : WindowSizeChanged) : Nil
-    return unless ctx.spec.flags.wants_size?
+  def handle(ctx : HandleContext, spec : WindowSpec, message : WindowSizeChanged) : Nil
+    return unless spec.flags.wants_size?
 
     ctx.submit.call(ctx.addr,
       Term.morph(ctx.node.original,
@@ -2283,7 +2319,7 @@ module Ww::MxRack
     )
   end
 
-  private def handle(ctx : HandleContext, message : MouseMoved) : Nil
+  def handle(ctx : HandleContext, message : MouseMoved) : Nil
     WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
@@ -2307,7 +2343,7 @@ module Ww::MxRack
     end
   end
 
-  private def handle(ctx : HandleContext, message : MouseDragged) : Nil
+  def handle(ctx : HandleContext, message : MouseDragged) : Nil
     WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionDrag) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
@@ -2321,8 +2357,8 @@ module Ww::MxRack
 
     WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionDragWithMice) do |mousearea, addr|
       next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
-      # Let the hit machinery define dl: _ and dt: _ first. Only then should we stream
-      # l: _ and t: _.
+      # Let Automaton#reflect() machinery define dl: _ and dt: _ first. Only then should we
+      # stream l: _ and t: _.
       next unless model = mousearea.original[mouse.index]?.as_d?
       next unless model.includes?(:dl) && model.includes?(:dt)
 
@@ -2335,7 +2371,7 @@ module Ww::MxRack
     end
   end
 
-  private def handle(ctx : HandleContext, message : MouseButtonPressed) : Nil
+  def handle(ctx : HandleContext, message : MouseButtonPressed) : Nil
     WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
@@ -2349,7 +2385,7 @@ module Ww::MxRack
     end
   end
 
-  private def handle(ctx : HandleContext, message : MouseButtonReleased) : Nil
+  def handle(ctx : HandleContext, message : MouseButtonReleased) : Nil
     WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
@@ -2373,18 +2409,18 @@ module Ww::MxRack
       repr = repr.without(message.button)
 
       pass do
-        next unless mousearea.is_a?(Mousearea::PositionDrag)
         next if Mouse.pressed?(repr)
+        next unless mousearea.is_a?(Mousearea::PositionDrag)
 
-        # Clear drag l, t, dl, dt when all mouse buttons are released.
-        repr = repr.without(:l).without(:t).without(:dl).without(:dt)
+        # Clear drag l, t when all mouse buttons are released.
+        repr = repr.without(:l).without(:t)
       end
 
       ctx.submit.call(addr, Term.morph(mousearea.original, {mouse.index, repr}))
     end
   end
 
-  private def handle(ctx : HandleContext, message : KeyPressed | RunePressed) : Nil
+  def handle(ctx : HandleContext, message : KeyPressed | RunePressed) : Nil
     case message
     in KeyPressed  then repr = message.key
     in RunePressed then repr = message.rune
@@ -2420,7 +2456,7 @@ module Ww::MxRack
     end
   end
 
-  private def handle(ctx : HandleContext, message : KeyReleased | RuneReleased) : Nil
+  def handle(ctx : HandleContext, message : KeyReleased | RuneReleased) : Nil
     case message
     in KeyReleased  then repr = message.key
     in RuneReleased then repr = message.rune
@@ -2441,18 +2477,6 @@ module Ww::MxRack
       index += 1 # Adjust for move(1) above.
       ctx.submit.call(addr, Term.of(original.replace(index...index + 1, Term.rep)))
     end
-  end
-
-  def handle(
-    hg : Rack::Hypergraph,
-    spec : WindowSpec,
-    node : WindowGroup,
-    addr : Rack::NodeAddr,
-    message : Message,
-    &submit : Rack::NodeAddr, Term ->
-  ) : Nil
-    ctx = HandleContext.new(hg, spec, node, addr, submit)
-    handle(ctx, message)
   end
 
   private def focus_transfer!(schedule, hg : Rack::Hypergraph, addr : Rack::NodeAddr, node : WindowGroup) : Nil
@@ -2891,7 +2915,7 @@ module Ww::MxRack
   end
 
   # A low-level programmatic entry point to MxRack.
-  def run(outp : IO, signal : BlockingSignal, eventq : EventQueue, argconf : ArgConf, argv : Term) : Nil
+  def run(outp : IO, signal : BlockingSignal, eventq : EventQueue, argconf : ArgConf, argv : Term::Dict) : Nil
     Console.display(outp, Console::MxBanner.new)
 
     # NOTE: *mpq* is short for *media program queue*.
@@ -2927,6 +2951,11 @@ module Ww::MxRack
     --live
       EXPERIMENTAL: Watch for changes to the seed source and attempt to merge them.
       Failed merges prompt full reload.
+      Please note that in some circumstances you will have to do a full reload,
+      because not all changes derived from WwML source code can be sanely merged
+      into a running circuit. On the other hand, the best way to live-edit
+      circuits is essentially to do what MuSoma does: to have an editor inside it
+      and command/"drive" it remotely.
 
   CIRCUIT ARGS
     Circuit arguments are passed to the circuit. They can be accessed through
@@ -2942,10 +2971,10 @@ module Ww::MxRack
   def run(outp : IO, signal : BlockingSignal, eventq : EventQueue, args : Array(String)) : Nil
     if argsep = args.index { |arg| arg == "--" }
       args_conf = args[...argsep]
-      argv = Term.of(args[argsep + 1..])
+      argv = Term[args[argsep + 1..]]
     else
       args_conf = args.dup
-      argv = Term.of
+      argv = Term[]
     end
 
     flags = ArgFlags::None
