@@ -490,9 +490,9 @@ module Ww::MxRack
       #
       # > The amount scrolled horizontally, positive to the right and negative to the left.
       if event.dx < 0
-        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-left"), (-event.dx).to_u32, event.x, event.y)
+        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-l"), (-event.dx).to_u32, event.x, event.y)
       elsif event.dx > 0
-        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-right"), event.dx.to_u32, event.x, event.y)
+        pressed << MouseButtonPressed.new(event.mouse_id, Term.of(:"wheel-r"), event.dx.to_u32, event.x, event.y)
       end
 
       pressed.each do |message|

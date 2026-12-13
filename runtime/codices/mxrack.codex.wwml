@@ -780,13 +780,13 @@ highlight-high: "#524f67"
              <> {(n): (), scroll-signal: (scroll 0 ^(* n 10))}
 
            ;; Scroll left.
-           {¦ mouse: {¦ wheel-left: ±n} -scroll-signal_}
+           {¦ mouse: {¦ wheel-l: ±n} -scroll-signal_}
              <> {(n): (), scroll-signal: (scroll ^(* n -10) 0)}
            {¦ shift mouse: {¦ wheel-up: ±n} -scroll-signal_}
              <> {(n): (), scroll-signal: (scroll ^(* n -10) 0)}
 
            ;; Scroll right.
-           {¦ mouse: {¦ wheel-right: ±n} -scroll-signal_}
+           {¦ mouse: {¦ wheel-r: ±n} -scroll-signal_}
              <> {(n): (), scroll-signal: (scroll ^(* n 10) 0)}
            {¦ shift mouse: {¦ wheel-dn: ±n} -scroll-signal_}
              <> {(n): (), scroll-signal: (scroll ^(* n 10) 0)}∥)
