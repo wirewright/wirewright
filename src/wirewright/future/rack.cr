@@ -4539,6 +4539,26 @@ module ::Ww::Rack
         Rewriter::RegimeTemplate.new(original, template, templateQ, rewriter, cache, nop)
       end
 
+      matchpi %{[rewriter (%group data_ [step _ _*] _*)]} do
+        keys = Set(Term).new
+        steps = original.items.move(1)
+        steps.each do |step|
+          keys.concat(keyset(step.items.move(2)))
+        end
+
+        specQ = Term.of(:chainR)
+        templateQ = Term::Dict.build do |commit|
+          keys.each do |key|
+            commit.with(key, {:edge, key})
+          end
+        end
+
+        template = EdgeTemplate.recognize(templateQ)
+        rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
+        nop = SyncLRU(Term::Str, Bool).new(capacity: 8)
+        Rewriter::RegimeTemplate.new(original, template, templateQ, rewriter, cache, nop)
+      end
+
       matchpi %{[fs @query_ @reply_]} do
         Fs.new(original, query, reply)
       end

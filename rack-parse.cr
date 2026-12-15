@@ -11,8 +11,6 @@ require "./src/wirewright/mxrack/textoscope"
 #
 # --- MxRack ---
 #
-# - automaton: repr widget
-#
 # At this point, most of self-hosted MuSoma should run, except for things that
 # depend on path...reading/report
 #   - how can we link everything up to replicate what we had in self-hosted MuSoma?
@@ -107,6 +105,14 @@ module ::Ww::MxRack
 
     def enqueue(key : Term, message : Message) : Nil
       @queue << WindowEvent.new(key, message)
+    end
+
+    # Discards *all* pending events. This is typically done while the automaton is
+    # paused (has no charge). Otherwise automata would behave like a "spring",
+    # collecting *a lot* of events until they are unpaused (compressing the "spring"),
+    # then processing them for a very long time (releasing it).
+    def discard : Nil
+      @queue.clear
     end
 
     private def reflect(ixfb : InteractionFeedback, world : Term) : Term
@@ -328,8 +334,9 @@ module ::Ww::MxRack
     # Returns the representation of *world* according to this automaton.
     #
     # See also: `MxRack.repr`.
-    def repr(world : Term) : Term
-      MxRack.repr(@repr_recognizer, @token, world)
+    def repr(distill_cache : Visualize::DistillCache, microfold : Microfold::Codex, world : Term) : Term
+      distill_ctx = Visualize::DistillContext.new(distill_cache, microfold)
+      MxRack.repr(@id, @repr_recognizer, distill_ctx, @token, world)
     end
 
     # Returns the windows found in this automaton.
@@ -396,7 +403,7 @@ module ::Ww::MxRack
 
         guest = host.nested(frame.automata, au.node.key)
 
-        repr = guest.repr(input.value)
+        repr = guest.repr(frame.distill_cache, frame.microfold, input.value)
 
         txns << Rack.txn(
           input.write(Term.rep),
@@ -438,6 +445,7 @@ module ::Ww::MxRack
           world1 = MxRack.manipulate(world0, addr, backsys, index: 0u32)
 
           txns << Rack.txn(
+            program.write(Term.rep),
             input.write(Term.rep),
             output.write(Term.rep(world1)),
           )
@@ -445,11 +453,24 @@ module ::Ww::MxRack
       end
 
       hg.each(AutomatonStep) do |au|
+        next if au.node.inhibitors.any? { |inhibitor| !!hg.occupied_place?(au.addr, inhibitor) }
+
+        next unless charge = hg.occupied_place?(au.addr, au.node.charge)
         next unless input = hg.occupied_place?(au.addr, au.node.src)
         next unless output = hg.empty_place?(au.addr, au.node.dst)
+        next unless frame_place = hg.empty_place?(au.addr, au.node.frame)
         focus = hg.occupied_place?(au.addr, au.node.focus).try(&.value)
 
         guest = host.nested(frame.automata, au.node.key)
+
+        unless charge.value == Term[:∞]
+          next unless charge_amt = charge.value.as_n?
+
+          unless charge_amt > Term[0]
+            guest.discard
+            next
+          end
+        end
 
         world0 = input.value
         world1 = guest.process(world0, frame.ixfb, focus)
@@ -475,11 +496,19 @@ module ::Ww::MxRack
 
         next if clog
 
+        charge_patch = Rack.txn
+        if charge_amt
+          charge_patch = charge.write(Term.rep_of(charge_amt - 1))
+        end
+
         txns << Rack.txn(
           # (automaton _ ⏏)
           Rack.txn(au, {2, world_fingerprint}),
           input.write(Term.rep),
           output.write(Term.rep(world2)),
+          # TODO: write a list of subframes?
+          frame_place.write(Term.rep(world0)),
+          charge_patch,
         )
       end
     end

@@ -591,7 +591,6 @@ module Ww::MxRack
 
     getter original : Term
     getter keys : Slice(Key)
-    # getter focus : Focus
     getter? runic : Bool
 
     def initialize(@original, @keys, @runic)
@@ -893,12 +892,15 @@ module Ww::MxRack
 
     getter original : Term
     getter key : Term
+    getter inhibitors : Slice(Term)
     getter focus : Term
+    getter charge : Term
     getter src : Term
+    getter frame : Term
     getter dst : Term
     getter? last_wrote : Term?
 
-    def initialize(@original, @key, @focus, @src, @dst, @last_wrote)
+    def initialize(@original, @key, @inhibitors, @focus, @charge, @src, @frame, @dst, @last_wrote)
     end
 
     def self.signature : Rack::NodeSignature
@@ -910,8 +912,13 @@ module Ww::MxRack
     end
 
     def each_edge(& : Term ->) : Nil
+      inhibitors.each do |inhibitor|
+        yield inhibitor
+      end
       yield focus
+      yield charge
       yield src
+      yield frame
       yield dst
     end
   end
@@ -1210,9 +1217,9 @@ module Ww::MxRack
         AutomatonManipulate.new(original, key, src, program, dst)
       end
 
-      matchpi %{[automaton (@focus_ @src_ -> (step key_) -> @dst_) _?]} do
+      matchpi %{[automaton ((not (%group inhibitors_ (%past @_ min: 0))) (@focus_ @charge_) @src_ -> (step key_) -> @frame_ @dst_) _?]} do
         last_wrote = original[2]?
-        AutomatonStep.new(original, key, focus, src, dst, last_wrote)
+        AutomatonStep.new(original, key, inhibitors.items.to_readonly_slice(&.itself), focus, charge, src, frame, dst, last_wrote)
       end
 
       matchpi %{[head_ _*]} do
@@ -2226,6 +2233,59 @@ module Ww::MxRack
 
       windows.to_unsafe_readonly_slice!
     end
+
+    def widgets(node : SituatedLeaf) : Term::Rep
+      # Fast path
+      if node.questions.empty?
+        return Term.rep(node.original)
+      end
+
+      # E.g. (p "Hello World" ?w: _)
+
+      assert dict = node.original.as_d?
+
+      # Replace question pair values with path so that we can reference back
+      # from Scenery::Scene.
+      dict = dict.transaction do |commit|
+        idQ = NodeId.quote(node.id)
+        node.questions.each do |question|
+          commit.with(question.name, idQ)
+        end
+      end
+
+      Term.rep_of(dict)
+    end
+
+    def widgets(node : SituatedMousearea) : Term::Rep
+      hitarea = Term.of(:hitarea, {NodeId.quote(node.id), MxRack::Mousearea::Opacity.quote(node.opacity)})
+      Term.rep(hitarea)
+    end
+
+    def widgets(node : SituatedGroup) : Term::Rep
+      repr = node.pairspart.transaction do |commit|
+        # Replace question pair values with path so that we can reference back
+        # from Scenery::Scene.
+        idQ = NodeId.quote(node.id)
+        node.questions.each do |question|
+          commit.with(question.name, idQ)
+        end
+
+        commit << node.head
+        node.children.each do |child|
+          commit.concat(widgets(child))
+        end
+      end
+
+      Term.rep_of(repr)
+    end
+
+    def widgets(node : SituatedWindow) : Term::Rep
+      Term.rep
+    end
+
+    def widgets(situated_roots : Slice(SituatedNode)) : Term::Rep
+      Term.flatten(situated_roots) { |root| widgets(root) }
+    end
   end
 
   def windows(cache : Visualize::DistillCache, microfold : Microfold::Codex, id : NodeId, root : Rack::Root) : Slice(GlobalWindow)
@@ -3170,30 +3230,65 @@ module Ww::MxRack
     false # not editing
   end
 
-  def repr(token : Term::Num, addr : Rack::NodeAddr, node : Rack::IInert) : Term
+  defrecord ReprContext,
+    distill : Visualize::DistillContext,
+    components : Visualize::ComponentArray,
+    hg : Rack::Hypergraph,
+    token : Term::Num
+
+  def repr(ctx : ReprContext, id : NodeId, node : Rack::IInert) : Term
     Term.of(:inert, node.original)
   end
 
-  def repr(token : Term::Num, addr : Rack::NodeAddr, node : Rack::IGnd) : Term
-    Term.of(:gnd, node.original, addr: addr)
+  def repr(ctx : ReprContext, id : NodeId, node : Rack::IGnd) : Term
+    Term.of(:gnd, node.original, addr: id.addr)
   end
 
-  def repr(token : Term::Num, addr : Rack::NodeAddr, node : Rack::Mixture) : Term
+  def repr(ctx : ReprContext, id : NodeId, node : Rack::Mixture) : Term
     Term.of(:inert, node.original)
   end
 
-  def repr(token : Term::Num, addr : Rack::NodeAddr, node : Rack::Scope) : Term
-    repr(token, addr, node.successor)
+  def repr(ctx : ReprContext, id : NodeId, node : Rack::Scope) : Term
+    repr(ctx, id, node.successor)
   end
 
-  def repr(token : Term::Num, addr : Rack::NodeAddr, node : Rack::IParent) : Term
+  def term_path?(circuit : Rack::ICircuit, addr : Rack::NodeAddr) : Bool
+    true # TODO
+  end
+
+  def repr(ctx : ReprContext, id : NodeId, node : Rack::IParent) : Term
+    # If there is a passable path to this `widget` node, we visualize it. If there is
+    # no such path (e.g. widget is inside a supervisor template), we simply render
+    # the `widget` as a parent.
+    pass do
+      next unless node.is_a?(Widget)
+      next unless term_path?(ctx.hg.root, id.addr)
+      next if editing?(node.original, ctx.token)
+
+      distilled_roots = Visualize.distill(ctx.distill, ctx.components, node).to_readonly_slice do |root|
+        Visualize::AutomatonIdStep.wrap(id.automaton, Visualize::AddrStep.wrap(id.addr, root))
+      end
+
+      instance_roots = Visualize.instantiate(ctx.hg, distilled_roots)
+      situated_roots = Visualize.situate(instance_roots)
+      visuals = Visualize.widgets(situated_roots)
+
+      repr = Term::Dict.build do |commit|
+        commit << :widget
+        commit.with(:addr, id.addr)
+        commit.concat(visuals)
+      end
+
+      return Term.of(repr)
+    end
+
     repr = Term::Dict.build do |commit|
       commit << :parent
-      commit.with(:addr, addr)
+      commit.with(:addr, id.addr)
       commit.with(:reference, node.original)
 
       # Mark parents that contain the editor with editing: true.
-      if editing?(node.original, token)
+      if editing?(node.original, ctx.token)
         commit.with(:editing, true)
       end
 
@@ -3204,22 +3299,26 @@ module Ww::MxRack
         end
 
         child = node.fanout[index - node.fanout.begin]
-        commit << repr(token, addr.append(index), child)
+        commit << repr(ctx, id.append(index), child)
       end
     end
 
     Term.of(repr)
   end
 
-  def repr(token : Term::Num, addr : Rack::NodeAddr, node : Rack::Guard) : Term
+  def repr(ctx : ReprContext, id : NodeId, node : Rack::Guard) : Term
     raise ArgumentError.new
   end
 
-  def repr(recognizer : Rack::Recognizer, token : Term::Num, world : Term) : Term
+  def repr(auid : AutomatonId, recognizer : Rack::Recognizer, distill : Visualize::DistillContext, token : Term::Num, world : Term) : Term
     root = recognizer.recognize_world(world)
     if root.is_a?(Rack::Inert)
       return Term.of(:inert, world)
     end
+
+    hg = Rack::Hypergraph.new(root)
+    components = Visualize.components(root)
+    ctx = ReprContext.new(distill, components, hg, token)
 
     repr = Term::Dict.build do |commit|
       commit << :root
@@ -3233,7 +3332,7 @@ module Ww::MxRack
       end
 
       root.fanout.each_with_index do |child, index|
-        commit << repr(token, Rack::NodeAddr[index.to_u32], child)
+        commit << repr(ctx, NodeId.new(auid, Rack::NodeAddr[index.to_u32]), child)
       end
     end
 
