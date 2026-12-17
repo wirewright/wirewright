@@ -358,24 +358,24 @@ module ::Ww::Rack
     end
   end
 
-  # Node signatures are an optimization to speed up search for nodes in a tree
-  # of nodes. Node signatures are essentially bitsets for ground (`IGnd`) and
-  # group (`IGroup`) node class names.
+  # Node signatures are an optimization to speed up search for nodes of a specific
+  # kind in a tree of nodes. Node signatures are essentially bitsets for class names
+  # of ground (`IGnd`) and group (`IGroup`) nodes in a subtree.
   #
   # When we are searching for a node, in practice, we always know its class name.
-  # Using `NodeSignature`, we can descend only into nodes that definitely include
-  # the sought node.
+  # Using `NodeSignature`, we can descend only into subtrees that definitely include
+  # the node we're searching for.
   #
   # Instead of using e.g. a `Set` of class names, we use a bitset, to keep
   # `Summary.union` and summarization in general dirt cheap and allocation-free.
   # There is therefore the need to map node class names to node signatures.
-  # This is done in `NodeSignature.of`. At the moment, the mapping must be
-  # maintained manually.
+  # This is done in the class method `.signature` of `IGnd` and `IGroup` includers.
   @[::Flags]
   enum NodeSignature : UInt128
     ScopedRule
 
     SigGroup
+    SigProbe
     SigCellEmpty
     SigCellOccupied
     SigFeedTransfer
@@ -393,6 +393,8 @@ module ::Ww::Rack
     SigViewMany
     SigViewManyOver
     SigDelay
+    SigAliasSome
+    SigAliasInhibited
     SigPartBackmap
     SigPartBacksys
     SigBacksysSingle
@@ -687,6 +689,18 @@ module ::Ww::Rack
 
     def map(& : Node -> Node) : Group
       Group.new(@original_dict, @fanout.map { |child| yield child })
+    end
+  end
+
+  defcase Probe, original_dict : Term::Dict, fanout : NodeFanout, includes: {IGroup}
+
+  class Probe
+    def self.signature : NodeSignature
+      NodeSignature::SigProbe
+    end
+
+    def map(& : Node -> Node) : Probe
+      Probe.new(@original_dict, @fanout.map { |child| yield child })
     end
   end
 
@@ -1301,6 +1315,54 @@ module ::Ww::Rack
 
     def map(& : Node -> Node) : Device
       Device.new(@original_dict, @fanout.map { |child| yield child })
+    end
+  end
+
+  # Representation of the `rack.alias` node.
+  abstract class Alias
+    include IGnd
+
+    getter original : Term
+    getter src : Term
+    getter tgt : Term
+
+    def initialize(@original, @src, @tgt)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigAliasSome | NodeSignature::SigAliasInhibited
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    class Some < Alias
+      def self.signature : NodeSignature
+        NodeSignature::SigAliasSome
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield src
+        yield tgt
+      end
+    end
+
+    class Inhibited < Alias
+      getter inhibitors : Slice(Term)
+
+      def initialize(@original, @inhibitors, @src, @tgt)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigAliasInhibited
+      end
+
+      def each_edge(& : Term ->) : Nil
+        inhibitors.each { |inhibitor| yield inhibitor }
+        yield src
+        yield tgt
+      end
     end
   end
 
@@ -3865,6 +3927,13 @@ module ::Ww::Rack
         Group.new(original.as_d, NodeFanout.new(children, range))
       end
 
+      matchpi %{[probe _*]} do
+        childrenQ = original.items.move(1)
+        children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
+        range = 1u32...original.uitemsize
+        Probe.new(original.as_d, NodeFanout.new(children, range))
+      end
+
       matchpiT %{[module bindings_dict _*]} do
         scope = ScopeClosedExcept.new(bindings)
         childrenQ = original.items.move(2)
@@ -4193,6 +4262,15 @@ module ::Ww::Rack
         range = 2u32...original.uitemsize
         successor = Group.new(original.as_d, NodeFanout.new(children, range))
         Guard::Occupied.new(original, edge, pattern, successor)
+      end
+
+      matchpi %{[alias (some @src_) @tgt_]} do
+        Alias::Some.new(original, src, tgt)
+      end
+
+      matchpi %{[alias (not (%group inhibitorsQ_ (%past @_ min: 0))) @src_ @tgt_]} do
+        inhibitors = inhibitorsQ.items.to_readonly_slice(&.itself)
+        Alias::Inhibited.new(original, inhibitors, src, tgt)
       end
 
       matchpi %{[part (@src_ dst←(%'edge capture_)) patternQ_]} do
@@ -5320,6 +5398,7 @@ module ::Ww::Rack
       abs_edge = resolve(addr, edge)
 
       pool = Pf::Kit.stack_array(NodeRef(Cell) | NodeRef(Outlet) | NodeRef(Field) | NodeRef(Part), 4)
+      places = Pf::Kit.stack_array(Place::Any, 4)
 
       each(Cell, connected_to: abs_edge) do |candidate|
         # Cells have just one edge so no worries here.
@@ -5341,11 +5420,35 @@ module ::Ww::Rack
         # Parts have two edges:
         #
         #   (part (@src @dst) ...)
+        #               ----
         #
         # ... so we must verify which one we've actually hit. It must be @dst.
         next unless abs_edge == abs_dst
 
         pool << candidate
+      end
+
+      each(Alias, connected_to: abs_edge) do |candidate|
+        next unless seen.add?(candidate.addr)
+
+        # Aliases, too, have two (or more) edges:
+        #
+        #   (alias @src @tgt)
+        #               ----
+        #
+        # We must verify we hit @tgt.
+        abs_tgt = resolve(candidate.addr, candidate.node.tgt)
+        next unless abs_edge == abs_tgt
+
+        case node = candidate.node
+        when Alias::Some
+          next unless upstream = occupied_place?(candidate.addr, node.src)
+          places << upstream
+        when Alias::Inhibited
+          next if node.inhibitors.any? { |inhibitor| !!occupied_place?(candidate.addr, inhibitor) }
+          next unless upstream = place?(candidate.addr, node.src)
+          places << upstream
+        end
       end
 
       # Collect changes nodes so that the resulting Place can refer to them.
@@ -5354,8 +5457,6 @@ module ::Ww::Rack
         changes_pool << node
       end
       changes = changes_pool.to_unsafe_readonly_slice!
-
-      places = Pf::Kit.stack_array(Place::Any, 4)
 
       # Process forms on the edge (if any).
       each(FormLeaf, connected_to: abs_edge) do |leaf|

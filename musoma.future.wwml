@@ -1,25 +1,7 @@
-;;   ############
-;;  ##############
-;;  ##############
-;;  #####     ####
-;;  #####     ####    Wirewright MuSoma
-;;   #############    https://github.com/wirewright/wirewright [iota]
-;;    ###########
-;;  #   ######   #
-;;  ###        ###
-;;  ###############
-;;   ###############
-
 ;; Notes:
 ;; - @present should be printed instead of @draft
 ;; - @present should be visualized instead of @draft
 ;; - @present should be interactive instead of @draft
-;; The current way we do things basically doesn't allow us to do this. The key
-;; issue is that we want to reuse much of the machinery involved. Ideally it'd
-;; just sit & look at @draft or @present (it should determine which one internally)
-;; and do its things. However, unfortunately, we want to wait until visualization
-;; of *draft specifically* finishes before we can proceed to step it. This puts
-;; some restrictions on the architecture.
 
 ;; TODO: implement C-r in editor to replace in place
 ;; TODO: Do not omit (ellipsis) Microfold `style: _` strings.
@@ -61,6 +43,19 @@
 ;;
 ;; TODO(hard): WE ARE TERRIBLY, TERRIBLY SLOW. MY GOSH! It's not going to be possible
 ;; to ditch the old MuSoma until we can be at least comparable with it in terms of performance
+
+
+;;   ############
+;;  ##############
+;;  ##############
+;;  #####     ####
+;;  #####     ####    Wirewright MuSoma
+;;   #############    https://github.com/wirewright/wirewright [iota]
+;;    ###########
+;;  #   ######   #
+;;  ###        ###
+;;  ###############
+;;   ###############
 
 (section "Theme"
   ;;| [Rose Pine Main](https://rosepinetheme.com)
@@ -627,1295 +622,1345 @@
          (box style: "fr-1 clip"
            (PresentReadingContent ^reading))))
 
-;;| This module is the pretty printer. It is responsible for pretty printing
-;;| circuits. Its input is @pretty-in, and its output is @pretty-out.
-(section "Pretty printer"
-  (module {:@pretty-in, :@pretty-out}
-    (cell @pretty-in)
-    (cell @pretty-out)
+;;| This module can produce the next @circuit from a (program _) @mutation.
+;;| When that is possible, it consumes the mutation and announces a new @wsp.
+(module {:@circuit-info, :@wsp, :@circuit, :@mutation}
+  (cell @in)
+  (cell @program)
+  (cell @out)
+  (automaton (@in @program -> (manipulate µ) -> @out))
 
-    (rewriter (@pretty-in -> (cached chainR capacity: 512) -> @pretty-out)
-      (step (exhR (descR rulesetR passable: [passable pattern_]))
-        (passable [parent _*])
-        (passable [group _*])
-        (passable [inline _])
+  (backsys
+    {¦ circuit-info -wsp_ mutation: (program prog_) circuit_ -in_ -program_}
+      <> {wsp: pending, in: ^circuit, program: ^prog}
 
-        ;; Recognize terms.
-        (term term_symbol) => (atom ^\term detail: symbol)
-        (term term_boolean) => (atom ^\term detail: boolean)
-        (term term_number) => (atom ^\term detail: number)
+    {¦ circuit-info wsp_: pending circuit_ mutation_ out_}
+      <> {wsp: {circuit: ^out}, circuit: ^out, (mutation): (), (out): ()}))
 
-        ;; Recognize string.
-        (term term_string) => (atom ^\term detail: short-string)
-        (term term←(%pipe charcount (%number _ > 60)))
-          => (atom detail: (long-string ^term) form: inline)
+;;| This module can produce the next @circuit from a (motion _) @mutation,
+;;| using the editor rewriter. When that is possible, it announces a new @wsp.
+(module {:@circuit-info, :@wsp, :@circuit, :@mutation}
+  (cell @in)
+  (cell @out)
 
-        ;; Recognize blob.
-        (term term_blob)
-          => (^let hexwidth: (* (bytesize term) 2) ;; Each byte is two hexdigits
-               (^let width: (+ hexwidth (- hexwidth 1)) ;; Also one space between hexdigits
-                 (^match width
-                   (when (%number _ <= 60)
-                     (atom ^\term detail: short-blob))
-                   (when _
-                     (atom detail: (long-blob ^term) form: inline)))))
+  (backsys
+    ;; The editor rewriter requires quite a bit of information, which we
+    ;; collect here.
+    {¦ -wsp_ mutation: (motion motion_) circuit_ circuit-info: {¦ token_ editing_} -in_}
+      <> {wsp: pending, in: {^:circuit, ^:motion, ^:token, ^:editing}}
 
-        (term ())
-          => (atom "()" detail: punct)
+    ;; When the resulting circuit is ready, write it back and announce a new @wsp.
+    {¦ wsp_: pending mutation_ circuit_ out_}
+      <> {wsp: {circuit: ^out}, circuit: ^out, (mutation): (), (out): ()})
 
-        ;; (edge x) -> @x
-        (term (%'edge name_)) => (atom ^"@⸢name⸣" detail: edge)
+  (rewriter (chainR - {@:in, @:out})
+    (step (rulesetR exh: true)
+      ;; Prepare the locus.
+      {¦ -locus_ in: {¦ circuit_} -out}
+        <> {locus: ^circuit}
 
-        ;; (%let x 100) -> x←100
-        (term (%'%let capture_symbol successor_))
-          => (group detail: row
-               (term ^capture)
-               (atom "←" detail: punct)
-               (term ^successor))
+      ;; Initialize editor motion with current keys.
+      {¦ in: {¦ motion_: (_*)} -motion: >motion}
+        <> {>motion: ^motion}
 
-        ;; (%let x _number) -> ±x
-        (term (%'%let capture_symbol %'_number))
-          => (group detail: row
-               (atom "±")
-               (term ^capture))
+      ;; Spawn editor if missing.
+      ;;
+      ;; NOTE: Due to the peculiarities of writing editor rules that can be edited
+      ;; by the very same editor they power -- and similar issues, related to passability
+      ;; of nodes -- we have to use numeric ids (which we call `token`) to identify each
+      ;; editor so as to disambiguite runtime instances of an editor from rule definition
+      ;; time ones (e.g. editor patterns).
+      {¦ locus: (_* `dst) in: {¦ token_ editing: false}}
+        <> {dst: ("" (I ^token) "")})
 
-        ;; (^ (+ 1 2)) -> ^(+ 1 2)
-        (term (^ expr_))
-          => (group detail: row
-               (atom "^") (term ^expr))
+    (step rulesetR
+      ;; Determine whether selection is wanted based on an explicit list of keys.
+      ;; We also clear the shift flag itself to relieve the editor from having
+      ;; to ignore it everywhere.
+      {¦ motion: ⟨(key (%any left right up dn home end) ⍊ shift_)⟩° -selection_}
+        <> {(shift): (), selection: true}
+      {¦ motion: ⟨(key (%any left right up dn home end) ⍊ -shift)⟩ -selection_}
+        <> {(shift): (), selection: false})
 
-        ;; Example: (%slot x) -> `x
-        (term (%'%slot name_symbol))
-          => (group detail: row
-               (atom "`" detail: punct) (term ^name))
+    ;; Control selection by setting/unsetting anchor on transition.
+    (step (descR rulesetR axis: locus cues: (I) part: entries)
+      ;; Selection is wanted but there is no anchor.
+      {¦ selection_: true locus: (l_string I° _ ⍊ -anchor_)}
+        <> {(selection): (), anchor: ^(charcount l)}
 
-        ;; Editor: no selection.
-        (term (l_string I° r_string ⍊ -anchor))
-          => (atom ^(~ l r) detail: (Editor ^(charcount l) 0))
+      ;; Selection is not wanted but there is an anchor.
+      {¦ selection_: false locus: (_ I° _ ⍊ anchor_)}
+        <> {(selection): (), (anchor): ()})
 
-        ;; Editor: selection.
-        (term (l_string I° r_string ⍊ ±anchor))
-          => (^let span: (- (charcount l) anchor)
-               (atom ^(~ l r) detail: (Editor ^anchor ^span)))
+    ;; This is the editor. This step handles both text and structural editing.
+    (step (exhR (descR rulesetR axis: locus cues: (I) part: entries))
+      ;; Unclog by removing unknown motions.
+      {¦ motion: (M_ _*) locus: I}
+        <> {(M): ()}
 
-        ;; Editor: compose.
-        (term [l_string (I° m_string) r_string])
-          => (atom ^(~ l m r) detail: (Editor ^(charcount l) ^(charcount m) ^(charcount l m)))
+      ;; Insert rune.
+      {¦ motion: (M←(rune rune_string) _*) locus: [_ I° _]}
+        <> {M: (subst ^rune)}
 
-        ;; Descend into dictionaries.
-        (term D←(items_* ¦ pairs_))
-          => (group detail: dict
-               (shape ^D)
-               (^each (items as item_) (term ^item))
-               (pairsep)
-               (^each (pairs pair as (key_ value_))
-                 (pair ^key ^value)))
+      ;; Insert line break.
+      {¦ motion: (M←(key enter) _*) locus: [_ I° _]}
+        <> {M: (subst "\n")}
 
-        ;; (%item a b c) -> ⟨a b c⟩
-        (term (%'%item args_*))
-          => (group detail: dict lbr: "⟨" rbr: "⟩"
-               generic ;; shape
-               (^each (args as arg_)
-                 (term ^arg)))
+      ;; Insert indent.
+      {¦ motion: (M←(key tab) _*) locus: [_ I° _]}
+        <> {M: (subst "  ")}
 
-        ;; (%leaf a b c order: bfs self: true) -> ⟪a b c⟫
-        (term (%'%leaf args_* order: bfs self: true))
-          => (group detail: dict lbr: "⟪" rbr: "⟫"
-               generic ;; shape
-               (^each (args as arg_)
-                 (term ^arg)))
+      ;; Delete rune behind.
+      {¦ motion: (M←(key backspace) _*) locus: ((%string "…(l)") I° _ ⍊ -anchor)}
+        <> {(M): (), (l): ()}
 
-        ;; (%partition (a b c) _) -> [a b c]
-        (term (%'%partition args←(_*) %'_))
-          => (group detail: dict lbr: "[" rbr: "]"
-               generic ;; shape
-               (^each (args as arg_)
-                 (term ^arg)))
+      ;; Delete word behind.
+      {¦ motion: (M←(key backspace ctrl: true) _*) locus: ((%string "…(l←[%w]*[^%w]*)") I° _ ⍊ -anchor)}
+        <> {(M): (), (l): ()}
 
-        ;; (%layer _ {x: 100, y: 200}) -> {¦ x: 100 y: 200}
-        (term (%'%layer %'_ side_dict))
-          => (group detail: dict lbr: "{¦ " rbr: "}"
-               generic ;; shape
-               (^each (side entry as (key_ value_))
-                 (selector ^key ^value)))
+      ;; Delete rune ahead.
+      {¦ motion: (M←(key delete) _*) locus: (_ I° (%string "(r)…") ⍊ -anchor)}
+        <> {(M): (), (r): ()}
 
-        ;; (+ a b c ⍊ -d)
-        (term (%'%partition itemside←(_*) (%'%layer %'_ pairside_dict)))
-          => (group detail: dict
-               (interfix "⍊")
-               (^each (itemside as item_)
-                 (term ^item))
-               (pairsep)
-               (^each (pairside entry as (key_ value_))
-                 (selector ^key ^value)))
+      ;; Delete word ahead.
+      {¦ motion: (M←(key delete ctrl: true) _*) locus: (_ I° (%string "(r←[^%w]*[%w]*)…") ⍊ -anchor)}
+        <> {(M): (), (r): ()}
 
-        ;; (rule x_ 100) -> x_ => 100
-        (term (rule pattern_ body_ ¦ doc_: (%optional () (_string*))))
-          => (group detail: (rule ^:doc)
-               (term ^pattern)
-               ;; NOTE: We make the infix heavy to make sure only very small rules are printed
-               ;; inline. Most rules should be printed multiline because they are very dense --
-               ;; even if, in terms of characters, thay are not very long.
-               (atom "=>" detail: punct size: 40)
-               (term ^body))
+      ;; Clear selection.
+      {¦ motion: (M←[key (%any delete backspace)] _*) locus: [_ I° _]}
+        <> {M: (subst "")}
 
-        ;; (backmap x_ {x: 123}) -> x_ <> {x: 123}
-        (term (backmap pattern_ backspec_ ¦ doc_: (%optional () (_string*))))
-          => (group detail: (rule ^:doc)
-               (term ^pattern)
-               ;; Ditto
-               (atom "<>" detail: punct size: 40)
-               (term ^backspec))
+      ;; Go before rune behind.
+      {¦ motion: (M←(key left) _*) locus: [(%string "…(l)") I° r_string]}
+        <> {(M): (), (l): (), r: ^(~ l r)}
 
-        ;; Pure number lists such as (1 2 3) get formatted as number blocks.
-        (term D←((%plural type: _number min: 1)))
-          => (atom detail: (NumberBlock ^D) form: multiline)
+      ;; Go before word behind.
+      {¦ motion: (M←(key left ctrl: true) _*) locus: [(%string "…(l←[%w]*[^%w]*)") I° r_string]}
+        <> {(M): (), (l): (), r: ^(~ l r)}
 
-        ;; {¦ active: active←true} -> {¦ active_: true}
-        (selector key_symbol (%'%let key_ value_))
-          => (group detail: row
-               (atom ^\key detail: key form: inline)
-               (atom "_:" detail: (pair colon))
-               (term ^value))
+      ;; Go after rune ahead.
+      {¦ motion: (M←(key right) _*) locus: [l_string I° (%string "(r)…")]}
+        <> {(M): (), l: ^(~ l r), (r): ()}
 
-        ;; {¦ msg: msg_} -> {¦ msg_}
-        ;; {¦ msg: msg_string} -> {¦ msg_string}
-        (selector key_symbol (%symbol blank key_ type_))
-          => (group detail: row
-               (atom ^\key detail: key)
-               (atom ^\type))
+      ;; Go after word ahead.
+      {¦ motion: (M←(key right ctrl: true) _*) locus: [l_string I° (%string "(r←[^%w]*[%w]*)…")]}
+        <> {(M): (), l: ^(~ l r), (r): ()}
 
-        ;; {¦ age: (%let age _number)} -> {¦ ±age}
-        (selector key_symbol (%'%let key_ %'_number))
-          => (group detail: row
-               (atom "±")
-               (atom ^\key detail: key))
+      ;; Go before text begin.
+      {¦ motion: (M←(key home ctrl: true) _*) locus: [l_string I° r_string]}
+        <> {(M): (), l: "", r: ^(~ l r)}
 
-        ;; {¦ active: _} -> {¦ active}
-        (selector key_symbol %'_)
-          => (atom ^\key detail: key)
+      ;; Go after text end.
+      {¦ motion: (M←(key end ctrl: true) _*) locus: [l_string I° r_string]}
+        <> {(M): (), l: ^(~ l r), r: ""}
 
-        ;; {¦ ⏏x: 100⏏}
-        (selector key_ value_)
-          => (pair ^key ^value)
+      ;; Go before line begin. If at line begin go to prev line's begin.
+      {¦ motion: (M←(key home) _*) locus: [(%string "…(l←[^%v]*[%v]?)") I° r_string]}
+        <> {(M): (), (l): (), r: ^(~ l r)}
 
-        ;; Example: x: (%- _) -> -x
-        (selector key_symbol %'(%- _))
-          => (group detail: row
-               (atom "-")
-               (atom ^\key detail: key))
+      ;; Go before line end. If at line end go to next line's end.
+      {¦ motion: (M←(key end) _*) locus: [l_string I° (%string "(r←[%v]?[^%v]*)…")]}
+        <> {(M): (), l: ^(~ l r), (r): ()}
 
-        ;; hover: (%- _ hover) -> -hover_
-        (selector key_symbol (%'%- %'_ key_))
-          => (group detail: row
-               (atom "-")
-               (atom ^\key detail: key)
-               (atom "_" detail: punct))
+      ;; Go to line above.
+      {¦ motion: (M←(key up) _*) locus: [(%string "…(above←[^%v]*%v)(behind←[^%v]*)") I° r_string]}
+        <> {M: (goto ^(charcount behind)), (above): (), (behind): (), r: ^(~ above behind r)}
 
-        ;; status: (%- (%never) status) -> ⋮status
-        (selector key_symbol (%'%- %'(%never) key_))
-          => (group detail: row
-               (atom "⋮" detail: punct)
-               (atom ^\key detail: key))
+      ;; Go to line below.
+      {¦ motion: (M←(key dn) _*) locus: [l←(%string "…(behind←[^%v]*)") I° (%string "(ahead←[^%v]*)(sep←%v)…")]}
+        <> {M: (goto ^(charcount behind)), l: ^(~ l ahead sep), (ahead): (), (sep): ()}
 
-        ;; title: (%optional "Untitled" title_string) -> title⋮ "Untitled"
-        (selector key_symbol (%'%optional value←(%pipe type T_) (%symbol blank key_ T_)))
-          => (group detail: row
-               (atom ^\key detail: key)
-               (atom "⋮" detail: (pair colon))
-               (term ^value))
+      ;; Select all.
+      {¦ motion: (M←(key "a" ctrl: true) _*) locus: (l_string I° r_string ⍊ -anchor_)}
+        <> {(M): (), l: ^(~ l r), r: "", anchor: 0}
 
-        ;; title: (%optional "Untitled" title_) -> title_⋮ "Untitled"
-        (selector key_symbol (%'%optional value_ (%symbol blank key_ %'_)))
-          => (group detail: row
-               (atom ^\key detail: key)
-               (atom "_⋮" detail: (pair colon))
-               (term ^value))
+      ;; Cut.
+      {¦ motion: (M←(key "x" ctrl: true) _*) locus: (_ I° _ ⍊ ±anchor)}
+        <> {(M): (copy (subst ""))}
 
-        ;; hover: (%optional false hover←false) -> hover_: (%optional false false)
-        (selector key_symbol (%'%optional default_ (%'%let key_ value_)))
-          => (group detail: row
-               (atom ^\key detail: key)
-               (atom "_:" detail: (pair colon))
-               (term (%optional ^default ^value)))
+      ;; Copy.
+      {¦ motion: (M←(key "c" ctrl: true) _*) locus: (_ I° _ ⍊ ±anchor)}
+        <> {M: copy}
 
-        ;; "hello world": "hello world" -> :"hello world"
-        (pair key_ key_)
-          => (group detail: row
-               (atom ":" detail: punct)
-               (inline (term ^key)))
+      ;; Paste.
+      {¦ motion: (M←(key "v" ctrl: true) _*) locus: (_ I° _ ⍊ clipboard_string)}
+        <> {M: (subst ^clipboard)}
 
-        ;; x: @x -> @:x
-        (pair key_symbol (%'edge key_))
-          => (group detail: row
-               (atom ^"@:⸢key⸣" detail: edge))
+      ;; Compose: enter.
+      {¦ motion: (M←(key insert) _*) locus: [_ m←I° _]}
+        <> {(M): (), m: (^m "")}
 
-        ;; Example: x: 100
-        (pair key_symbol value_)
-          => (group detail: pair
-               (atom ^\key detail: key form: inline)
-               (term ^value))
+      ;; Compose: leave at any point.
+      {¦ motion: (M←(key insert) _*) locus_: (m←I° _string)}
+        <> {(M): (), locus: ^m}
 
-        ;; Example: "hello world": 100
-        (pair key_ value_)
-          => (group detail: pair
-               (inline (term ^key)) (term ^value))
+      ;; Compose: input.
+      {¦ motion: (M←(rune rune_string) _*) locus: (I° buffer_string)}
+        <> {(M): (), buffer: ^(~ buffer rune)}
 
-        ;; Widgets should always be multiline.
-        (widget _ ⍊ -form_)
-          <> {form: multiline}
+      ;; Compose: backspace.
+      {¦ motion: (M←(key backspace) _*) locus: (I° (%string "…(pred)"))}
+        <> {(M): (), (pred): ()}
 
-        [inert term_] => (term ^term)
+      ;; Compose: leave on backspace at start.
+      {¦ motion: (M←(key backspace) _*) locus_: (m←I° "")}
+        <> {(M): (), locus: ^m}
 
-        ;; Recognize comment nodes (which also have the syntax `;;| ...`).
-        [inert (comment content_string)]
-          => (atom ^content detail: comment form: multiline)
+      ;; Compose: lookup table.
+      ;;
+      ;; Feel free to add your own combos here.
+      {¦ motion: (`M _*) locus_: (m←I° " ")} <> {M: (subst " "), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "(")} <> {M: (subst "("), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° ")")} <> {M: (subst ")"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "oo")} <> {M: (subst "°"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "+-")} <> {M: (subst "±"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^0")} <> {M: (subst "⁰"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^1")} <> {M: (subst "¹"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^2")} <> {M: (subst "²"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^3")} <> {M: (subst "³"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^4")} <> {M: (subst "⁴"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^5")} <> {M: (subst "⁵"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^6")} <> {M: (subst "⁶"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^7")} <> {M: (subst "⁷"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^8")} <> {M: (subst "⁸"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^9")} <> {M: (subst "⁹"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_0")} <> {M: (subst "₀"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_1")} <> {M: (subst "₁"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_2")} <> {M: (subst "₂"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_3")} <> {M: (subst "₃"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_4")} <> {M: (subst "₄"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_5")} <> {M: (subst "₅"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_6")} <> {M: (subst "₆"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_7")} <> {M: (subst "₇"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_8")} <> {M: (subst "₈"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_9")} <> {M: (subst "₉"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^+")} <> {M: (subst "⁺"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^-")} <> {M: (subst "⁻"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_+")} <> {M: (subst "₊"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_-")} <> {M: (subst "₋"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "sm")} <> {M: (subst "∈"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "/sm")} <> {M: (subst "∉"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "s=")} <> {M: (subst "⊆"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "s<")} <> {M: (subst "⊂"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^[")} <> {M: (subst "\⸢"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^)")} <> {M: (subst "⸣"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_[")} <> {M: (subst "⸤"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "_)")} <> {M: (subst "⸥"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "{{")} <> {M: (subst "⟨"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "}}")} <> {M: (subst "⟩"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "||")} <> {M: (subst "¦"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "::")} <> {M: (subst "⋮"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "==")} <> {M: (subst "≡"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "..")} <> {M: (subst "…"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "xx")} <> {M: (subst "×"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "<-")} <> {M: (subst "←"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "->")} <> {M: (subst "→"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^|")} <> {M: (subst "↑"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "|v")} <> {M: (subst "↓"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "|[")} <> {M: (subst "⎡"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "|)")} <> {M: (subst "⎤"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "((")} <> {M: (subst "⸨"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "))")} <> {M: (subst "⸩"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "[[")} <> {M: (subst "⟦"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° ")]")} <> {M: (subst "⟧"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "//")} <> {M: (subst "⫽"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "**")} <> {M: (subst "⁑"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "|_")} <> {M: (subst "⍊"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "<>")} <> {M: (subst "◇"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "[)")} <> {M: (subst "▢"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "*(")} <> {M: (subst "⟅"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "*)")} <> {M: (subst "⟆"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "\"{")} <> {M: (subst "⟪"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "\"}")} <> {M: (subst "⟫"), locus: ^m}
+      {¦ motion: (`M _*) locus_: (m←I° "^^")} <> {M: (subst "⏏"), locus: ^m}
 
-        [gnd term_] => (term ^term)
+      ;; Utility: go to column.
+      {¦ motion: (M←(goto ±n) _*) locus: [l_string I° (%string "(ahead←[^%v]*)…")]}
+        <> {(M): (), l: ^(~ l (runes ahead 0 ..< n)), ahead: ^(runes ahead n ..= -1)}
 
-        ;; Recognize path...report.
-        [gnd (path (path_ report) report←(%any° [absent _string] [file] [dir _*]))]
-          => (group detail: page
-               (group detail: dict
-                 block
-                 (term path)
-                 (group detail: PathWidgetHeader
-                   (group detail: dict
-                     generic
-                     (term ^path)
-                     (term report)))
-                 (atom detail: (PathReport ^path ^report) form: multiline)))
+      ;; Utility: substitute, selection inactive.
+      {¦ motion: (M←(subst rep_string) _*) locus: (l_string I° _ ⍊ -anchor)}
+        <> {(M): (), l: ^(~ l rep)}
 
-        ;; Recognize path...reading.
-        [gnd (path (path_ reading) reading←(%any° [present _string] [present _blob] [absent _string]))]
-          => (group detail: page
-               (group detail: dict
-                 block
-                 (term path)
-                 (group detail: PathWidgetHeader
-                   (group detail: dict
-                     generic
-                     (term ^path)
-                     (term reading)))
-                 (atom detail: (PathReading ^path ^reading) form: multiline)))
+      ;; Utility: substitute, selection active.
+      {¦ motion: (M←(subst rep_string) _*) locus: (l_string m←I° r_string ⍊ ±anchor)}
+        <> {(M): (), (l): (), (r): (), (anchor): (),
+            (m): ^(let text: (~ l r)
+                       lo: (min (charcount l) anchor)
+                       hi: (max (charcount l) anchor)
+                    ((~ (runes text 0 ..< lo) rep) m (runes text hi ..= -1)))}
 
-        ;; Recognize the toplevel parent.
-        (root children_* ⍊ reference: (_* ¦ pairs_))
-          => (group detail: col
-               (^each (pairs pair as (key_ value_))
-                 (group (term ^key) (term ^value) detail: pair))
-               (^each (children as child_)
-                 ^child))
+      ;; Utility: copy.
+      {¦ motion: (M←copy _*) locus: (l_string I° r_string ⍊ ±anchor ⋮clipboard)}
+        <> {(M): (),
+            clipboard: ^(let text: (~ l r)
+                             lo: (min (charcount l) anchor)
+                             hi: (max (charcount l) anchor)
+                          (runes text lo ..< hi))}
 
-        ;; Recognize all other parents.
-        (parent children_* ⍊ reference_: (_* ¦ pairs_))
-          => (group detail: dict form: multiline
-               (shape ^reference)
-               (^each (children as child_)
-                 ^child)
-               (pairsep)
-               (^each (reference pair as (key_ value_))
-                 (pair ^key ^value)))
+      ;; Move before previous item.
+      {¦ motion: (M←(key up) _*) locus: ⟨L_ R←["" I° ""]⟩}
+        <> {(M): (), L: ^R, R: ^L}
 
-        ;; Section widget (closed).
-        (gnd (section title_string _*) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (section ^addr) icon: "chevron_right" center: true))
+      ;; Move after next item.
+      {¦ motion: (M←(key dn) _*) locus: ⟨L←["" I° ""] R_⟩}
+        <> {(M): (), L: ^R, R: ^L}
+
+      ;; Move to begin of enclosing dict.
+      {¦ motion: (M←(key home) _*) locus: (%all [`dst _*] (%entry _ E←["" I° ""]))}
+        <> {(M): (), dst: ^E, (E): ()}
+
+      ;; Move to end of enclosing dict.
+      {¦ motion: (M←(key end) _*) locus: (%all [_* `dst] (%entry _ E←["" I° ""]))}
+        <> {(M): (), dst: ^E, (E): ()}
+
+      ;; Remove previous item.
+      {¦ motion: (M←(key backspace ctrl: true) _*) locus: ⟨L_ ["" I° ""]⟩}
+        <> {(M): (), (L): ()}
+
+      ;; Remove next item.
+      {¦ motion: (M←(key delete ctrl: true) _*) locus: ⟨["" I° ""] R_⟩}
+        <> {(M): (), (R): ()}
+
+      ;; Edit previous item.
+      {¦ motion: (M←(key (%any left backspace)) _*) locus: ⟨term←(%any° (%atom) @_) [l←"" I° ""]⟩}
+        <> {(M): (), (term): (), l: ^(ml/display term)}
+
+      ;; Edit next item.
+      {¦ motion: (M←(key (%any right delete)) _*) locus: ⟨["" I° r←""] term←(%any° (%atom) @_)⟩}
+        <> {(M): (), (term): (), r: ^(ml/display term)}
+
+      ;; Force edit previous item.
+      {¦ motion: (M←(key left ctrl: true) _*) locus: ⟨term_ [l←"" I° ""]⟩}
+        <> {(M): (), (term): (), l: ^(ml/display term)}
+
+      ;; Force edit next item.
+      {¦ motion: (M←(key right ctrl: true) _*) locus: ⟨["" I° r←""] term_⟩}
+        <> {(M): (), (term): (), r: ^(ml/display term)}
+
+      ;; Escape dict left.
+      {¦ motion: (M←(key left) _*) locus: ⟨P←[E←["" I° ""] _*]⟩}
+        <> {(M): (), (P): (^E ^(up P)), (E): ()}
+
+      ;; Escape dict right.
+      {¦ motion: (M←(key right) _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
+        <> {(M): (), (P): (^(up P) ^E), (E): ()}
+
+      ;; Enter dict from back.
+      {¦ motion: (M←(key left) _*) locus: ⟨[_* `>E] E←["" I° ""]⟩}
+        <> {(M): (), >E: ^E, (E): ()}
+
+      ;; Enter dict from front.
+      {¦ motion: (M←(key right) _*) locus: ⟨E←["" I° ""] [`>E _*]⟩}
+        <> {(M): (), >E: ^E, (E): ()}
+
+      ;; Surround with dict.
+      {¦ motion: (M←(rune "(") _*) locus_: ["" I° ""]}
+        <> {(M): (), locus: (^locus)}
+
+      ;; Remove surrounding dict.
+      {¦ motion: (M←(key backspace) _*) locus: ⟨P←(E←["" I° ""])⟩}
+        <> {(M): (), P: ^E}
+
+      ;; Flatten surrounding dict.
+      {¦ motion: (M←(key backspace ctrl: true) _*) locus: ⟨P←(E←["" I° ""] rest_*)⟩}
+        <> {(M): (), (P): (^E ^*rest)}
+
+      ;; Escape dict from back.
+      {¦ motion: (M←(rune ")") _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
+        <> {(M): (), (P): (^(up P) ^E), (E): ()}
+
+      ;; Submit left irrespective of position in text.
+      {¦ motion: (M←(key enter ctrl: true) _*) locus: [l_string I° r_string]}
+        <> {M: (submit left nop nop)}
+
+      ;; Submit left on right arrow or End at the end.
+      {¦ motion: (M←(key (%any right end)) _*) locus: ⟨[(%string nonempty) I° ""]⟩}
+        <> {M: (submit left nop nop)}
+
+      ;; Submit right on left arrow or Home at the start.
+      {¦ motion: (M←(key (%any left home)) _*) locus: ⟨["" I° (%string nonempty)]⟩}
+        <> {M: (submit right nop nop)}
+
+      ;; Submit left on whitespace at the end, else append whitespace.
+      {¦ motion: (M←(rune " ") _*) locus: ⟨[(%string nonempty) I° ""]⟩}
+        <> {M: (submit left nop (subst " "))}
+
+      ;; Move after next item on whitespace.
+      {¦ motion: (M←(rune " ") _*) locus: ⟨L←["" I° ""] R_⟩}
+        <> {(M): (), L: ^R, R: ^L}
+
+      ;; Escape dict right on whitespace.
+      {¦ motion: (M←(rune " ") _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
+        <> {(M): (), (P): (^(up P) ^E), (E): ()}
+
+      ;; Enter pair.
+      {¦ motion: (M←(rune ":") _*) locus: [l_string I° ""]}
+        <> {M: (goto pair ^(ml/term l) (subst ":"))}
+
+      ;; Remove pair and leave.
+      {¦ motion: (M←(key (%any backspace delete left right home end)) _*)
+         locus: (_* `dst ¦ (%entry key_ E←["" I° ""]))}
+        <> {(M): (), dst: ^(up E), (E): ()}
+
+      ;; Submit pair and leave.
+      {¦ motion: (M←(rune " ") _*) locus: (_* ¦ (%entry key_ [_string I° ""]))}
+        <> {M: (submit entry nop (subst " "))}
+
+      ;; Utility: Submit.
+
+      ;; Produce a parse of the complete string.
+      {¦ motion: ((submit _ `parse _ _) _*) locus: [l_string I° r_string]}
+        <> {parse: ^(ml/term (~ l r))}
+
+      ;; Place parsed term before the editor.
+      {¦ motion: (M←(submit left (ok term_) ok_ _) _*) locus: ⟨E←[l_string I° r_string]⟩}
+        <> {M: ^ok, (E): (^term ^(up E)), l: "", r: ""}
+
+      ;; Place parsed term after the editor.
+      {¦ motion: (M←(submit right (ok term_) ok_ _) _*) locus: ⟨E←[l_string I° r_string]⟩}
+        <> {M: ^ok, (E): (^(up E) ^term), l: "", r: ""}
+
+      ;; Place parsed term at the editor's entry.
+      {¦ motion: (M←(submit entry (ok term_) ok_ _) _*)
+         locus: (_* `dst ¦ (%entry _ E←[l_string I° r_string]))}
+        <> {M: ^ok, dst: ^(up E), E: ^term, l: "", r: ""}
+
+      ;; Fallback if parsing failed.
+      {¦ motion: (M←(submit _ _ _ err_) _*) locus: [_ I° _]}
+        <> {M: ^err}
+
+      ;; Utility: Go to pair.
+
+      ;; When the pair is absent, create it.
+      {¦ motion: (M←(goto pair (ok key_) _) _*)
+         locus: (%all ⟨E←[l_string I° ""]⟩ (%-value key value))}
+        <> {(M): (), (E): (), l: "", value: ^(up E)}
+
+      ;; When the pair is present, and is an atom or an edge, select it (edit it
+      ;; as text).
+      {¦ motion: (M←(goto pair (ok key_) _) _*)
+         locus: (%all ⟨E←[l_string I° ""]⟩ (%value key value←(%any° (%atom) @_)))}
+        <> {(M): (), (E): (), l: ^(ml/display value), value: ^(up E)}
+
+      ;; When the pair is present, and is a dict, go to the first item.
+      {¦ motion: (M←(goto pair (ok key_) _) _*)
+         locus: (%all ⟨E←[l_string I° ""]⟩ (%value key [`dst _*]))}
+        <> {(M): (), (E): (), l: "", dst: ^(up E)}
+
+      ;; If the key fails to parse, use the error motion.
+      {¦ motion: (M←(goto pair _ err_) _*) locus: [_string I° _string]}
+        <> {M: ^err})
+
+    (step rulesetR
+      ;; Submit the changes to out.
+      {¦ locus_ in_ -out_}
+        <> {(locus): (), (in): (), out: ^locus})))
+
+;;| This module generates printouts in the workspace.
+(module {:@wsp}
+  (cell @in)
+  (cell @out)
+  (automaton (@in -> (print µ) -> @out))
+
+  (backsys
+    {¦ out_} <> {(out): ()}
+    {¦ wsp: {¦ circuit_ -printout} -in_ -out}
+      <> {in: ^circuit}
+    {¦ wsp: {¦ -printout_} out_}
+      <> {printout: ^out}))
+
+;;| This module generates visualizations in the workspace.
+(module {:@wsp}
+  (cell @in)
+  (cell @out)
+  (automaton (@in -> (visualize µ) -> @out))
+
+  (backsys
+    {¦ out_} <> {(out): ()}
+    {¦ wsp: {¦ circuit_ -windows} -in_ -out}
+      <> {in: ^circuit}
+    {¦ wsp: {¦ -windows_} out_}
+      <> {windows: ^out}))
+
+;;| This module pretty prints the printout in the workspace.
+(module {:@wsp}
+  (cell @in)
+  (cell @out)
+
+  (backsys
+    {¦ out_} <> {(out): ()}
+    {¦ wsp: {¦ -pretty printout_} -in_ -out}
+      <> {in: ^printout}
+    {¦ wsp: {¦ -pretty_} out_}
+      <> {pretty: ^out})
+
+  (rewriter (@in -> (cached chainR capacity: 512) -> @out)
+    (step (exhR (descR rulesetR passable: [passable pattern_]))
+      (passable [parent _*])
+      (passable [group _*])
+      (passable [inline _])
+
+      ;; Recognize terms.
+      (term term_symbol) => (atom ^\term detail: symbol)
+      (term term_boolean) => (atom ^\term detail: boolean)
+      (term term_number) => (atom ^\term detail: number)
+
+      ;; Recognize string.
+      (term term_string) => (atom ^\term detail: short-string)
+      (term term←(%pipe charcount (%number _ > 60)))
+        => (atom detail: (long-string ^term) form: inline)
+
+      ;; Recognize blob.
+      (term term_blob)
+        => (^let hexwidth: (* (bytesize term) 2) ;; Each byte is two hexdigits
+             (^let width: (+ hexwidth (- hexwidth 1)) ;; Also one space between hexdigits
+               (^match width
+                 (when (%number _ <= 60)
+                   (atom ^\term detail: short-blob))
+                 (when _
+                   (atom detail: (long-blob ^term) form: inline)))))
+
+      (term ())
+        => (atom "()" detail: punct)
+
+      ;; (edge x) -> @x
+      (term (%'edge name_)) => (atom ^"@⸢name⸣" detail: edge)
+
+      ;; (%let x 100) -> x←100
+      (term (%'%let capture_symbol successor_))
+        => (group detail: row
+             (term ^capture)
+             (atom "←" detail: punct)
+             (term ^successor))
+
+      ;; (%let x _number) -> ±x
+      (term (%'%let capture_symbol %'_number))
+        => (group detail: row
+             (atom "±")
+             (term ^capture))
+
+      ;; (^ (+ 1 2)) -> ^(+ 1 2)
+      (term (^ expr_))
+        => (group detail: row
+             (atom "^") (term ^expr))
+
+      ;; Example: (%slot x) -> `x
+      (term (%'%slot name_symbol))
+        => (group detail: row
+             (atom "`" detail: punct) (term ^name))
+
+      ;; Editor: no selection.
+      (term (l_string I° r_string ⍊ -anchor))
+        => (atom ^(~ l r) detail: (Editor ^(charcount l) 0))
+
+      ;; Editor: selection.
+      (term (l_string I° r_string ⍊ ±anchor))
+        => (^let span: (- (charcount l) anchor)
+             (atom ^(~ l r) detail: (Editor ^anchor ^span)))
+
+      ;; Editor: compose.
+      (term [l_string (I° m_string) r_string])
+        => (atom ^(~ l m r) detail: (Editor ^(charcount l) ^(charcount m) ^(charcount l m)))
+
+      ;; Descend into dictionaries.
+      (term D←(items_* ¦ pairs_))
+        => (group detail: dict
+             (shape ^D)
+             (^each (items as item_) (term ^item))
+             (pairsep)
+             (^each (pairs pair as (key_ value_))
+               (pair ^key ^value)))
+
+      ;; (%item a b c) -> ⟨a b c⟩
+      (term (%'%item args_*))
+        => (group detail: dict lbr: "⟨" rbr: "⟩"
+             generic ;; shape
+             (^each (args as arg_)
+               (term ^arg)))
+
+      ;; (%leaf a b c order: bfs self: true) -> ⟪a b c⟫
+      (term (%'%leaf args_* order: bfs self: true))
+        => (group detail: dict lbr: "⟪" rbr: "⟫"
+             generic ;; shape
+             (^each (args as arg_)
+               (term ^arg)))
+
+      ;; (%partition (a b c) _) -> [a b c]
+      (term (%'%partition args←(_*) %'_))
+        => (group detail: dict lbr: "[" rbr: "]"
+             generic ;; shape
+             (^each (args as arg_)
+               (term ^arg)))
+
+      ;; (%layer _ {x: 100, y: 200}) -> {¦ x: 100 y: 200}
+      (term (%'%layer %'_ side_dict))
+        => (group detail: dict lbr: "{¦ " rbr: "}"
+             generic ;; shape
+             (^each (side entry as (key_ value_))
+               (selector ^key ^value)))
+
+      ;; (+ a b c ⍊ -d)
+      (term (%'%partition itemside←(_*) (%'%layer %'_ pairside_dict)))
+        => (group detail: dict
+             (interfix "⍊")
+             (^each (itemside as item_)
+               (term ^item))
+             (pairsep)
+             (^each (pairside entry as (key_ value_))
+               (selector ^key ^value)))
+
+      ;; (rule x_ 100) -> x_ => 100
+      (term (rule pattern_ body_ ¦ doc_: (%optional () (_string*))))
+        => (group detail: (rule ^:doc)
+             (term ^pattern)
+             ;; NOTE: We make the infix heavy to make sure only very small rules are printed
+             ;; inline. Most rules should be printed multiline because they are very dense --
+             ;; even if, in terms of characters, thay are not very long.
+             (atom "=>" detail: punct size: 40)
+             (term ^body))
+
+      ;; (backmap x_ {x: 123}) -> x_ <> {x: 123}
+      (term (backmap pattern_ backspec_ ¦ doc_: (%optional () (_string*))))
+        => (group detail: (rule ^:doc)
+             (term ^pattern)
+             ;; Ditto
+             (atom "<>" detail: punct size: 40)
+             (term ^backspec))
+
+      ;; Pure number lists such as (1 2 3) get formatted as number blocks.
+      (term D←((%plural type: _number min: 1)))
+        => (atom detail: (NumberBlock ^D) form: multiline)
+
+      ;; {¦ active: active←true} -> {¦ active_: true}
+      (selector key_symbol (%'%let key_ value_))
+        => (group detail: row
+             (atom ^\key detail: key form: inline)
+             (atom "_:" detail: (pair colon))
+             (term ^value))
+
+      ;; {¦ msg: msg_} -> {¦ msg_}
+      ;; {¦ msg: msg_string} -> {¦ msg_string}
+      (selector key_symbol (%symbol blank key_ type_))
+        => (group detail: row
+             (atom ^\key detail: key)
+             (atom ^\type))
+
+      ;; {¦ age: (%let age _number)} -> {¦ ±age}
+      (selector key_symbol (%'%let key_ %'_number))
+        => (group detail: row
+             (atom "±")
+             (atom ^\key detail: key))
+
+      ;; {¦ active: _} -> {¦ active}
+      (selector key_symbol %'_)
+        => (atom ^\key detail: key)
+
+      ;; {¦ ⏏x: 100⏏}
+      (selector key_ value_)
+        => (pair ^key ^value)
+
+      ;; Example: x: (%- _) -> -x
+      (selector key_symbol %'(%- _))
+        => (group detail: row
+             (atom "-")
+             (atom ^\key detail: key))
+
+      ;; hover: (%- _ hover) -> -hover_
+      (selector key_symbol (%'%- %'_ key_))
+        => (group detail: row
+             (atom "-")
+             (atom ^\key detail: key)
+             (atom "_" detail: punct))
+
+      ;; status: (%- (%never) status) -> ⋮status
+      (selector key_symbol (%'%- %'(%never) key_))
+        => (group detail: row
+             (atom "⋮" detail: punct)
+             (atom ^\key detail: key))
+
+      ;; title: (%optional "Untitled" title_string) -> title⋮ "Untitled"
+      (selector key_symbol (%'%optional value←(%pipe type T_) (%symbol blank key_ T_)))
+        => (group detail: row
+             (atom ^\key detail: key)
+             (atom "⋮" detail: (pair colon))
+             (term ^value))
+
+      ;; title: (%optional "Untitled" title_) -> title_⋮ "Untitled"
+      (selector key_symbol (%'%optional value_ (%symbol blank key_ %'_)))
+        => (group detail: row
+             (atom ^\key detail: key)
+             (atom "_⋮" detail: (pair colon))
+             (term ^value))
+
+      ;; hover: (%optional false hover←false) -> hover_: (%optional false false)
+      (selector key_symbol (%'%optional default_ (%'%let key_ value_)))
+        => (group detail: row
+             (atom ^\key detail: key)
+             (atom "_:" detail: (pair colon))
+             (term (%optional ^default ^value)))
+
+      ;; "hello world": "hello world" -> :"hello world"
+      (pair key_ key_)
+        => (group detail: row
+             (atom ":" detail: punct)
+             (inline (term ^key)))
+
+      ;; x: @x -> @:x
+      (pair key_symbol (%'edge key_))
+        => (group detail: row
+             (atom ^"@:⸢key⸣" detail: edge))
+
+      ;; Example: x: 100
+      (pair key_symbol value_)
+        => (group detail: pair
+             (atom ^\key detail: key form: inline)
+             (term ^value))
+
+      ;; Example: "hello world": 100
+      (pair key_ value_)
+        => (group detail: pair
+             (inline (term ^key)) (term ^value))
+
+      ;; Widgets should always be multiline.
+      (widget _ ⍊ -form_)
+        <> {form: multiline}
+
+      [inert term_] => (term ^term)
+
+      ;; Recognize comment nodes (which also have the syntax `;;| ...`).
+      [inert (comment content_string)]
+        => (atom ^content detail: comment form: multiline)
+
+      [gnd term_] => (term ^term)
+
+      ;; Recognize path...report.
+      [gnd (path (path_ report) report←(%any° [absent _string] [file] [dir _*]))]
+        => (group detail: page
+             (group detail: dict
+               block
+               (term path)
+               (group detail: PathWidgetHeader
+                 (group detail: dict
+                   generic
+                   (term ^path)
+                   (term report)))
+               (atom detail: (PathReport ^path ^report) form: multiline)))
+
+      ;; Recognize path...reading.
+      [gnd (path (path_ reading) reading←(%any° [present _string] [present _blob] [absent _string]))]
+        => (group detail: page
+             (group detail: dict
+               block
+               (term path)
+               (group detail: PathWidgetHeader
+                 (group detail: dict
+                   generic
+                   (term ^path)
+                   (term reading)))
+               (atom detail: (PathReading ^path ^reading) form: multiline)))
+
+      ;; Recognize the toplevel parent.
+      (root children_* ⍊ reference: (_* ¦ pairs_))
+        => (group detail: col
+             (^each (pairs pair as (key_ value_))
+               (group (term ^key) (term ^value) detail: pair))
+             (^each (children as child_)
+               ^child))
+
+      ;; Recognize all other parents.
+      (parent children_* ⍊ reference_: (_* ¦ pairs_))
+        => (group detail: dict form: multiline
+             (shape ^reference)
+             (^each (children as child_)
+               ^child)
+             (pairsep)
+             (^each (reference pair as (key_ value_))
+               (pair ^key ^value)))
+
+      ;; Section widget (closed).
+      (gnd (section title_string _*) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (section ^addr) icon: "chevron_right" center: true))
+             (atom ^title detail: section))
+
+      ;; Section widget (open).
+      (parent _ _ children_* ⍊ addr_ reference_: (section title_string _* ¦ () open))
+        => (group detail: col form: multiline
+             (group detail: row
+               (atom form: inline detail: (expander (section ^addr) icon: "expand_more" center: true))
                (atom ^title detail: section))
+             ^*children)
 
-        ;; Section widget (open).
-        (parent _ _ children_* ⍊ addr_ reference_: (section title_string _* ¦ () open))
-          => (group detail: col form: multiline
-               (group detail: row
-                 (atom form: inline detail: (expander (section ^addr) icon: "expand_more" center: true))
-                 (atom ^title detail: section))
-               ^*children)
+      ;; Slot widget (closed).
+      (gnd (slot call_ _) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (slot ^addr) icon: "chevron_right" center: true))
+             (inline (term ^call)))
 
-        ;; Slot widget (closed).
-        (gnd (slot call_ _) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (slot ^addr) icon: "chevron_right" center: true))
+      ;; Slot widget (open).
+      (parent _ _ child_ ⍊ addr_ reference_: (slot call_ _ ¦ () open))
+        => (group detail: col form: multiline
+             (group detail: row
+               (atom form: inline detail: (expander (section ^addr) icon: "expand_more" center: true))
                (inline (term ^call)))
+             (group detail: interior
+               ^child))
 
-        ;; Slot widget (open).
-        (parent _ _ child_ ⍊ addr_ reference_: (slot call_ _ ¦ () open))
-          => (group detail: col form: multiline
-               (group detail: row
-                 (atom form: inline detail: (expander (section ^addr) icon: "expand_more" center: true))
-                 (inline (term ^call)))
-               (group detail: interior
-                 ^child))
+      ;; Backsys or rewriter widget (explicit edges; open).
+      (gnd (⸨backsys,rewriter⸩ header_dict rest_* ¦ () open) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (backsys ^addr) icon: "expand_more"))
+             (group detail: dict
+               block
+               (term ⸨backsys,rewriter⸩)
+               (inline (term ^header))
+               (^each (rest as item_) (term ^item))))
 
-        ;; Backsys or rewriter widget (explicit edges; open).
-        (gnd (⸨backsys,rewriter⸩ header_dict rest_* ¦ () open) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (backsys ^addr) icon: "expand_more"))
+      ;; Backsys or rewriter widget (inferred edges; open).
+      (gnd (⸨backsys,rewriter⸩ fst←[(%any rule backmap) _ _] rest_* ¦ () open) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (backsys ^addr) icon: "expand_more"))
+             (group detail: dict
+               call
+               (term ⸨backsys,rewriter⸩)
+               (term ^fst)
+               (^each (rest as item_) (term ^item))))
+
+      ;; Backsys or rewriter widget (explicit edges; closed).
+      (gnd reference←(⸨backsys,rewriter⸩ header_dict _*) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (⸨backsys,rewriter⸩ ^addr) icon: "chevron_right"))
+             (group detail: dict form: inline
+               block
+               (term ⸨backsys,rewriter⸩)
+               (inline (term ^header))
+               (atom "…" detail: punct)))
+
+      ;; Backsys or rewriter (inferred edges; closed).
+      (gnd reference←(⸨backsys,rewriter⸩ [(%any rule backmap) _ _] _*) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (⸨backsys,rewriter⸩ ^addr) icon: "chevron_right"))
+             (group detail: dict form: inline
+               generic
+               (term ⸨backsys,rewriter⸩)
+               (atom "…" detail: punct)))
+
+      ;; Supervisor widget (open).
+      (parent children_* ⍊ addr_ reference: (supervisor _* ¦ () open) -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (supervisor ^addr) icon: "expand_more"))
+             (group detail: dict form: multiline
+               block
+               ^*children))
+
+      ;; Supervisor widget (closed).
+      (gnd (supervisor spec_ _*) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (supervisor ^addr) icon: "chevron_right"))
+             (inline
                (group detail: dict
-                 block
-                 (term ⸨backsys,rewriter⸩)
-                 (inline (term ^header))
-                 (^each (rest as item_) (term ^item))))
-
-        ;; Backsys or rewriter widget (inferred edges; open).
-        (gnd (⸨backsys,rewriter⸩ fst←[(%any rule backmap) _ _] rest_* ¦ () open) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (backsys ^addr) icon: "expand_more"))
-               (group detail: dict
-                 call
-                 (term ⸨backsys,rewriter⸩)
-                 (term ^fst)
-                 (^each (rest as item_) (term ^item))))
-
-        ;; Backsys or rewriter widget (explicit edges; closed).
-        (gnd reference←(⸨backsys,rewriter⸩ header_dict _*) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (⸨backsys,rewriter⸩ ^addr) icon: "chevron_right"))
-               (group detail: dict form: inline
-                 block
-                 (term ⸨backsys,rewriter⸩)
-                 (inline (term ^header))
-                 (atom "…" detail: punct)))
-
-        ;; Backsys or rewriter (inferred edges; closed).
-        (gnd reference←(⸨backsys,rewriter⸩ [(%any rule backmap) _ _] _*) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (⸨backsys,rewriter⸩ ^addr) icon: "chevron_right"))
-               (group detail: dict form: inline
                  generic
-                 (term ⸨backsys,rewriter⸩)
-                 (atom "…" detail: punct)))
+                 (term supervisor)
+                 (term ^spec)
+                 (atom "…" detail: punct))))
 
-        ;; Supervisor widget (open).
-        (parent children_* ⍊ addr_ reference: (supervisor _* ¦ () open) -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (supervisor ^addr) icon: "expand_more"))
-               (group detail: dict form: multiline
-                 block
-                 ^*children))
+      ;; Device widget (open).
+      (parent children_* ⍊ addr_ reference: (device _* ¦ () open) -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (device ^addr) icon: "expand_more"))
+             (group detail: dict form: multiline
+               call
+               ^*children))
 
-        ;; Supervisor widget (closed).
-        (gnd (supervisor spec_ _*) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (supervisor ^addr) icon: "chevron_right"))
-               (inline
-                 (group detail: dict
-                   generic
-                   (term supervisor)
-                   (term ^spec)
-                   (atom "…" detail: punct))))
+      ;; Device widget (closed).
+      (gnd (device _*) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (device ^addr) icon: "chevron_right"))
+             (inline
+               (group detail: dict
+                 generic
+                 (term device)
+                 (atom "…" detail: punct))))
 
-        ;; Device widget (open).
-        (parent children_* ⍊ addr_ reference: (device _* ¦ () open) -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (device ^addr) icon: "expand_more"))
-               (group detail: dict form: multiline
-                 call
-                 ^*children))
+      ;; Rule widget (open)
+      (parent _ pattern_ body_ ⍊ addr_ reference: (rule _ _ ⍊ doc_: (%optional () (_string*))) -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (device ^addr) icon: "expand_more"))
+             (group detail: (rule ^:doc)
+                ^pattern
+                (atom "=>" detail: punct size: 32)
+                ^body))
 
-        ;; Device widget (closed).
-        (gnd (device _*) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (device ^addr) icon: "chevron_right"))
-               (inline
-                 (group detail: dict
-                   generic
-                   (term device)
-                   (atom "…" detail: punct))))
+      ;; Rule widget (closed)
+      (gnd (rule pattern_ _ ⍊ doc_: (%optional () (_string*))) ⍊ addr_ -editing)
+        => (group detail: row
+             (atom form: inline detail: (expander (device ^addr) icon: "chevron_right"))
+             (group detail: (rule ^:doc)
+               (term ^pattern)
+               (atom "=>" detail: punct size: 32)
+               (atom "…" detail: punct)))
 
-        ;; Rule widget (open)
-        (parent _ pattern_ body_ ⍊ addr_ reference: (rule _ _ ⍊ doc_: (%optional () (_string*))) -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (device ^addr) icon: "expand_more"))
-               (group detail: (rule ^:doc)
-                  ^pattern
-                  (atom "=>" detail: punct size: 32)
-                  ^body))
+      ;; Dictionary shape recognition rules.
 
-        ;; Rule widget (closed)
-        (gnd (rule pattern_ _ ⍊ doc_: (%optional () (_string*))) ⍊ addr_ -editing)
-          => (group detail: row
-               (atom form: inline detail: (expander (device ^addr) icon: "chevron_right"))
-               (group detail: (rule ^:doc)
-                 (term ^pattern)
-                 (atom "=>" detail: punct size: 32)
-                 (atom "…" detail: punct)))
+      ;; (1
+      ;;  2
+      ;;  3)
+      (shape _) => generic
 
-        ;; Dictionary shape recognition rules.
+      ;; (head
+      ;;   1
+      ;;   2
+      ;;   3)
+      (shape (_symbol _+)) => call
 
-        ;; (1
-        ;;  2
-        ;;  3)
-        (shape _) => generic
+      ;; Exceptions to the rule above.
+      (shape ((%any ^match ^case ^when) _ _+))
+        => block
 
-        ;; (head
-        ;;   1
-        ;;   2
-        ;;   3)
-        (shape (_symbol _+)) => call
+      ;; (head (1 2 3)
+      ;;   a
+      ;;   b
+      ;;   c)
+      (shape (_symbol _dict _+))
+        => block
 
-        ;; Exceptions to the rule above.
-        (shape ((%any ^match ^case ^when) _ _+))
-          => block
+      ;; Exceptions to the rule above.
+      (shape [(%any backsys rewriter) [(%any rule backmap) _ _] _*])
+        => node
+      (shape [(%any group box window section stage device widget %all) _+])
+        => node
 
-        ;; (head (1 2 3)
-        ;;   a
-        ;;   b
-        ;;   c)
-        (shape (_symbol _dict _+))
-          => block
+      ;; (head x: 100
+      ;;       y: 200
+      ;;   1
+      ;;   2)
+      (shape (_symbol _+ ¦ (%not ())))
+        => node
 
-        ;; Exceptions to the rule above.
-        (shape [(%any backsys rewriter) [(%any rule backmap) _ _] _*])
-          => node
-        (shape [(%any group box window section stage device widget %all) _+])
-          => node
+      ;; {x: 100, y: 200}
+      ;; {x: 100,
+      ;;  y: 200}
+      (shape (¦ (%not ())))
+        => pairsonly)
 
-        ;; (head x: 100
-        ;;       y: 200
-        ;;   1
-        ;;   2)
-        (shape (_symbol _+ ¦ (%not ())))
-          => node
+    ;; Propagate `inline` down.
+    (step (exhR (descR rulesetR cues: (inline)))
+      node←(inline child←{¦ ⋮form})
+        <> {node: ^(up child), form: (forced inline)}
 
-        ;; {x: 100, y: 200}
-        ;; {x: 100,
-        ;;  y: 200}
-        (shape (¦ (%not ())))
-          => pairsonly)
+      (group …⟨{¦ ⋮form}⟩… ⍊ form: formp←(forced inline))
+        <> {form: ^formp, formp: inline}
 
-      ;; Propagate `inline` down.
-      (step (exhR (descR rulesetR cues: (inline)))
-        node←(inline child←{¦ ⋮form})
-          <> {node: ^(up child), form: (forced inline)}
+      (atom _ ⍊ form_: (forced inline))
+        <> {form: inline})
 
-        (group …⟨{¦ ⋮form}⟩… ⍊ form: formp←(forced inline))
-          <> {form: ^formp, formp: inline}
+    ;; Propagate form up the tree when no form is set.
+    (step (ascR (rulesetR exh: true))
+      ;; An atom's size is the size of its string.
+      (atom id_string ⍊ -size_)
+        <> {size: ^(charcount id)}
 
-        (atom _ ⍊ form_: (forced inline))
-          <> {form: inline})
+      ;; An atom is multiline if its size passes a threshold.
+      (atom _ ⍊ -form_ size: (%number _ < 60))
+        <> {form: inline}
+      (atom _ ⍊ -form_ size)
+        <> {form: multiline}
 
-      ;; Propagate form up the tree when no form is set.
-      (step (ascR (rulesetR exh: true))
-        ;; An atom's size is the size of its string.
-        (atom id_string ⍊ -size_)
-          <> {size: ^(charcount id)}
+      ;; A group is multiline if any of its children is multiline.
+      (group …⟨{¦ form: multiline}⟩… ⍊ -form_)
+        <> {form: multiline}
 
-        ;; An atom is multiline if its size passes a threshold.
-        (atom _ ⍊ -form_ size: (%number _ < 60))
-          <> {form: inline}
-        (atom _ ⍊ -form_ size)
-          <> {form: multiline}
+      ;; A group's size is the sum of sizes of its children (i.e. inline size).
+      (group children_* ⍊ -sizes_)
+        <> {sizes: ((^each (children as {¦ ±size}) ^size))}
+      (group _* ⍊ sizes_: (_*) -size_)
+        <> {(sizes): (), size: ^(sum sizes)}
 
-        ;; A group is multiline if any of its children is multiline.
-        (group …⟨{¦ form: multiline}⟩… ⍊ -form_)
-          <> {form: multiline}
+      ;; A group is multiline if its size passes a threshold.
+      (group _* ⍊ size: (%number _ < 60) -form_)
+        <> {form: inline}
+      (group _* ⍊ size -form_)
+        <> {form: multiline})
 
-        ;; A group's size is the sum of sizes of its children (i.e. inline size).
-        (group children_* ⍊ -sizes_)
-          <> {sizes: ((^each (children as {¦ ±size}) ^size))}
-        (group _* ⍊ sizes_: (_*) -size_)
-          <> {(sizes): (), size: ^(sum sizes)}
+    ;; Elaborate.
+    (step (exhR (descR rulesetR))
+      (group shape←(%any call node block) _* ⍊ detail_: dict form_: multiline)
+        <> {(shape): (), detail: (dict ^shape), (form): ()}
 
-        ;; A group is multiline if its size passes a threshold.
-        (group _* ⍊ size: (%number _ < 60) -form_)
-          <> {form: inline}
-        (group _* ⍊ size -form_)
-          <> {form: multiline})
+      (group shape←pairsonly _* ⍊ detail_: dict form_)
+        <> {(shape): (), detail: (dict ^form pairsonly), (form): ()}
 
-      ;; Elaborate.
-      (step (exhR (descR rulesetR))
-        (group shape←(%any call node block) _* ⍊ detail_: dict form_: multiline)
-          <> {(shape): (), detail: (dict ^shape), (form): ()}
+      (group shape←(interfix _string) _* ⍊ detail_: dict form_)
+        <> {(shape): (), detail: (dict ^form ^shape), (form): ()}
 
-        (group shape←pairsonly _* ⍊ detail_: dict form_)
-          <> {(shape): (), detail: (dict ^form pairsonly), (form): ()}
+      (group shape_ _* ⍊ detail_: dict form_)
+        <> {(shape): (), detail: (dict ^form), (form): ()}
 
-        (group shape←(interfix _string) _* ⍊ detail_: dict form_)
-          <> {(shape): (), detail: (dict ^form ^shape), (form): ()}
+      (group _* ⍊ detail: [rule `>form] form_)
+        <> {>form: ^form, (form): ()}
 
-        (group shape_ _* ⍊ detail_: dict form_)
-          <> {(shape): (), detail: (dict ^form), (form): ()}
+      (group _* ⍊ detail_: pair form_)
+        <> {detail: (pair ^form), (form): ()})
 
-        (group _* ⍊ detail: [rule `>form] form_)
-          <> {>form: ^form, (form): ()}
+    ;; Render
+    (step (ascR rulesetR)
+      ;; Utility
+      (group members_* ⍊ detail: row) => (row ^*members)
+      (group members_* ⍊ detail: col) => (col ^*members)
 
-        (group _* ⍊ detail_: pair form_)
-          <> {detail: (pair ^form), (form): ()})
+      ;; ("a" "b" "c")
+      ;; ("a" "b" "c" x: 100 y: 200)
+      (group members_* ⍊ detail: (dict inline) lbr⋮ "(" rbr⋮ ")")
+        => (row
+             (atom ^lbr detail: punct)
+             (row ^*members gap: xs)
+             (atom ^rbr detail: punct))
 
-      ;; Render
-      (step (ascR rulesetR)
-        ;; Utility
-        (group members_* ⍊ detail: row) => (row ^*members)
-        (group members_* ⍊ detail: col) => (col ^*members)
+      ;; ("a"
+      ;;  "b"
+      ;;  "c")
+      (group members_* ⍊ detail: (dict multiline) lbr⋮ "(" rbr⋮ ")")
+        => (row
+             (atom ^lbr detail: punct)
+             (cat
+               (col ^*members)
+               (atom ^rbr detail: punct)))
 
-        ;; ("a" "b" "c")
-        ;; ("a" "b" "c" x: 100 y: 200)
-        (group members_* ⍊ detail: (dict inline) lbr⋮ "(" rbr⋮ ")")
-          => (row
-               (atom ^lbr detail: punct)
-               (row ^*members gap: xs)
-               (atom ^rbr detail: punct))
+      ;; {x: 100, y: 200}
+      (group members_* tail_ ⍊ detail: (dict inline pairsonly))
+        => (row
+             (atom "{" detail: punct)
+             (row gap: xs
+               (^each (members as member_)
+                 (cat ^member (atom "," detail: punct)))
+               ^tail)
+             (atom "}" detail: punct))
 
-        ;; ("a"
-        ;;  "b"
-        ;;  "c")
-        (group members_* ⍊ detail: (dict multiline) lbr⋮ "(" rbr⋮ ")")
-          => (row
-               (atom ^lbr detail: punct)
-               (cat
-                 (col ^*members)
-                 (atom ^rbr detail: punct)))
-
-        ;; {x: 100, y: 200}
-        (group members_* tail_ ⍊ detail: (dict inline pairsonly))
-          => (row
-               (atom "{" detail: punct)
-               (row gap: xs
+      ;; {x: 100,
+      ;;  y: 200}
+      (group members_* tail_ ⍊ detail: (dict multiline pairsonly))
+        => (row
+             (atom "{" detail: punct)
+             (cat
+               (col
                  (^each (members as member_)
                    (cat ^member (atom "," detail: punct)))
                  ^tail)
-               (atom "}" detail: punct))
+               (atom "}" detail: punct)))
 
-        ;; {x: 100,
-        ;;  y: 200}
-        (group members_* tail_ ⍊ detail: (dict multiline pairsonly))
-          => (row
-               (atom "{" detail: punct)
+      ;; (+ 1 2 ⍊ x y z)
+      (group (%plural/min args) (%flex (pairsep)) (%plural/min selectors) ⍊ detail: (dict inline (interfix ifx_string)))
+        => (row
+             (atom "(" detail: punct)
+             (row ^*args gap: xs)
+             (atom ^ifx detail: interfix)
+             (row ^*selectors gap: xs)
+             (atom ")" detail: punct))
+
+      ;; (head
+      ;;   1
+      ;;   2
+      ;;  ⍊ x
+      ;;    y
+      ;;    z)
+      (group head_ (%plural/min args) (%flex (pairsep)) (%plural/min selectors) ⍊ detail: (dict multiline (interfix ifx_string)))
+        => (row
+             (atom "(" detail: punct)
+             (col
+               ^head
+               (indent (col ^*args))
+               (row
+                 (atom ^ifx detail: interfix)
+                 (cat
+                   (col ^*selectors)
+                   (atom ")" detail: punct)))))
+
+      ;; Edge case:
+      ;; (⍊ x
+      ;;    y
+      ;;    z)
+      (group (pairsep) selectors_* ⍊ detail: (dict multiline (interfix ifx_string)))
+        => (row
+             (atom "(" detail: punct)
+             (atom ^ifx detail: interfix)
+             (cat
+               (col ^*selectors)
+               (atom ")" detail: punct)))
+
+      ;; (head
+      ;;   1
+      ;;   2
+      ;;   3)
+      (group head_ args_* ⍊ detail: (dict call))
+        => (col
+             (row (atom "(" detail: punct) ^head)
+             (indent
                (cat
-                 (col
-                   (^each (members as member_)
-                     (cat ^member (atom "," detail: punct)))
-                   ^tail)
-                 (atom "}" detail: punct)))
+                 (col ^*args)
+                 (atom ")" detail: punct))))
 
-        ;; (+ 1 2 ⍊ x y z)
-        (group (%plural/min args) (%flex (pairsep)) (%plural/min selectors) ⍊ detail: (dict inline (interfix ifx_string)))
-          => (row
+      ;; (head (1 2 3)
+      ;;   a
+      ;;   b
+      ;;   c)
+      (group head_ spec_ block_* ⍊ detail: (dict block))
+        => (col
+             (row
                (atom "(" detail: punct)
-               (row ^*args gap: xs)
-               (atom ^ifx detail: interfix)
-               (row ^*selectors gap: xs)
-               (atom ")" detail: punct))
+               (row ^head ^spec gap: xs))
+             (indent
+               (cat
+                 (col ^*block)
+                 (atom ")" detail: punct))))
 
-        ;; (head
-        ;;   1
-        ;;   2
-        ;;  ⍊ x
-        ;;    y
-        ;;    z)
-        (group head_ (%plural/min args) (%flex (pairsep)) (%plural/min selectors) ⍊ detail: (dict multiline (interfix ifx_string)))
-          => (row
+      ;; (head x: 100
+      ;;       y: 200
+      ;;   1
+      ;;   2)
+      (group head_ (%plural/min block) (%flex (pairsep)) (%plural/min pairs) ⍊ detail: (dict node))
+        => (col
+             (row
                (atom "(" detail: punct)
-               (col
+               (row gap: xs
                  ^head
-                 (indent (col ^*args))
-                 (row
-                   (atom ^ifx detail: interfix)
-                   (cat
-                     (col ^*selectors)
-                     (atom ")" detail: punct)))))
-
-        ;; Edge case:
-        ;; (⍊ x
-        ;;    y
-        ;;    z)
-        (group (pairsep) selectors_* ⍊ detail: (dict multiline (interfix ifx_string)))
-          => (row
-               (atom "(" detail: punct)
-               (atom ^ifx detail: interfix)
+                 (col ^*pairs)))
+             (indent
                (cat
-                 (col ^*selectors)
-                 (atom ")" detail: punct)))
+                 (col ^*block)
+                 (atom ")" detail: punct))))
 
-        ;; (head
-        ;;   1
-        ;;   2
-        ;;   3)
-        (group head_ args_* ⍊ detail: (dict call))
-          => (col
-               (row (atom "(" detail: punct) ^head)
+      ;; Fallback (e.g. detail: (dict node) with no pairs)
+      (group members_* ⍊ detail_: (dict node))
+        <> {detail: (dict call)}
+
+      ;; ;; Line 0
+      ;; ;; Line 1
+      ;; x => 100
+      ;; x <> {y: 100}
+      (group members_* ⍊ detail: (rule inline ⍊ doc_: (_*)))
+        => (col
+             (^each (doc as line_string)
+               (atom ^line detail: doc-line))
+             (row ^*members gap: xs))
+
+      ;; ;; Line 1
+      ;; ;; Line 2
+      ;; ;; Line 3
+      ;; x
+      ;;   => 100
+      (group pattern_ infix_ body_ ⍊ detail: (rule multiline ⍊ doc_: (_*)))
+        => (col
+             (^each (doc as line_string)
+               (atom ^line detail: doc-line))
+             (col ^pattern
                (indent
-                 (cat
-                   (col ^*args)
-                   (atom ")" detail: punct))))
-
-        ;; (head (1 2 3)
-        ;;   a
-        ;;   b
-        ;;   c)
-        (group head_ spec_ block_* ⍊ detail: (dict block))
-          => (col
-               (row
-                 (atom "(" detail: punct)
-                 (row ^head ^spec gap: xs))
-               (indent
-                 (cat
-                   (col ^*block)
-                   (atom ")" detail: punct))))
-
-        ;; (head x: 100
-        ;;       y: 200
-        ;;   1
-        ;;   2)
-        (group head_ (%plural/min block) (%flex (pairsep)) (%plural/min pairs) ⍊ detail: (dict node))
-          => (col
-               (row
-                 (atom "(" detail: punct)
-                 (row gap: xs
-                   ^head
-                   (col ^*pairs)))
-               (indent
-                 (cat
-                   (col ^*block)
-                   (atom ")" detail: punct))))
-
-        ;; Fallback (e.g. detail: (dict node) with no pairs)
-        (group members_* ⍊ detail_: (dict node))
-          <> {detail: (dict call)}
-
-        ;; ;; Line 0
-        ;; ;; Line 1
-        ;; x => 100
-        ;; x <> {y: 100}
-        (group members_* ⍊ detail: (rule inline ⍊ doc_: (_*)))
-          => (col
-               (^each (doc as line_string)
-                 (atom ^line detail: doc-line))
-               (row ^*members gap: xs))
-
-        ;; ;; Line 1
-        ;; ;; Line 2
-        ;; ;; Line 3
-        ;; x
-        ;;   => 100
-        (group pattern_ infix_ body_ ⍊ detail: (rule multiline ⍊ doc_: (_*)))
-          => (col
-               (^each (doc as line_string)
-                 (atom ^line detail: doc-line))
-               (col ^pattern
-                 (indent
-                   (row ^infix ^body gap: xs))))
-
-        ;; x: 100
-        (group key_ value_ ⍊ detail: (pair inline))
-          => (row ^key (atom ":" detail: (pair colon)) ^value)
-
-        ;; x:
-        ;;   100
-        (group key_ value_ ⍊ detail: (pair multiline))
-          => (col
-               (row ^key (atom ":" detail: punct))
-               (indent ^value))
-
-        (group child_ ⍊ detail: interior)
-          => (interior ^child))
-
-      ;; Remove `pairsep`.
-      (step (ascR rulesetR cues: (pairsep))
-        (pairsep) => (^splice))
-
-      ;; Remove `cat` nodes by evaluating them.
-      (step (exhR (descR rulesetR))
-        ;; Let `cat`s "fall down" rows and cols.
-        node←(cat l←[(%any row col) _* tail_] r_)
-          <> {node: ^(up l), tail: (cat ^tail ^r)}
-
-        ;; Let `cat`s "fall down" indent, bottom.
-        node←(cat l←[(%any indent bottom) child_] r_)
-          <> {node: ^(up l), child: (cat ^child ^r)}
-
-        ;; A cat of atoms with the same detail is a string concat.
-        (cat (atom l_string ¦ () detail_) (atom r_string ¦ () detail_))
-          => (atom ^(~ l r), ^:detail)
-
-        ;; A cat of atoms with different details or with additional pairs will lead
-        ;; to loss of information if we were to concat strings. So we have to use
-        ;; `row` instead to achieve visual concat.
-        (head←cat [atom _string] r←[atom _string])
-          <> {head: row, r: (bottom ^r)}
-
-        ;; Fallback
-        (head←cat (%any° [interior _*] [atom] [group _*]) r_)
-          <> {head: row, r: (bottom ^r)}
-
-        ;; Simplify col and row.
-        (col member_ ¦ (%keypool gap)) => ^member
-        (row member_ ¦ (%keypool gap)) => ^member)
-
-      ;; Format.
-      (step (ascR rulesetR)
-        ;; Format atoms of all sorts. Provide a fallback format.
-        (atom id_string ⍊ detail: number) => (p ^id style: "text-theme-number")
-        (atom id_string ⍊ detail: boolean) => (p ^id style: "text-theme-boolean")
-        (atom id_string ⍊ detail: edge) => (p ^id style: "text-theme-edge")
-        (atom id_string ⍊ detail: punct) => (p ^id style: "text-theme-subtle")
-        (atom id_string ⍊ detail: key) => (p ^id style: "text-theme-key")
-        (atom id_string ⍊ detail: (pair colon)) => (p ^id style: "text-theme-subtle mr-1")
-        (atom id_string ⍊ detail: interfix) => (p ^id style: "text-theme-subtle mx-1")
-        [atom id_string] => (p ^id style: "text-theme-text")
-
-        ;; Format number block.
-        (atom ⍊ detail: (NumberBlock block_dict))
-          => (box style: "flow-row content"
-               (box style: "color-theme-subtle px-1/2"
-                 (visual (SvgOpenParen)))
-               (p style: "flow-wrap gap-3/2 text-theme-number clamp max-w-3xs text-sm/5"
-                 (^each (block as ±n) ^\n))
-               (box style: "color-theme-subtle px-1/2"
-                 (visual (SvgCloseParen))))
-
-        ;; Format short string.
-        (atom id_string ⍊ detail: short-string)
-          => (p ^id style: "text-theme-string clamp max-w-xs")
-
-        ;; Format short blob.
-        (atom id_string ⍊ detail: short-blob)
-          => (p ^id style: "text-theme-blob")
-
-        ;; Format long string.
-        (atom ⍊ detail: (long-string term_string))
-          => (visual (LongStringWidget ^term))
-
-        ;; Format long blob.
-        (atom ⍊ detail: (long-blob term_blob))
-          => (visual (LongBlobWidget ^term))
-
-        ;; Format the editor.
-        (atom content_string ⍊ detail: (Editor ±anchor ±span))
-          => (box style: "content content-clip content-aim-through rounded-sm bg-min-none \
-                          bg-theme-surface in-focused:bg-theme-overlay clamp max-w-5xs max-h-5xs"
-               (p style: "px-3/2 content sel sel-aim sel-clearance-1 beam-thick sel-theme-decor-med \
-                          in-focused:sel-theme-editor-selection-bg in-editor-hidden:sel-theme-decor-high \
-                          sel-text-theme-text in-focused:sel-text-theme-editor-selection-fg \
-                          text-theme-subtle in-focused:text-theme-text"
-                  selection-anchor: ^anchor
-                  selection-span: ^span
-                 ^content))
-
-        ;; Format the editor (compose mode).
-        (atom content_string ⍊ detail: (Editor ±anchor ±span ±beam))
-          => (box style: "content content-clip content-aim-through rounded-sm bg-min-none text-theme-muted \
-                          in-focused:bg-theme-overlay clamp max-w-5xs max-h-5xs"
-               (p style: "px-3/2 content sel sel-theme-overlay sel-text-theme-subtle in-focused:sel-text-theme-text \
-                          in-focused:sel-theme-decor-med x-sel-aim x-sel-clearance-1 x-beam-thick \
-                          x-sel-theme-muted in-focused:x-sel-theme-editor-selection-fg \
-                          in-focused:x-sel-theme-editor-selection-bg"
-                  selection-anchor: ^anchor
-                  selection-span: ^span
-                  selections: ({selection-anchor: ^beam, selection-span: 0})
-                 ^content))
-
-        (group children_* ⍊ detail: page)
-          => (box ^*children style: "page")
-
-        (group header_ ⍊ detail: PathWidgetHeader)
-          => (box style: "bg-theme-surface border-x-sm border-t-sm border-theme-overlay \
-                          floating content overlay px-2 rounded-t-sm"
-               ^header)
-
-        ;; Format path report absent.
-        (atom ⍊ detail: (PathReport path_ [absent detail_string]))
-          => (visual (AbsentReportView ^path ^detail))
-
-        ;; Format path report file.
-        (atom ⍊ detail: (PathReport path_ report←[file]))
-          => (visual (FileReportView ^path ^report))
-
-        ;; Format path report dir.
-        (atom ⍊ detail: (PathReport path_ report←[dir _*]))
-          => (visual (DirReportView ^path ^report))
-
-        ;; Format path reading absent.
-        (atom ⍊ detail: (PathReading path_ [absent detail_string]))
-          => (visual (AbsentReadingView ^path ^detail))
-
-        ;; Format path reading present.
-        (atom ⍊ detail: (PathReading path_ [present reading_]))
-          => (visual (PresentReadingView ^path ^reading))
-
-        ;; Format comment.
-        (atom caption_string ⍊ detail: comment)
-          => (p style: "font-sans text-xs/4 text-theme-comment clamp max-w-2xs border-l-sm \
-                        ml-1 -@first:mt-2 pl-3/2 border-theme-comment"
-               ^caption)
-
-        ;; Format doc comment.
-        (atom caption_string ⍊ detail: doc-line)
-          => (p ^";; ⸢caption⸣" style: "text-theme-comment text-xs/4")
-
-        ;; Format section.
-        (atom caption_string ⍊ detail: section)
-          => (p style: "font-sans pl-2 my-1 text-lg/6 text-theme-section font-medium \
-                        border-l-md border-theme-section"
-               ^caption)
-
-        ;; Format expander.
-        (atom ⍊ detail: (expander (head_ addr_) ⍊ icon_string center⋮ false))
-          => (module {:@program}
-               (cell @addr ^addr)
-
-               (node @icon
-                 (box style: "membrane content-x center:center-y -center:content-y hover:cue-hover" ^:center
-                   (box style: "font-lg text-theme-subtle rounded-sm bg-transparent \
-                                in-hover:bg-theme-overlay in-hover:text-theme-text \
-                                in-hover:cursor-pointer"
-                     (icon ^icon))
-                   (node (@mouse [mousearea mouse_])
-                     (mousearea))))
-
-               (^verbatim
-                 (backsys
-                   ;; Handle mouse hover.
-                   {¦ mouse: (mouse _) icon: {¦ -hover_}}
-                     <> {hover: true}
-                   {¦ -mouse icon: {¦ hover_}}
-                     <> {(hover): ()}
-
-                   ;; When they click, send a program to toggle the corresponding node open.
-                   {¦ mouse: {¦ left_} icon: {¦ hover} addr_ -program_}
-                     <> {(left): (),
-                         program:
-                           (^addr
-                            (^head _* ⍊ -open_) <> {open: true}
-                            (^head _* ⍊ open_) <> {(open): ()})})))
-
-        ;; Format widget.
-        [widget microfold_] => (visual ^microfold)
-
-        ;; Format rows.
-        (row members_*) => (group ^*members style: "flow-row")
-        (row members_* gap: xs) => (group ^*members style: "flow-row gap-3/2")
-
-        ;; Format columns.
-        (col members_*) => (group ^*members style: "flow-col gap-1")
-
-        ;; Format indent.
-        (indent member_)
-          => (box ^member style: "ml-2 pl-2 border-l-xs border-theme-decor-low")
-
-        ;; Format interior.
-        (interior member_)
-          => (box ^member style: "border-xs border-theme-decor-high p-2 rounded-sm")
-
-        ;; Format bottom.
-        (bottom member_)
-          => (box ^member style: "bottom")))))
-
-;;| This module contains the editor and its cells. The editor is responsible for
-;;| editing the circuit, that is, manipulating the (... (I ...) ...) term.
-;;|
-;;| The input of the editor should be sent to @editor-in. It is a dict of the following
-;;| form: `{¦ circuit motions: (_*) token editing⋮ false}`.
-;;|
-;;| The output of the editor is sent to @editor-out, and is the resulting *circuit*.
-(section "Editor"
-  (module {:@editor-in, :@editor-out}
-    (cell @editor-in)
-    (cell @editor-out)
-
-    (rewriter (chainR - {@:editor-in, @:editor-out})
-      (step (rulesetR exh: true)
-        ;; Prepare the locus.
-        {¦ -locus_ editor-in: {¦ circuit_} -editor-out}
-          <> {locus: ^circuit}
-
-        ;; Initialize editor motions with current keys.
-        {¦ editor-in: {¦ motions_: (_*)} -motions: >motions}
-          <> {(keys): (), >motions: ^motions}
-
-        ;; Spawn editor if missing.
-        ;;
-        ;; NOTE: Due to the peculiarities of writing editor rules that can be edited
-        ;; by the very same editor they power -- and similar issues, related to passability
-        ;; of nodes -- we have to use numeric ids (which we call `token`) to identify each
-        ;; editor so as to disambiguite runtime instances of an editor from rule definition
-        ;; time ones (e.g. editor patterns).
-        {¦ locus: (_* `dst) editor-in: {¦ token_ editing: false}}
-          <> {dst: ("" (I ^token) "")})
-
-      (step rulesetR
-        ;; Determine whether selection is wanted based on an explicit list of keys.
-        ;; We also clear the shift flag itself to relieve the editor from having
-        ;; to ignore it everywhere.
-        {¦ motions: ⟨(key (%any left right up dn home end) ⍊ shift_)⟩° -selection_}
-          <> {(shift): (), selection: true}
-        {¦ motions: ⟨(key (%any left right up dn home end) ⍊ -shift)⟩ -selection_}
-          <> {(shift): (), selection: false})
-
-      ;; Control selection by setting/unsetting anchor on transition.
-      (step (descR rulesetR axis: locus cues: (I) part: entries)
-        ;; Selection is wanted but there is no anchor.
-        {¦ selection_: true locus: (l_string I° _ ⍊ -anchor_)}
-          <> {(selection): (), anchor: ^(charcount l)}
-
-        ;; Selection is not wanted but there is an anchor.
-        {¦ selection_: false locus: (_ I° _ ⍊ anchor_)}
-          <> {(selection): (), (anchor): ()})
-
-      ;; This is the editor. This step handles both text and structural editing.
-      (step (exhR (descR rulesetR axis: locus cues: (I) part: entries))
-        ;; Unclog by removing unknown motions.
-        {¦ motions: (M_ _*) locus: I}
-          <> {(M): ()}
-
-        ;; Insert rune.
-        {¦ motions: (M←(rune rune_string) _*) locus: [_ I° _]}
-          <> {M: (subst ^rune)}
-
-        ;; Insert line break.
-        {¦ motions: (M←(key enter) _*) locus: [_ I° _]}
-          <> {M: (subst "\n")}
-
-        ;; Insert indent.
-        {¦ motions: (M←(key tab) _*) locus: [_ I° _]}
-          <> {M: (subst "  ")}
-
-        ;; Delete rune behind.
-        {¦ motions: (M←(key backspace) _*) locus: ((%string "…(l)") I° _ ⍊ -anchor)}
-          <> {(M): (), (l): ()}
-
-        ;; Delete word behind.
-        {¦ motions: (M←(key backspace ctrl: true) _*) locus: ((%string "…(l←[%w]*[^%w]*)") I° _ ⍊ -anchor)}
-          <> {(M): (), (l): ()}
-
-        ;; Delete rune ahead.
-        {¦ motions: (M←(key delete) _*) locus: (_ I° (%string "(r)…") ⍊ -anchor)}
-          <> {(M): (), (r): ()}
-
-        ;; Delete word ahead.
-        {¦ motions: (M←(key delete ctrl: true) _*) locus: (_ I° (%string "(r←[^%w]*[%w]*)…") ⍊ -anchor)}
-          <> {(M): (), (r): ()}
-
-        ;; Clear selection.
-        {¦ motions: (M←[key (%any delete backspace)] _*) locus: [_ I° _]}
-          <> {M: (subst "")}
-
-        ;; Go before rune behind.
-        {¦ motions: (M←(key left) _*) locus: [(%string "…(l)") I° r_string]}
-          <> {(M): (), (l): (), r: ^(~ l r)}
-
-        ;; Go before word behind.
-        {¦ motions: (M←(key left ctrl: true) _*) locus: [(%string "…(l←[%w]*[^%w]*)") I° r_string]}
-          <> {(M): (), (l): (), r: ^(~ l r)}
-
-        ;; Go after rune ahead.
-        {¦ motions: (M←(key right) _*) locus: [l_string I° (%string "(r)…")]}
-          <> {(M): (), l: ^(~ l r), (r): ()}
-
-        ;; Go after word ahead.
-        {¦ motions: (M←(key right ctrl: true) _*) locus: [l_string I° (%string "(r←[^%w]*[%w]*)…")]}
-          <> {(M): (), l: ^(~ l r), (r): ()}
-
-        ;; Go before text begin.
-        {¦ motions: (M←(key home ctrl: true) _*) locus: [l_string I° r_string]}
-          <> {(M): (), l: "", r: ^(~ l r)}
-
-        ;; Go after text end.
-        {¦ motions: (M←(key end ctrl: true) _*) locus: [l_string I° r_string]}
-          <> {(M): (), l: ^(~ l r), r: ""}
-
-        ;; Go before line begin. If at line begin go to prev line's begin.
-        {¦ motions: (M←(key home) _*) locus: [(%string "…(l←[^%v]*[%v]?)") I° r_string]}
-          <> {(M): (), (l): (), r: ^(~ l r)}
-
-        ;; Go before line end. If at line end go to next line's end.
-        {¦ motions: (M←(key end) _*) locus: [l_string I° (%string "(r←[%v]?[^%v]*)…")]}
-          <> {(M): (), l: ^(~ l r), (r): ()}
-
-        ;; Go to line above.
-        {¦ motions: (M←(key up) _*) locus: [(%string "…(above←[^%v]*%v)(behind←[^%v]*)") I° r_string]}
-          <> {M: (goto ^(charcount behind)), (above): (), (behind): (), r: ^(~ above behind r)}
-
-        ;; Go to line below.
-        {¦ motions: (M←(key dn) _*) locus: [l←(%string "…(behind←[^%v]*)") I° (%string "(ahead←[^%v]*)(sep←%v)…")]}
-          <> {M: (goto ^(charcount behind)), l: ^(~ l ahead sep), (ahead): (), (sep): ()}
-
-        ;; Select all.
-        {¦ motions: (M←(key "a" ctrl: true) _*) locus: (l_string I° r_string ⍊ -anchor_)}
-          <> {(M): (), l: ^(~ l r), r: "", anchor: 0}
-
-        ;; Cut.
-        {¦ motions: (M←(key "x" ctrl: true) _*) locus: (_ I° _ ⍊ ±anchor)}
-          <> {(M): (copy (subst ""))}
-
-        ;; Copy.
-        {¦ motions: (M←(key "c" ctrl: true) _*) locus: (_ I° _ ⍊ ±anchor)}
-          <> {M: copy}
-
-        ;; Paste.
-        {¦ motions: (M←(key "v" ctrl: true) _*) locus: (_ I° _ ⍊ clipboard_string)}
-          <> {M: (subst ^clipboard)}
-
-        ;; Compose: enter.
-        {¦ motions: (M←(key insert) _*) locus: [_ m←I° _]}
-          <> {(M): (), m: (^m "")}
-
-        ;; Compose: leave at any point.
-        {¦ motions: (M←(key insert) _*) locus_: (m←I° _string)}
-          <> {(M): (), locus: ^m}
-
-        ;; Compose: input.
-        {¦ motions: (M←(rune rune_string) _*) locus: (I° buffer_string)}
-          <> {(M): (), buffer: ^(~ buffer rune)}
-
-        ;; Compose: backspace.
-        {¦ motions: (M←(key backspace) _*) locus: (I° (%string "…(pred)"))}
-          <> {(M): (), (pred): ()}
-
-        ;; Compose: leave on backspace at start.
-        {¦ motions: (M←(key backspace) _*) locus_: (m←I° "")}
-          <> {(M): (), locus: ^m}
-
-        ;; Compose: lookup table.
-        ;;
-        ;; Feel free to add your own combos here.
-        {¦ motions: (`M _*) locus_: (m←I° " ")} <> {M: (subst " "), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "(")} <> {M: (subst "("), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° ")")} <> {M: (subst ")"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "oo")} <> {M: (subst "°"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "+-")} <> {M: (subst "±"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^0")} <> {M: (subst "⁰"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^1")} <> {M: (subst "¹"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^2")} <> {M: (subst "²"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^3")} <> {M: (subst "³"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^4")} <> {M: (subst "⁴"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^5")} <> {M: (subst "⁵"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^6")} <> {M: (subst "⁶"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^7")} <> {M: (subst "⁷"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^8")} <> {M: (subst "⁸"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^9")} <> {M: (subst "⁹"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_0")} <> {M: (subst "₀"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_1")} <> {M: (subst "₁"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_2")} <> {M: (subst "₂"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_3")} <> {M: (subst "₃"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_4")} <> {M: (subst "₄"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_5")} <> {M: (subst "₅"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_6")} <> {M: (subst "₆"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_7")} <> {M: (subst "₇"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_8")} <> {M: (subst "₈"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_9")} <> {M: (subst "₉"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^+")} <> {M: (subst "⁺"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^-")} <> {M: (subst "⁻"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_+")} <> {M: (subst "₊"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_-")} <> {M: (subst "₋"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "sm")} <> {M: (subst "∈"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "/sm")} <> {M: (subst "∉"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "s=")} <> {M: (subst "⊆"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "s<")} <> {M: (subst "⊂"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^[")} <> {M: (subst "\⸢"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^)")} <> {M: (subst "⸣"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_[")} <> {M: (subst "⸤"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "_)")} <> {M: (subst "⸥"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "{{")} <> {M: (subst "⟨"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "}}")} <> {M: (subst "⟩"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "||")} <> {M: (subst "¦"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "::")} <> {M: (subst "⋮"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "==")} <> {M: (subst "≡"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "..")} <> {M: (subst "…"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "xx")} <> {M: (subst "×"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "<-")} <> {M: (subst "←"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "->")} <> {M: (subst "→"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^|")} <> {M: (subst "↑"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "|v")} <> {M: (subst "↓"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "|[")} <> {M: (subst "⎡"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "|)")} <> {M: (subst "⎤"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "((")} <> {M: (subst "⸨"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "))")} <> {M: (subst "⸩"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "[[")} <> {M: (subst "⟦"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° ")]")} <> {M: (subst "⟧"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "//")} <> {M: (subst "⫽"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "**")} <> {M: (subst "⁑"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "|_")} <> {M: (subst "⍊"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "<>")} <> {M: (subst "◇"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "[)")} <> {M: (subst "▢"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "*(")} <> {M: (subst "⟅"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "*)")} <> {M: (subst "⟆"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "\"{")} <> {M: (subst "⟪"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "\"}")} <> {M: (subst "⟫"), locus: ^m}
-        {¦ motions: (`M _*) locus_: (m←I° "^^")} <> {M: (subst "⏏"), locus: ^m}
-
-        ;; Utility: go to column.
-        {¦ motions: (M←(goto ±n) _*) locus: [l_string I° (%string "(ahead←[^%v]*)…")]}
-          <> {(M): (), l: ^(~ l (runes ahead 0 ..< n)), ahead: ^(runes ahead n ..= -1)}
-
-        ;; Utility: substitute, selection inactive.
-        {¦ motions: (M←(subst rep_string) _*) locus: (l_string I° _ ⍊ -anchor)}
-          <> {(M): (), l: ^(~ l rep)}
-
-        ;; Utility: substitute, selection active.
-        {¦ motions: (M←(subst rep_string) _*) locus: (l_string m←I° r_string ⍊ ±anchor)}
-          <> {(M): (), (l): (), (r): (), (anchor): (),
-              (m): ^(let text: (~ l r)
-                         lo: (min (charcount l) anchor)
-                         hi: (max (charcount l) anchor)
-                      ((~ (runes text 0 ..< lo) rep) m (runes text hi ..= -1)))}
-
-        ;; Utility: copy.
-        {¦ motions: (M←copy _*) locus: (l_string I° r_string ⍊ ±anchor ⋮clipboard)}
-          <> {(M): (),
-              clipboard: ^(let text: (~ l r)
-                               lo: (min (charcount l) anchor)
-                               hi: (max (charcount l) anchor)
-                            (runes text lo ..< hi))}
-
-        ;; Move before previous item.
-        {¦ motions: (M←(key up) _*) locus: ⟨L_ R←["" I° ""]⟩}
-          <> {(M): (), L: ^R, R: ^L}
-
-        ;; Move after next item.
-        {¦ motions: (M←(key dn) _*) locus: ⟨L←["" I° ""] R_⟩}
-          <> {(M): (), L: ^R, R: ^L}
-
-        ;; Move to begin of enclosing dict.
-        {¦ motions: (M←(key home) _*) locus: (%all [`dst _*] (%entry _ E←["" I° ""]))}
-          <> {(M): (), dst: ^E, (E): ()}
-
-        ;; Move to end of enclosing dict.
-        {¦ motions: (M←(key end) _*) locus: (%all [_* `dst] (%entry _ E←["" I° ""]))}
-          <> {(M): (), dst: ^E, (E): ()}
-
-        ;; Remove previous item.
-        {¦ motions: (M←(key backspace ctrl: true) _*) locus: ⟨L_ ["" I° ""]⟩}
-          <> {(M): (), (L): ()}
-
-        ;; Remove next item.
-        {¦ motions: (M←(key delete ctrl: true) _*) locus: ⟨["" I° ""] R_⟩}
-          <> {(M): (), (R): ()}
-
-        ;; Edit previous item.
-        {¦ motions: (M←(key (%any left backspace)) _*) locus: ⟨term←(%any° (%atom) @_) [l←"" I° ""]⟩}
-          <> {(M): (), (term): (), l: ^(ml/display term)}
-
-        ;; Edit next item.
-        {¦ motions: (M←(key (%any right delete)) _*) locus: ⟨["" I° r←""] term←(%any° (%atom) @_)⟩}
-          <> {(M): (), (term): (), r: ^(ml/display term)}
-
-        ;; Force edit previous item.
-        {¦ motions: (M←(key left ctrl: true) _*) locus: ⟨term_ [l←"" I° ""]⟩}
-          <> {(M): (), (term): (), l: ^(ml/display term)}
-
-        ;; Force edit next item.
-        {¦ motions: (M←(key right ctrl: true) _*) locus: ⟨["" I° r←""] term_⟩}
-          <> {(M): (), (term): (), r: ^(ml/display term)}
-
-        ;; Escape dict left.
-        {¦ motions: (M←(key left) _*) locus: ⟨P←[E←["" I° ""] _*]⟩}
-          <> {(M): (), (P): (^E ^(up P)), (E): ()}
-
-        ;; Escape dict right.
-        {¦ motions: (M←(key right) _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
-          <> {(M): (), (P): (^(up P) ^E), (E): ()}
-
-        ;; Enter dict from back.
-        {¦ motions: (M←(key left) _*) locus: ⟨[_* `>E] E←["" I° ""]⟩}
-          <> {(M): (), >E: ^E, (E): ()}
-
-        ;; Enter dict from front.
-        {¦ motions: (M←(key right) _*) locus: ⟨E←["" I° ""] [`>E _*]⟩}
-          <> {(M): (), >E: ^E, (E): ()}
-
-        ;; Surround with dict.
-        {¦ motions: (M←(rune "(") _*) locus_: ["" I° ""]}
-          <> {(M): (), locus: (^locus)}
-
-        ;; Remove surrounding dict.
-        {¦ motions: (M←(key backspace) _*) locus: ⟨P←(E←["" I° ""])⟩}
-          <> {(M): (), P: ^E}
-
-        ;; Flatten surrounding dict.
-        {¦ motions: (M←(key backspace ctrl: true) _*) locus: ⟨P←(E←["" I° ""] rest_*)⟩}
-          <> {(M): (), (P): (^E ^*rest)}
-
-        ;; Escape dict from back.
-        {¦ motions: (M←(rune ")") _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
-          <> {(M): (), (P): (^(up P) ^E), (E): ()}
-
-        ;; Submit left irrespective of position in text.
-        {¦ motions: (M←(key enter ctrl: true) _*) locus: [l_string I° r_string]}
-          <> {M: (submit left nop nop)}
-
-        ;; Submit left on right arrow or End at the end.
-        {¦ motions: (M←(key (%any right end)) _*) locus: ⟨[(%string nonempty) I° ""]⟩}
-          <> {M: (submit left nop nop)}
-
-        ;; Submit right on left arrow or Home at the start.
-        {¦ motions: (M←(key (%any left home)) _*) locus: ⟨["" I° (%string nonempty)]⟩}
-          <> {M: (submit right nop nop)}
-
-        ;; Submit left on whitespace at the end, else append whitespace.
-        {¦ motions: (M←(rune " ") _*) locus: ⟨[(%string nonempty) I° ""]⟩}
-          <> {M: (submit left nop (subst " "))}
-
-        ;; Move after next item on whitespace.
-        {¦ motions: (M←(rune " ") _*) locus: ⟨L←["" I° ""] R_⟩}
-          <> {(M): (), L: ^R, R: ^L}
-
-        ;; Escape dict right on whitespace.
-        {¦ motions: (M←(rune " ") _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
-          <> {(M): (), (P): (^(up P) ^E), (E): ()}
-
-        ;; Enter pair.
-        {¦ motions: (M←(rune ":") _*) locus: [l_string I° ""]}
-          <> {M: (goto pair ^(ml/term l) (subst ":"))}
-
-        ;; Remove pair and leave.
-        {¦ motions: (M←(key (%any backspace delete left right home end)) _*)
-           locus: (_* `dst ¦ (%entry key_ E←["" I° ""]))}
-          <> {(M): (), dst: ^(up E), (E): ()}
-
-        ;; Submit pair and leave.
-        {¦ motions: (M←(rune " ") _*) locus: (_* ¦ (%entry key_ [_string I° ""]))}
-          <> {M: (submit entry nop (subst " "))}
-
-        ;; Utility: Submit.
-
-        ;; Produce a parse of the complete string.
-        {¦ motions: ((submit _ `parse _ _) _*) locus: [l_string I° r_string]}
-          <> {parse: ^(ml/term (~ l r))}
-
-        ;; Place parsed term before the editor.
-        {¦ motions: (M←(submit left (ok term_) ok_ _) _*) locus: ⟨E←[l_string I° r_string]⟩}
-          <> {M: ^ok, (E): (^term ^(up E)), l: "", r: ""}
-
-        ;; Place parsed term after the editor.
-        {¦ motions: (M←(submit right (ok term_) ok_ _) _*) locus: ⟨E←[l_string I° r_string]⟩}
-          <> {M: ^ok, (E): (^(up E) ^term), l: "", r: ""}
-
-        ;; Place parsed term at the editor's entry.
-        {¦ motions: (M←(submit entry (ok term_) ok_ _) _*)
-           locus: (_* `dst ¦ (%entry _ E←[l_string I° r_string]))}
-          <> {M: ^ok, dst: ^(up E), E: ^term, l: "", r: ""}
-
-        ;; Fallback if parsing failed.
-        {¦ motions: (M←(submit _ _ _ err_) _*) locus: [_ I° _]}
-          <> {M: ^err}
-
-        ;; Utility: Go to pair.
-
-        ;; When the pair is absent, create it.
-        {¦ motions: (M←(goto pair (ok key_) _) _*)
-           locus: (%all ⟨E←[l_string I° ""]⟩ (%-value key value))}
-          <> {(M): (), (E): (), l: "", value: ^(up E)}
-
-        ;; When the pair is present, and is an atom or an edge, select it (edit it
-        ;; as text).
-        {¦ motions: (M←(goto pair (ok key_) _) _*)
-           locus: (%all ⟨E←[l_string I° ""]⟩ (%value key value←(%any° (%atom) @_)))}
-          <> {(M): (), (E): (), l: ^(ml/display value), value: ^(up E)}
-
-        ;; When the pair is present, and is a dict, go to the first item.
-        {¦ motions: (M←(goto pair (ok key_) _) _*)
-           locus: (%all ⟨E←[l_string I° ""]⟩ (%value key [`dst _*]))}
-          <> {(M): (), (E): (), l: "", dst: ^(up E)}
-
-        ;; If the key fails to parse, use the error motion.
-        {¦ motions: (M←(goto pair _ err_) _*) locus: [_string I° _string]}
-          <> {M: ^err})
-
-      (step rulesetR
-        ;; Submit the changes to editor-out.
-        {¦ locus_ editor-in_ -editor-out_}
-          <> {(locus): (), (editor-in): (), editor-out: ^locus}))))
+                 (row ^infix ^body gap: xs))))
+
+      ;; x: 100
+      (group key_ value_ ⍊ detail: (pair inline))
+        => (row ^key (atom ":" detail: (pair colon)) ^value)
+
+      ;; x:
+      ;;   100
+      (group key_ value_ ⍊ detail: (pair multiline))
+        => (col
+             (row ^key (atom ":" detail: punct))
+             (indent ^value))
+
+      (group child_ ⍊ detail: interior)
+        => (interior ^child))
+
+    ;; Remove `pairsep`.
+    (step (ascR rulesetR cues: (pairsep))
+      (pairsep) => (^splice))
+
+    ;; Remove `cat` nodes by evaluating them.
+    (step (exhR (descR rulesetR))
+      ;; Let `cat`s "fall down" rows and cols.
+      node←(cat l←[(%any row col) _* tail_] r_)
+        <> {node: ^(up l), tail: (cat ^tail ^r)}
+
+      ;; Let `cat`s "fall down" indent, bottom.
+      node←(cat l←[(%any indent bottom) child_] r_)
+        <> {node: ^(up l), child: (cat ^child ^r)}
+
+      ;; A cat of atoms with the same detail is a string concat.
+      (cat (atom l_string ¦ () detail_) (atom r_string ¦ () detail_))
+        => (atom ^(~ l r), ^:detail)
+
+      ;; A cat of atoms with different details or with additional pairs will lead
+      ;; to loss of information if we were to concat strings. So we have to use
+      ;; `row` instead to achieve visual concat.
+      (head←cat [atom _string] r←[atom _string])
+        <> {head: row, r: (bottom ^r)}
+
+      ;; Fallback
+      (head←cat (%any° [interior _*] [atom] [group _*]) r_)
+        <> {head: row, r: (bottom ^r)}
+
+      ;; Simplify col and row.
+      (col member_ ¦ (%keypool gap)) => ^member
+      (row member_ ¦ (%keypool gap)) => ^member)
+
+    ;; Format.
+    (step (ascR rulesetR)
+      ;; Format atoms of all sorts. Provide a fallback format.
+      (atom id_string ⍊ detail: number) => (p ^id style: "text-theme-number")
+      (atom id_string ⍊ detail: boolean) => (p ^id style: "text-theme-boolean")
+      (atom id_string ⍊ detail: edge) => (p ^id style: "text-theme-edge")
+      (atom id_string ⍊ detail: punct) => (p ^id style: "text-theme-subtle")
+      (atom id_string ⍊ detail: key) => (p ^id style: "text-theme-key")
+      (atom id_string ⍊ detail: (pair colon)) => (p ^id style: "text-theme-subtle mr-1")
+      (atom id_string ⍊ detail: interfix) => (p ^id style: "text-theme-subtle mx-1")
+      [atom id_string] => (p ^id style: "text-theme-text")
+
+      ;; Format number block.
+      (atom ⍊ detail: (NumberBlock block_dict))
+        => (box style: "flow-row content"
+             (box style: "color-theme-subtle px-1/2"
+               (visual (SvgOpenParen)))
+             (p style: "flow-wrap gap-3/2 text-theme-number clamp max-w-3xs text-sm/5"
+               (^each (block as ±n) ^\n))
+             (box style: "color-theme-subtle px-1/2"
+               (visual (SvgCloseParen))))
+
+      ;; Format short string.
+      (atom id_string ⍊ detail: short-string)
+        => (p ^id style: "text-theme-string clamp max-w-xs")
+
+      ;; Format short blob.
+      (atom id_string ⍊ detail: short-blob)
+        => (p ^id style: "text-theme-blob")
+
+      ;; Format long string.
+      (atom ⍊ detail: (long-string term_string))
+        => (visual (LongStringWidget ^term))
+
+      ;; Format long blob.
+      (atom ⍊ detail: (long-blob term_blob))
+        => (visual (LongBlobWidget ^term))
+
+      ;; Format the editor.
+      (atom content_string ⍊ detail: (Editor ±anchor ±span))
+        => (box style: "content content-clip content-aim-through rounded-sm bg-min-none \
+                        bg-theme-surface in-focused:bg-theme-overlay clamp max-w-5xs max-h-5xs"
+             (p style: "px-3/2 content sel sel-aim sel-clearance-1 beam-thick sel-theme-decor-med \
+                        in-focused:sel-theme-editor-selection-bg in-editor-hidden:sel-theme-decor-high \
+                        sel-text-theme-text in-focused:sel-text-theme-editor-selection-fg \
+                        text-theme-subtle in-focused:text-theme-text"
+                selection-anchor: ^anchor
+                selection-span: ^span
+               ^content))
+
+      ;; Format the editor (compose mode).
+      (atom content_string ⍊ detail: (Editor ±anchor ±span ±beam))
+        => (box style: "content content-clip content-aim-through rounded-sm bg-min-none text-theme-muted \
+                        in-focused:bg-theme-overlay clamp max-w-5xs max-h-5xs"
+             (p style: "px-3/2 content sel sel-theme-overlay sel-text-theme-subtle in-focused:sel-text-theme-text \
+                        in-focused:sel-theme-decor-med x-sel-aim x-sel-clearance-1 x-beam-thick \
+                        x-sel-theme-muted in-focused:x-sel-theme-editor-selection-fg \
+                        in-focused:x-sel-theme-editor-selection-bg"
+                selection-anchor: ^anchor
+                selection-span: ^span
+                selections: ({selection-anchor: ^beam, selection-span: 0})
+               ^content))
+
+      (group children_* ⍊ detail: page)
+        => (box ^*children style: "page")
+
+      (group header_ ⍊ detail: PathWidgetHeader)
+        => (box style: "bg-theme-surface border-x-sm border-t-sm border-theme-overlay \
+                        floating content overlay px-2 rounded-t-sm"
+             ^header)
+
+      ;; Format path report absent.
+      (atom ⍊ detail: (PathReport path_ [absent detail_string]))
+        => (visual (AbsentReportView ^path ^detail))
+
+      ;; Format path report file.
+      (atom ⍊ detail: (PathReport path_ report←[file]))
+        => (visual (FileReportView ^path ^report))
+
+      ;; Format path report dir.
+      (atom ⍊ detail: (PathReport path_ report←[dir _*]))
+        => (visual (DirReportView ^path ^report))
+
+      ;; Format path reading absent.
+      (atom ⍊ detail: (PathReading path_ [absent detail_string]))
+        => (visual (AbsentReadingView ^path ^detail))
+
+      ;; Format path reading present.
+      (atom ⍊ detail: (PathReading path_ [present reading_]))
+        => (visual (PresentReadingView ^path ^reading))
+
+      ;; Format comment.
+      (atom caption_string ⍊ detail: comment)
+        => (p style: "font-sans text-xs/4 text-theme-comment clamp max-w-2xs border-l-sm \
+                      ml-1 -@first:mt-2 pl-3/2 border-theme-comment"
+             ^caption)
+
+      ;; Format doc comment.
+      (atom caption_string ⍊ detail: doc-line)
+        => (p ^";; ⸢caption⸣" style: "text-theme-comment text-xs/4")
+
+      ;; Format section.
+      (atom caption_string ⍊ detail: section)
+        => (p style: "font-sans pl-2 my-1 text-lg/6 text-theme-section font-medium \
+                      border-l-md border-theme-section"
+             ^caption)
+
+      ;; Format expander.
+      (atom ⍊ detail: (expander (head_ addr_) ⍊ icon_string center⋮ false))
+        => (module {:@program}
+             (cell @addr ^addr)
+
+             (node @icon
+               (box style: "membrane content-x center:center-y -center:content-y hover:cue-hover" ^:center
+                 (box style: "font-lg text-theme-subtle rounded-sm bg-transparent \
+                              in-hover:bg-theme-overlay in-hover:text-theme-text \
+                              in-hover:cursor-pointer"
+                   (icon ^icon))
+                 (node (@mouse [mousearea mouse_])
+                   (mousearea))))
+
+             (^verbatim
+               (backsys
+                 ;; Handle mouse hover.
+                 {¦ mouse: (mouse _) icon: {¦ -hover_}}
+                   <> {hover: true}
+                 {¦ -mouse icon: {¦ hover_}}
+                   <> {(hover): ()}
+
+                 ;; When they click, send a program to toggle the corresponding node open.
+                 {¦ mouse: {¦ left_} icon: {¦ hover} addr_ -program_}
+                   <> {(left): (),
+                       program:
+                         (^addr
+                          (^head _* ⍊ -open_) <> {open: true}
+                          (^head _* ⍊ open_) <> {(open): ()})})))
+
+      ;; Format widget.
+      [widget microfold_] => (visual ^microfold)
+
+      ;; Format rows.
+      (row members_*) => (group ^*members style: "flow-row")
+      (row members_* gap: xs) => (group ^*members style: "flow-row gap-3/2")
+
+      ;; Format columns.
+      (col members_*) => (group ^*members style: "flow-col gap-1")
+
+      ;; Format indent.
+      (indent member_)
+        => (box ^member style: "ml-2 pl-2 border-l-xs border-theme-decor-low")
+
+      ;; Format interior.
+      (interior member_)
+        => (box ^member style: "border-xs border-theme-decor-high p-2 rounded-sm")
+
+      ;; Format bottom.
+      (bottom member_)
+        => (box ^member style: "bottom"))))
 
 ;;| Manages the yellow status text in the bottom bar (current status
 ;;| text is exposed at @status). New statuses should be sent to @statuses.
@@ -1946,14 +1991,26 @@
     {¦ queue: (queue _ (prior_+ _)) timer: (timer _ command_)}
       <> {(prior): (), (command): ()}))
 
-;;| The timeline stores the past and the future. Ideally we'd store the present
-;;| here too, but in practice `automaton` needs to know it, so present is stored
-;;| in @automaton's workspace.
+;;| The timeline administers the past, present, and future frames.
 (section "Timeline (warning: this can be very large)"
-  (cell @timeline {past: (), future: ()})
-  (part (@timeline @past) {¦ past_: (_*)})
-  (part (@timeline @present) (%any° {¦ present_} {¦ -present_}))
-  (part (@timeline @future) {¦ future_: (_*)}))
+  (cell @past ())
+  (cell @present)
+  (cell @future ())
+
+  (cell @retiring)
+  (backsys
+    ;; Remove *retiring* for the rules below.
+    {¦ retiring_}
+      <> {(retiring): ()}
+
+    ;; Add *retiring* to the timeline if we're not inspecting the past.
+    {¦ retiring_ past: (_* `dst) -present}
+      <> {dst: ^retiring}
+
+    ;; Make room for the retiring frame by removing the head if *past* is at
+    ;; its maximum capacity.
+    {¦ retiring past: (head_ (%plural min: 127))}
+      <> {(head): ()}))
 
 ;;| This is the rewriter that manages almost all interactivity: modes, history,
 ;;| pause/unpause, etc. It's the "brain" of MuSoma.
@@ -2027,10 +2084,10 @@
     ;; \normal `i`
     ;; Go to Insert mode.
     ;;
-    ;; NOTE: We send empty motions batch so that the editor is created immediately
+    ;; NOTE: We send empty motion so that the editor is created immediately
     ;; (if absent) rather than after the first rune or keypress.
-    {¦ mode_: normal input: ⟨K←(key "i") R←(rune "i")⟩ -present -motions_}
-      <> {(K): (), (R): (), mode: insert, motions: ()}
+    {¦ mode_: normal input: ⟨K←(key "i") R←(rune "i")⟩ -present -mutations_}
+      <> {(K): (), (R): (), mode: insert, mutations: (motion ())}
     ;; Notify the user that they must be at the draft. This is a very confusing
     ;; thing that one must get accustomed to; I'm not sure I can do anything
     ;; better on my side, since it makes no sense to rewrite the past while
@@ -2059,13 +2116,13 @@
   ;; Execute actions or evolve (we make them mutually exclusive to avoid conflicts).
   (step (rulesysR depth-limit: 2)
     ;; Begin with the seed.
-    {¦ seed: {¦ document_ ⋮sync} -draft_ -draft' -editor-in -editor-out -visualize -visualized}
-      <> {draft: ^document, sync: true}
+    {¦ seed: {¦ document_ -sync_} -draft_ ⋮circuit-info}
+      <> {draft: ^document, (circuit-info): (), sync: true}
 
-    ;; Send input keys wholesale to the @motions cell, which is the "intake" for keys
+    ;; Send input keys wholesale to the @motion cell, which is the "intake" for keys
     ;; going toward the editor.
-    {¦ mode: insert input: [input keys_+] -motions_}
-      <> {(keys): (), motions: ^keys}
+    {¦ mode: insert input: [input motion_+] -mutations_}
+      <> {(motion): (), mutations: (motion ^motion)}
 
     ;; Help action rules by clearing the action cell for them.
     {¦ action_} <> {(action): ()}
@@ -2118,129 +2175,40 @@
     {¦ action: write -present draft_ -seed-dst_ -statuses_}
       <> {seed-dst: ^draft, statuses: (info "Writing draft frame to disk...")}))
 
-(section "Circuit visualization"
-  (module {:@visualize, :@visualized, :@pretty-in, :@pretty-out, :@windows, :@pretty, :@token, :@editing}
-    (cell @visualize)
-    (cell @visualized)
+;;| This module is responsible for the @seed cell. It is also responsible for
+;;| the @seed-src cell, which is the seed reader; and the @seed-dst cell, which
+;;| is the seed writer.
+(section "Seed (warning: this can be very large)"
+  (module {:@seed, :@seed-src, :@seed-dst}
+    (cell @seed
+      {document:
+        ((cell @x 0)
+         (cell @y)
+         (feed @x @y @x))})
 
-    (cell @memory)
+    (node @seed-src)
+    (cell @seed-dst)
 
-    ;;| The automaton...visualize node is tasked with turning a circuit into a list
-    ;;| of zero or more windows.
-    (cell @visualize-in)
-    (cell @visualize-out)
-    (automaton (@visualize-in -> (visualize µ) -> @visualize-out))
-
-    ;;| The automaton...print node is tasked with turning a circuit into a tree
-    ;;| that we can pretty print.
-    (cell @print-in)
-    (cell @print-out)
-    (automaton (@print-in -> (print µ) -> @print-out))
-
-    (backsys
-      ;; Schedule visualization and printing.
-      {¦ visualize: circuit_ -visualized -visualize-in_ -visualize-out -print-in_ -print-out}
-        <> {visualize-in: ^circuit, print-in: ^circuit}
-
-      ;; When printing completes, we want to take the `token` and `editing` pairs and
-      ;; remember them under `memory`. We then want to schedule pretty printing.
-      {¦ print-out_: {¦ token_ editing⋮ false} -memory_ -pretty-in_ -pretty-out}
-        <> {(print-out): (), memory: {^:token, ^:editing}, pretty-in: ^print-out}
-
-      ;; When visualization and pretty printing finish, in one swift motion, update all
-      ;; relevant cells with new values.
-      {¦ visualize: circuit_ -visualized_ visualize-out_ pretty-out_
-         memory_: {¦ token: Mtoken_ editing: Mediting_}
-         ⋮windows ⋮pretty ⋮token ⋮editing}
-        <> {(circuit): (),
-            (visualize-out): (),
-            (pretty-out): (),
-            (memory): (),
-            visualized: ^circuit,
-            windows: ^visualize-out,
-            pretty: ^pretty-out,
-            token: ^Mtoken,
-            editing: ^Mediting})))
-
-(section "Engine"
-  ;; FIXME: We shouldn't be exporting draft'!!!
-  (module {:@turn, :@timeline, :@present, :@motions, :@draft, :@draft', :@window-focus, :@charge, :@editor-in, :@editor-out, :@program, :@token, :@editing, :@visualize, :@visualized}
-    (cell @draft)
-
-    (cell @retired)
-    (backsys
-      ;; Remove *retired* for the rules below.
-      {¦ retired_}
-        <> {(retired): ()}
-
-      ;; Add *retired* to the timeline if we're not inspecting the past.
-      {¦ retired_ timeline: {¦ past: (_* `dst) -present}}
-        <> {dst: ^retired}
-
-      ;; Make room for the retired frame by removing the head if *past* is at
-      ;; its maximum capacity.
-      {¦ retired timeline: {¦ past: (head_ (%plural min: 127))}}
-        <> {(head): ()})
-
-    (queue (@motion-batch @motions) ())
-
-    ;;| NOTE: It is important that we project first. Conceptually, a circuit must
-    ;;| process endogenous and exogenous input (through step) on the basis of
-    ;;| (or as a consequence of) whatever was just displayed. So we must display
-    ;;| before processing input!
-    (cell @turn projection)
-
-    ;;| The following nodes are active during the *evolution* turn.
-    (guard (@turn evolution)
-      ;;| While this turn turn is active, several things can happen with the automaton node:
-      ;;|
-      ;;| - It clogs until @draft changes or until internal automaton state changes it.
-      ;;|   Then it outputs the resulting circuit at @successor, clearing the @draft.
-      ;;| - It outputs the resulting circuit at @successor and clears @draft immediately.
-      (cell @draft')
-      (automaton ((not @motion-batch @program) (@window-focus @charge) @draft -> (step µ) -> @retired @draft')))
-
-    (guard (@turn interaction)
-      (cell @draft')
-      (automaton (@draft @program -> (manipulate µ) -> @draft')))
+    (cell @win)
+    (cell @wout)
+    (fs @win @wout)
+    (discard @wout)
 
     (backsys
-      {¦ turn: projection draft_ -visualize_}
-        <> {(draft): (), visualize: ^draft}
-
-      {¦ turn_: projection -draft_ visualized_}
-        <> {turn: evolution, draft: ^visualized, (visualized): ()}
-
-      ;; If motions arrive while we're waiting for `step`, go to `editor`.
-      {¦ turn_: evolution draft motion-batch}
-        <> {turn: editor}
-
-      ;; If a program arrives while we're waiting for a frame, go to `interaction`.
+      ;; Initialize the seed from @seed-src. Keep the seed up-to-date (updates
+      ;; remove our `parsed` flag and trigger a reparse).
       ;;
-      ;; Notice how this rule follows the `motion-batch` rule. In backsys, this means
-      ;; it has more priority than the `editor` rule, so if both program and motions
-      ;; are full, program will win.
-      ;;
-      ;; There is a reason we prioritize things this way. Programs refer to addresses
-      ;; in the circuit, which are typically only valid for the duration of the current
-      ;; frame. On the other hand, the editor receives a "featureless" list of motions
-      ;; (roughly, keys pressed), which remain valid for an indefinite amount of time.
-      {¦ turn_: evolution draft program}
-        <> {turn: interaction}
+      ;; Parse errors either do not initialize `seed`, or clear it.
+      {¦ seed-src: [path _ (present content_string ⍊ -parsed_)] ⋮seed}
+        <> {seed: (^when ((ml/document content) (ok document_)) {^:document}), parsed: true}
 
-      ;; When the successor becomes available, make it the new draft and complete
-      ;; the cycle.
-      {¦ turn_: evolution -draft_ draft'_}
-        <> {turn: projection, (draft'): (), draft: ^draft'}
+      ;; Process writes.
+      {¦ seed-src: [path ((/ path_* name_string) reading) _] seed-dst: document_ -win_ -wout}
+        <> {(document): (), win: (overwrite file ^"/⸢(join path "/")⸣/⸢name⸣.snapshot" ^(ml/display-document document))})))
 
-      {¦ turn: editor draft_ token_ editing_ motion-batch_ -editor-in_ -editor-out}
-        <> {(draft): (), (motion-batch): (), editor-in: {circuit: ^draft, motions: ^motion-batch, ^:token, ^:editing}}
-
-      {¦ turn_: editor -draft_ -retired_ editor-out_}
-        <> {turn: projection, draft: ^editor-out, retired: ^editor-out, (editor-out): ()}
-
-      {¦ turn_: interaction -draft_ -retired_ draft'_}
-        <> {turn: projection, draft: ^draft', retired: ^draft', (draft'): ()})))
+;;| @circuit refers to the active (currently displayed) circuit.
+(alias (some @present) @circuit)
+(alias (not @present) @draft @circuit)
 
 ;;| The cell storing the current mode.
 ;;| - *Empty*: some other input should handle input. MuSoma core will ignore them.
@@ -2272,45 +2240,36 @@
 
 (cell @window-focus)
 
-(cell @token)
+(probe
+  (cell (arena @wsp))
+  (queue (@mutation @mutations) ())
+  (cell @circuit-info)
+  (cell @draft))
 
-(cell @editing)
+;;| Once we're satisfied with the content of @wsp, disband it into
+;;| dedicated cells and save some info to @circuit-info.
+(backsys
+  {¦ ⋮circuit-info wsp_: {¦ printout: {¦ circuit_ token_ editing⋮ false} pretty: prettyO_ windows: windowsO_} ⋮pretty ⋮windows}
+    <> {circuit-info: {^:circuit, ^:token, ^:editing}, (wsp): (), pretty: ^prettyO, windows: ^windowsO})
 
-;;| Automata allow us to specify a *program* to manipulate draft or present
-;;| by node address. This lets the larger circuit "talk" with nodes in
-;;| the automaton, for example telling them to toggle themselves open.
-(cell @program)
+;;| Notice how we give way to mutations by inhibiting the automaton...step node
+;;| if one is present.
+(automaton ((not @mutation) (@window-focus @charge) @draft -> (step µ) -> @retiring @draft'))
+(cell @draft')
+(feed @draft' @draft)
 
-;;| This module is responsible for the @seed cell. It is also responsible for
-;;| the @seed-src cell, which is the seed reader; and the @seed-dst cell, which
-;;| is the seed writer.
-(section "Seed (warning: this can be very large)"
-  (module {:@seed, :@seed-src, :@seed-dst}
-    (cell @seed
-      {document:
-        ((cell @x 0)
-         (cell @y)
-         (feed @x @y @x))})
-
-    (node @seed-src)
-    (cell @seed-dst)
-
-    (cell @win)
-    (cell @wout)
-    (fs @win @wout)
-    (discard @wout)
-
-    (backsys
-      ;; Initialize the seed from @seed-src. Keep the seed up-to-date (updates
-      ;; remove our `parsed` flag and trigger a reparse).
-      ;;
-      ;; Parse errors either do not initialize `seed`, or clear it.
-      {¦ seed-src: [path _ (present content_string ⍊ -parsed_)] ⋮seed}
-        <> {seed: (^when ((ml/document content) (ok document_)) {^:document}), parsed: true}
-
-      ;; Process writes.
-      {¦ seed-src: [path ((/ path_* name_string) reading) _] seed-dst: document_ -win_ -wout}
-        <> {(document): (), win: (overwrite file ^"/⸢(join path "/")⸣/⸢name⸣.snapshot" ^(ml/display-document document))})))
+;;| These three lines are *very* important.
+;;|
+;;| Basically, the `parity` node works in concert with @circuit. It refuses any
+;;| changes at @circuit until the value of *circuit* at @circuit-info matches.
+;;|
+;;| To "enforce" parity, it runs the backsystem, which schedules a workspace-filling
+;;| round that is expected to bring both sides into sync. We skip enforcement if there's
+;;| a mutation: the module responsible for the mutation modules shold try to
+;;| schedule `wsp` instead.
+(parity (@circuit (@circuit-info circuit))
+  {¦ -wsp_ circuit_ -mutation}
+    <> {wsp: {^:circuit}})
 
 (window title: "MuSoma"
         style: "input backdrop-theme-base"
@@ -2494,5 +2453,4 @@
         {¦ action_: (load path_) -seed-src_ -mode_}
           <> {(action): (), seed-src: (path (^path reading)), mode: normal})))
 
-  (group style: "floating"
-    ))
+  (group style: "floating"))

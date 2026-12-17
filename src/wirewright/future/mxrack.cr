@@ -2938,6 +2938,7 @@ module Ww::MxRack
   @[::Flags]
   enum ArgFlags
     Quiet
+    Probe
     Stat
     Live
   end
@@ -3006,6 +3007,12 @@ module Ww::MxRack
   OPTIONS
     --quiet
       Suppress circuit printout before each frame.
+    --probe
+      Print probes (`rack.probe`), on change, instead of the entire circuit. This
+      is useful for debugging large circuits if you don't have access to or
+      don't want to use MuSoma. Instead of flooding your terminal with massive
+      frame dumps, wrap nodes in the circuit with `rack.probe`, and trace only
+      their evolution.
     --stat
       Print statistics for each frame.
     --live
@@ -3039,6 +3046,7 @@ module Ww::MxRack
 
     flags = ArgFlags::None
     flags |= ArgFlags::Quiet if args_conf.delete("--quiet")
+    flags |= ArgFlags::Probe if args_conf.delete("--probe")
     flags |= ArgFlags::Stat if args_conf.delete("--stat")
     flags |= ArgFlags::Live if args_conf.delete("--live")
 

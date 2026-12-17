@@ -11,10 +11,17 @@ require "./src/wirewright/mxrack/textoscope"
 #
 # --- MxRack ---
 #
+# - Implement the `rack.parity` node.
+#
+# - BUG: it doesn't seem passability works. nodes that we edit remain passable,
+#   for whatever reason...
+#
 # At this point, most of self-hosted MuSoma should run, except for things that
 # depend on path...reading/report
-#   - how can we link everything up to replicate what we had in self-hosted MuSoma?
-#     I think we'll have to duplicate to musoma.future.wwml and implement it there.
+#
+# - Add tests & write docs for `rack.alias`.
+# - Add tests & write docs for `rack.parity`.
+# - Add test & write docs for `rack.probe`.
 #
 # --- Finalize implementation of Rack ---
 #
@@ -453,11 +460,12 @@ module ::Ww::MxRack
       end
 
       hg.each(AutomatonStep) do |au|
-        next if au.node.inhibitors.any? { |inhibitor| !!hg.occupied_place?(au.addr, inhibitor) }
-
-        next unless charge = hg.occupied_place?(au.addr, au.node.charge)
         next unless input = hg.occupied_place?(au.addr, au.node.src)
         next unless output = hg.empty_place?(au.addr, au.node.dst)
+
+        next if au.node.inhibitors.present? && au.node.inhibitors.any? { |inhibitor| !!hg.occupied_place?(au.addr, inhibitor) }
+
+        next unless charge = hg.occupied_place?(au.addr, au.node.charge)
         next unless frame_place = hg.empty_place?(au.addr, au.node.frame)
         focus = hg.occupied_place?(au.addr, au.node.focus).try(&.value)
 
@@ -514,6 +522,26 @@ module ::Ww::MxRack
     end
   end
 
+  def observe(node : Rack::Node, &fn : Term ->) : Nil
+    if node.is_a?(Rack::Probe)
+      fn.call(node.original)
+      return
+    end
+
+    case node
+    in Rack::IInert, Rack::IGnd
+    in Rack::Mixture, Rack::Scope, Rack::Guard
+      observe(node.successor, &fn)
+    in Rack::IParent
+      summary = Rack.summarize(node)
+      return unless summary.includes?(Rack::Probe)
+
+      node.fanout.each do |child|
+        observe(child, &fn)
+      end
+    end
+  end
+
   defrecord InteractionFeedback,
     answers : Hash(AutomatonId, Hash(Rack::NodeAddr, Array({Term, Term}))),
     hits : Slice(Mousearea::MouseHit),
@@ -525,6 +553,7 @@ module ::Ww::MxRack
       microfold : LiveDocument
 
     @microfold : Microfold::Codex?
+
     @displayed : Term?
 
     # :nodoc:
@@ -549,6 +578,7 @@ module ::Ww::MxRack
       @mixin_digests = Slice(Term::Str).empty # FIXME: Term::Digest
       @windows = Slice(GlobalWindow).empty
       @distill_cache = Visualize::DistillCache.new
+      @watched = Set(Term).new
     end
 
     # TODO: Automaton GC (teardown automaton & delete from @automata when it disappears from the circuit)
@@ -727,11 +757,28 @@ module ::Ww::MxRack
         @draft.set(root_automaton.step(frame_context, @draft.latest))
       end
 
-      @perf.stage("Pretty print") do
+      @perf.stage("Print to terminal") do
         next if @argconf.flags.quiet?
         next if @displayed == @draft.latest
 
-        ML.display(@outp, @draft.latest)
+        if @argconf.flags.probe?
+          watching = Set(Term).new
+
+          circuit = @recognizer.recognize_world(@draft.latest)
+          MxRack.observe(circuit) do |wp|
+            watching << wp
+          end
+
+          # We want to print only the probes that changed.
+          (watching - @watched).each do |term|
+            ML.display(@outp, term)
+          end
+
+          @watched = watching
+        else
+          ML.display(@outp, @draft.latest)
+        end
+
         @displayed = @draft.latest
       end
 
