@@ -393,6 +393,8 @@ module ::Ww::Rack
     SigViewMany
     SigViewManyOver
     SigDelay
+    SigParity
+    SigAliasDirect
     SigAliasSome
     SigAliasInhibited
     SigPartBackmap
@@ -1318,6 +1320,40 @@ module ::Ww::Rack
     end
   end
 
+  # Representation of the `rack.parity` node.
+  class Parity
+    include IGnd
+
+    alias Rhs = EdgeRhs | EdgeValueRhs
+
+    defrecord EdgeRhs, edge : Term
+    defrecord EdgeValueRhs, edge : Term, key : Term
+
+    getter original : Term
+    getter lhs : Term
+    getter rhs : Rhs
+    getter template : EdgeTemplate
+    getter template_dict : Term::Dict
+    getter backsys : Slice({M1::Op::Any, Term::Dict})
+
+    def initialize(@original, @lhs, @rhs, @template, @template_dict, @backsys)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigParity
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+      template.each { |member| yield member.edge }
+      yield lhs
+      yield rhs.edge
+    end
+  end
+
   # Representation of the `rack.alias` node.
   abstract class Alias
     include IGnd
@@ -1330,11 +1366,22 @@ module ::Ww::Rack
     end
 
     def self.signature : NodeSignature
-      NodeSignature::SigAliasSome | NodeSignature::SigAliasInhibited
+      Direct.signature | Some.signature | Inhibited.signature
     end
 
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
+    end
+
+    class Direct < Alias
+      def self.signature : NodeSignature
+        NodeSignature::SigAliasDirect
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield src
+        yield tgt
+      end
     end
 
     class Some < Alias
@@ -3603,6 +3650,15 @@ module ::Ww::Rack
     end
 
     abstract def recognize!(original : Term) : Node
+
+    def sweep : Nil
+      # TODO: Sweep in a smarter way E.g. if vertexcnt goes over 512 we do a sweep,
+      # and size reduces, we earn some "credits" and while we have "credits" we can
+      # wait until sweeping again. Or something like that. This thing also reminds
+      # me of a homeostat, which we wouldn't want to thrash around the threshold.
+      return if @cache.vertexcnt < 512
+      @cache.sweep
+    end
   end
 
   struct DefaultRecognizer < Recognizer
@@ -4262,6 +4318,44 @@ module ::Ww::Rack
         range = 2u32...original.uitemsize
         successor = Group.new(original.as_d, NodeFanout.new(children, range))
         Guard::Occupied.new(original, edge, pattern, successor)
+      end
+
+      matchpi %{[parity (@lhs_ rhsQ_) _*]} do
+        rhs = Term.case(rhsQ) do
+          matchpi %{@edge_} do
+            Parity::EdgeRhs.new(edge)
+          end
+
+          matchpi %{(@edge_ key_)} do
+            Parity::EdgeValueRhs.new(edge, key)
+          end
+
+          otherwise { }
+        end
+
+        continue if rhs.nil?
+
+        backsysQ = original.items.move(2)
+        keys = keyset(rules: backsysQ)
+
+        templateQ = Term::Dict.build do |commit|
+          keys.each do |key|
+            commit.with(key, {:edge, key})
+          end
+        end
+        template = EdgeTemplate.recognize(templateQ)
+
+        backsys = backsysQ.to_compact_readonly_slice do |item|
+          Term.matchpiT?(item, %{[backmap pattern_ backspec_dict]}) do
+            {M1.operator(pattern), backspec}
+          end
+        end
+
+        Parity.new(original, lhs, rhs, template, templateQ, backsys)
+      end
+
+      matchpi %{[alias @src_ @tgt_]} do
+        Alias::Direct.new(original, src, tgt)
       end
 
       matchpi %{[alias (some @src_) @tgt_]} do
@@ -5009,12 +5103,20 @@ module ::Ww::Rack
         )
       end
 
+      def write(mutation : ParityPendingMutation) : Txn
+        MutationTable.assoc(@addr, mutation)
+      end
+
       def write(rep : Term::Rep) : Txn
         write(PreparedCellMutation.new(rep, @original))
       end
     end
 
     module WritablePart
+      def write(mutation : ParityPendingMutation) : Txn
+        @upstream.write(mutation)
+      end
+
       def write(mutation : CellMutation | PartMutation) : Txn
         # NOTE: We're interested in the value *before* decorate().
         value0 = value?
@@ -5029,6 +5131,38 @@ module ::Ww::Rack
       end
 
       def write(rep : Term::Rep) : Txn
+        write(CellMutation.new(rep))
+      end
+    end
+
+    module WritableOutletEntry
+      abstract def value? : Term?
+
+      def write(mutation : ParityPendingMutation) : Txn
+        MutationTable.assoc(@addr, mutation)
+      end
+
+      def write(mutation : PartMutation | CellMutation) : Txn
+        if @outlet.readonly
+          return TxnCancel.new
+        end
+
+        value0 = value?
+        unless mutation.rep.empty?
+          value1 = Term.collapse(mutation.rep)
+        end
+        # value1 : Term?
+
+        schedule = NodeAddrRouter::Builder(Term?).new
+        schedule[@outlet.addr] = Term.morph(@outlet.original, {2, value1})
+
+        Rack.txn(
+          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
+          MutationTable.assoc(@addr, NodeMutation.new(Rack.apply(@form, schedule.router))),
+        )
+      end
+
+      def write(rep : Term::Rep)
         write(CellMutation.new(rep))
       end
     end
@@ -5058,34 +5192,6 @@ module ::Ww::Rack
 
       def value? : Term?
         @value
-      end
-    end
-
-    module WritableOutletEntry
-      abstract def value? : Term?
-
-      def write(mutation : PartMutation | CellMutation) : Txn
-        if @outlet.readonly
-          return TxnCancel.new
-        end
-
-        value0 = value?
-        unless mutation.rep.empty?
-          value1 = Term.collapse(mutation.rep)
-        end
-        # value1 : Term?
-
-        schedule = NodeAddrRouter::Builder(Term?).new
-        schedule[@outlet.addr] = Term.morph(@outlet.original, {2, value1})
-
-        Rack.txn(
-          Rack.txn(@changes) { |node| Changes.log(node, before: value0, after: value1) },
-          MutationTable.assoc(@addr, NodeMutation.new(Rack.apply(@form, schedule.router))),
-        )
-      end
-
-      def write(rep : Term::Rep)
-        write(CellMutation.new(rep))
       end
     end
 
@@ -5181,6 +5287,10 @@ module ::Ww::Rack
 
       def write(rep : Term::Rep) : Txn
         write(CellMutation.new(rep))
+      end
+
+      def write(mutation : ParityPendingMutation) : Txn
+        MutationTable.assoc(@addr, mutation)
       end
 
       def write(mutation : PartMutation | CellMutation) : Txn
@@ -5429,8 +5539,6 @@ module ::Ww::Rack
       end
 
       each(Alias, connected_to: abs_edge) do |candidate|
-        next unless seen.add?(candidate.addr)
-
         # Aliases, too, have two (or more) edges:
         #
         #   (alias @src @tgt)
@@ -5439,14 +5547,18 @@ module ::Ww::Rack
         # We must verify we hit @tgt.
         abs_tgt = resolve(candidate.addr, candidate.node.tgt)
         next unless abs_edge == abs_tgt
+        next unless seen.add?(candidate.addr)
 
         case node = candidate.node
+        when Alias::Direct
+          next unless upstream = places(candidate.addr, node.src, seen).single?
+          places << upstream
         when Alias::Some
-          next unless upstream = occupied_place?(candidate.addr, node.src)
+          next unless upstream = places(candidate.addr, node.src, seen).single?.as?(Place::Occupied)
           places << upstream
         when Alias::Inhibited
           next if node.inhibitors.any? { |inhibitor| !!occupied_place?(candidate.addr, inhibitor) }
-          next unless upstream = place?(candidate.addr, node.src)
+          next unless upstream = places(candidate.addr, node.src, seen).single?
           places << upstream
         end
       end
@@ -6843,6 +6955,43 @@ module ::Ww::Rack
       # (clock _ ⏏)
       txns << txn(clock, {2, readout})
     end
+
+    hg.each(Parity) do |parity|
+      # The parity node doesn't activate until the left-hand side is occupied.
+      # Only with an occupied left-hand side will it begin enforcing parity.
+      next unless lplace = hg.occupied_place?(parity.addr, parity.node.lhs)
+      lvalue = lplace.value
+
+      rvalue = pass do
+        case rhs = parity.node.rhs
+        in Parity::EdgeRhs
+          next unless rplace = hg.occupied_place?(parity.addr, rhs.edge)
+
+          rplace.value
+        in Parity::EdgeValueRhs
+          next unless rplace = hg.occupied_place?(parity.addr, rhs.edge)
+          next unless rdict = rplace.value.as_d?
+
+          rdict[rhs.key]?
+        end
+      end
+
+      next if lvalue == rvalue
+
+      # Submit this as a separate transaction. This simply marks lplace as
+      # parity-pending, which in turn declines all transactions that
+      # concern it.
+      txns << lplace.write(ParityPendingMutation.new)
+
+      next unless situated = EdgeTemplate.situate?(hg, parity.addr, parity.node.template)
+
+      query = EdgeTemplate.render(parity.node.template_dict, situated)
+      next unless reply = M1.backmap?(parity.node.backsys, Term.of(query))
+      next unless reply = reply.as_d?
+      next if query == reply # unchanged
+
+      txns << EdgeTemplate.writeback(hg, situated, reply)
+    end
   end
 
   def step(recognizer : Recognizer, world : Term, & : Hypergraph, Array(Txn) ->) : {Slice(Frame | Subframe), Term}
@@ -7405,7 +7554,7 @@ module ::Ww::Rack
   # *pred* is the last frame seen by the user. Usually this would be the last
   # frame produced by this method. Otherwise it would be the very first circuit,
   # which the caller itself should show to the user as the first frame.
-  def fuse(recognize_cache : RecognizeCache, pred : Term, objects : Indexable(T), & : T -> Term?) : Slice(Term) forall T
+  def fuse(recognizer : Recognizer, pred : Term, objects : Indexable(T), & : T -> Term?) : Slice(Term) forall T
     frames = Pf::Kit.stack_array(Term)
 
     objects.each do |object|
@@ -7428,8 +7577,8 @@ module ::Ww::Rack
     index = 0
     frame = frames[index]
 
-    behind = fuse_map(recognize_cache, pred)
-    current = fuse_map(recognize_cache, frame)
+    behind = fuse_map(recognizer, pred)
+    current = fuse_map(recognizer, frame)
 
     loop do
       unless succ = frames[index + 1]?
@@ -7437,7 +7586,7 @@ module ::Ww::Rack
         break
       end
 
-      ahead = fuse_map(recognize_cache, succ)
+      ahead = fuse_map(recognizer, succ)
       behind_vs_current = fuse_changeset(behind, current)
       behind_vs_ahead = fuse_changeset(behind, ahead)
 
@@ -7486,9 +7635,9 @@ module ::Ww::Rack
     changes
   end
 
-  private def fuse_map(recognize_cache : RecognizeCache, world : Term)
+  private def fuse_map(recognizer : Recognizer, world : Term)
     nodes = {} of NodeAddr => Term
-    circuit = recognize(recognize_cache, world)
+    circuit = recognizer.recognize_world(world)
     fuse_map(nodes, NodeAddr.empty, circuit)
     nodes
   end
@@ -7526,7 +7675,7 @@ module ::Ww::Rack
     def initialize(@signal : BlockingSignal, @display_mode : DisplayMode, @measure : Bool = false)
       @ctx = Context.new(@signal)
       @pool = RulePool.new
-      @cache = RecognizeCache.new
+      @recognizer = DefaultRecognizer.new
       @pending = Deque(Effect).new
       @displayed = Term.of
       @t = [] of Time::Span
@@ -7604,7 +7753,7 @@ module ::Ww::Rack
         return world, effect
       end
 
-      @pool, frameseq = measure { Rack.step(@ctx, @cache, @pool, library, world, Rack.recognize) }
+      @pool, frameseq = measure { Rack.step(@ctx, @recognizer, @pool, library, world) }
 
       # When all frames are the same, this means the symbolic world didn't make
       # any progress on its own. Note that we check all frames to avoid ABA. Although
@@ -7612,11 +7761,11 @@ module ::Ww::Rack
       unless frameseq.all? { |frame| frame.world == world }
         case @display_mode
         in .frames?
-          fusedseq = Rack.fuse(@cache, @displayed, frameseq) do |frame|
+          fusedseq = Rack.fuse(@recognizer, @displayed, frameseq) do |frame|
             frame.is_a?(Frame) ? frame.world : nil
           end
         in .subframes?
-          fusedseq = Rack.fuse(@cache, @displayed, frameseq, &.world)
+          fusedseq = Rack.fuse(@recognizer, @displayed, frameseq, &.world)
         end
 
         fusedseq.each do |frame|
@@ -7626,9 +7775,7 @@ module ::Ww::Rack
         end
       end
 
-      if @cache.vertexcnt >= 512 # ?!
-        @cache.sweep
-      end
+      @recognizer.sweep
 
       if effect = @pending.shift?
         return world, effect
@@ -7824,7 +7971,7 @@ module ::Ww::Rack
     def_equals_and_hash @keys, values
   end
 
-  alias Mutation = NodeMutation | CellMutation | PreparedCellMutation | PartMutation
+  alias Mutation = NodeMutation | CellMutation | PreparedCellMutation | PartMutation | ParityPendingMutation
 
   # Asks a node to replace itself completely with *successor*.
   defrecord NodeMutation, successor : Term
@@ -7840,6 +7987,12 @@ module ::Ww::Rack
   # nodes leading to *rep*.
   # defrecord PartMutation, path : Slice(NodeAddr), rep : Term::Rep
   defrecord PartMutation, rep : Term::Rep
+
+  defrecord ParityPendingMutation
+
+  # A special token that "poisons" transactions and leads to their unconditional
+  # rejection at the appropriate top-level point.
+  defrecord TxnCancel
 
   alias Txn = MutationTable | TxnCancel
 
@@ -7875,10 +8028,6 @@ module ::Ww::Rack
       MutationTable.new(table)
     end
   end
-
-  # A special token that "poisons" transactions and leads to their unconditional
-  # rejection at the appropriate top-level point.
-  defrecord TxnCancel
 
   # Constructs a `NodeMutation` transaction.
   def replace(ref : NodeRef, node : Term) : Txn
@@ -8210,7 +8359,7 @@ module ::Ww::Rack
 
     commits.each do |commit|
       case mutation = commit.mutation
-      in NodeMutation, PartMutation
+      in NodeMutation, PartMutation, ParityPendingMutation
         declined = declined.add(commit.txn_id)
       in CellMutation, PreparedCellMutation
         value = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
@@ -8233,7 +8382,7 @@ module ::Ww::Rack
 
     commits.each do |commit|
       case mutation = commit.mutation
-      in NodeMutation, PartMutation
+      in NodeMutation, PartMutation, ParityPendingMutation
       in CellMutation, PreparedCellMutation
         value = mutation.rep.empty? ? nil : Term.collapse(mutation.rep)
         merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], Term.morph(node.original, {2, value}))
@@ -8255,7 +8404,7 @@ module ::Ww::Rack
 
     commits.each do |commit|
       case mutation = commit.mutation
-      in CellMutation, PreparedCellMutation, PartMutation
+      in CellMutation, PreparedCellMutation, PartMutation, ParityPendingMutation
         declined = declined.add(commit.txn_id)
       in NodeMutation
         merge_commits << MergeCommit.new(Pf::USet32[commit.txn_id], mutation.successor)
@@ -8266,6 +8415,18 @@ module ::Ww::Rack
   end
 
   def coalesce(node : Node, commits : Array(Commit)) : {Array(MergeCommit), Pf::USet32}
+    # If this node contains the ParityPendingMutation -- a "token" mutation
+    # that anyone can propose to reject all transactions concerning the node --
+    # we decline everything.
+    if commits.any?(&.mutation.is_a?(ParityPendingMutation))
+      declined = Pf::USet32.transaction do |txn_ids|
+        commits.each do |commit|
+          txn_ids << commit.txn_id
+        end
+      end
+      return [] of MergeCommit, declined
+    end
+
     case node
     when Cell::Empty, Outlet::Empty, Field::Empty
       coalesce_empty_cell_like(node, commits)

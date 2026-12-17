@@ -1,8 +1,11 @@
-;; Notes:
-;; - @present should be printed instead of @draft
-;; - @present should be visualized instead of @draft
-;; - @present should be interactive instead of @draft
+;; - do not insert duplicate frames to history
+;; - when navigating history and interacting with @circuit, if user input fall onto
+;;   out-of-sync frame, we risk losing user input before stuff is in sync. we need
+;;   to queue user input in the main rewriter
 
+;; TODO: opening/closing things doesn't work in an intuitive way in pretty printer.
+;;       while editing, we should assume open form, and we should not allow to close
+;;       it -- right now, we fall back to text repr
 ;; TODO: implement C-r in editor to replace in place
 ;; TODO: Do not omit (ellipsis) Microfold `style: _` strings.
 ;; TODO: parents without children shouldn't be printed as block/node
@@ -622,36 +625,34 @@
          (box style: "fr-1 clip"
            (PresentReadingContent ^reading))))
 
-;;| This module can produce the next @circuit from a (program _) @mutation.
-;;| When that is possible, it consumes the mutation and announces a new @wsp.
-(module {:@circuit-info, :@wsp, :@circuit, :@mutation}
+;;| This module manipulates @circuit based on (program _) `@mutation`s.
+(module {:@circuit, :@mutation}
   (cell @in)
   (cell @program)
   (cell @out)
   (automaton (@in @program -> (manipulate µ) -> @out))
 
   (backsys
-    {¦ circuit-info -wsp_ mutation: (program prog_) circuit_ -in_ -program_}
-      <> {wsp: pending, in: ^circuit, program: ^prog}
+    {¦ circuit_ mutation: (program P_) -in_ -out -program_}
+      <> {in: ^circuit, program: ^P}
 
-    {¦ circuit-info wsp_: pending circuit_ mutation_ out_}
-      <> {wsp: {circuit: ^out}, circuit: ^out, (mutation): (), (out): ()}))
+    {¦ circuit_ mutation_ out_}
+      <> {circuit: ^out, (mutation): (), (out): ()}))
 
-;;| This module can produce the next @circuit from a (motion _) @mutation,
-;;| using the editor rewriter. When that is possible, it announces a new @wsp.
-(module {:@circuit-info, :@wsp, :@circuit, :@mutation}
+;;| This module manipulates @circuit based on `(motion _)` `@mutation`s,
+(module {:@display, :@circuit, :@mutation}
   (cell @in)
   (cell @out)
 
   (backsys
     ;; The editor rewriter requires quite a bit of information, which we
     ;; collect here.
-    {¦ -wsp_ mutation: (motion motion_) circuit_ circuit-info: {¦ token_ editing_} -in_}
-      <> {wsp: pending, in: {^:circuit, ^:motion, ^:token, ^:editing}}
+    {¦ circuit_ mutation: (motion motion_) display: {¦ token_ editing_} -in_ -out}
+      <> {in: {^:circuit, ^:motion, ^:token, ^:editing}}
 
     ;; When the resulting circuit is ready, write it back and announce a new @wsp.
-    {¦ wsp_: pending mutation_ circuit_ out_}
-      <> {wsp: {circuit: ^out}, circuit: ^out, (mutation): (), (out): ()})
+    {¦ circuit_ mutation_ out_}
+      <> {circuit: ^out, (mutation): (), (out): ()})
 
   (rewriter (chainR - {@:in, @:out})
     (step (rulesetR exh: true)
@@ -1390,7 +1391,8 @@
              (group detail: row
                (atom form: inline detail: (expander (section ^addr) icon: "expand_more" center: true))
                (atom ^title detail: section))
-             ^*children)
+             (group detail: section
+               ^*children))
 
       ;; Slot widget (closed).
       (gnd (slot call_ _) ⍊ addr_ -editing)
@@ -1874,6 +1876,9 @@
                         floating content overlay px-2 rounded-t-sm"
              ^header)
 
+      (group children_* ⍊ detail: section)
+        => (group ^*children style: "flow-col pl-2 border-l-xs border-theme-overlay")
+
       ;; Format path report absent.
       (atom ⍊ detail: (PathReport path_ [absent detail_string]))
         => (visual (AbsentReportView ^path ^detail))
@@ -1912,7 +1917,7 @@
 
       ;; Format expander.
       (atom ⍊ detail: (expander (head_ addr_) ⍊ icon_string center⋮ false))
-        => (module {:@program}
+        => (module {:@mutations}
              (cell @addr ^addr)
 
              (node @icon
@@ -1932,16 +1937,18 @@
                  {¦ -mouse icon: {¦ hover_}}
                    <> {(hover): ()}
 
-                 ;; When they click, send a program to toggle the corresponding node open.
-                 {¦ mouse: {¦ left_} icon: {¦ hover} addr_ -program_}
+                 ;; When they click, send a mutation to toggle the corresponding node open.
+                 {¦ mouse: {¦ left_} icon: {¦ hover} addr_ -mutations_}
                    <> {(left): (),
-                       program:
-                         (^addr
-                          (^head _* ⍊ -open_) <> {open: true}
-                          (^head _* ⍊ open_) <> {(open): ()})})))
+                       mutations:
+                         (program
+                           (^addr
+                            (^head _* ⍊ -open_) <> {open: true}
+                            (^head _* ⍊ open_) <> {(open): ()}))})))
 
       ;; Format widget.
-      [widget microfold_] => (visual ^microfold)
+      [widget scenery_]
+        => (box ^scenery style: "content leaf")
 
       ;; Format rows.
       (row members_*) => (group ^*members style: "flow-row")
@@ -2116,8 +2123,8 @@
   ;; Execute actions or evolve (we make them mutually exclusive to avoid conflicts).
   (step (rulesysR depth-limit: 2)
     ;; Begin with the seed.
-    {¦ seed: {¦ document_ -sync_} -draft_ ⋮circuit-info}
-      <> {draft: ^document, (circuit-info): (), sync: true}
+    {¦ seed: {¦ document_ -sync_} -draft_}
+      <> {draft: ^document, sync: true}
 
     ;; Send input keys wholesale to the @motion cell, which is the "intake" for keys
     ;; going toward the editor.
@@ -2182,9 +2189,10 @@
   (module {:@seed, :@seed-src, :@seed-dst}
     (cell @seed
       {document:
-        ((cell @x 0)
-         (cell @y)
-         (feed @x @y @x))})
+        ((widget
+           (box (node @x (mousearea)) style: "max-w-64px max-h-64px bg-red-500"))
+         (reading @x)
+          ;(widget ($Button (@action inc) "increment")))})
 
     (node @seed-src)
     (cell @seed-dst)
@@ -2240,17 +2248,17 @@
 
 (cell @window-focus)
 
+(cell (arena @wsp))
+(queue (@mutation @mutations) ())
+(cell @display)
 (probe
-  (cell (arena @wsp))
-  (queue (@mutation @mutations) ())
-  (cell @circuit-info)
-  (cell @draft))
+(cell @draft))
 
 ;;| Once we're satisfied with the content of @wsp, disband it into
-;;| dedicated cells and save some info to @circuit-info.
+;;| dedicated cells and save some info to @display.
 (backsys
-  {¦ ⋮circuit-info wsp_: {¦ printout: {¦ circuit_ token_ editing⋮ false} pretty: prettyO_ windows: windowsO_} ⋮pretty ⋮windows}
-    <> {circuit-info: {^:circuit, ^:token, ^:editing}, (wsp): (), pretty: ^prettyO, windows: ^windowsO})
+  {¦ ⋮display wsp_: {¦ circuit_ printout: {¦ token_ editing⋮ false} pretty: prettyO_ windows: windowsO_} ⋮pretty ⋮windows}
+    <> {display: {^:circuit, ^:token, ^:editing}, (wsp): (), pretty: ^prettyO, windows: ^windowsO})
 
 ;;| Notice how we give way to mutations by inhibiting the automaton...step node
 ;;| if one is present.
@@ -2261,14 +2269,13 @@
 ;;| These three lines are *very* important.
 ;;|
 ;;| Basically, the `parity` node works in concert with @circuit. It refuses any
-;;| changes at @circuit until the value of *circuit* at @circuit-info matches.
+;;| changes at @circuit until the value of *circuit* at @display matches
+;;| that at @circuit.
 ;;|
 ;;| To "enforce" parity, it runs the backsystem, which schedules a workspace-filling
-;;| round that is expected to bring both sides into sync. We skip enforcement if there's
-;;| a mutation: the module responsible for the mutation modules shold try to
-;;| schedule `wsp` instead.
-(parity (@circuit (@circuit-info circuit))
-  {¦ -wsp_ circuit_ -mutation}
+;;| round that is expected to bring both sides into sync.
+(parity (@circuit (@display circuit))
+  {¦ -wsp_ circuit_}
     <> {wsp: {^:circuit}})
 
 (window title: "MuSoma"
@@ -2288,7 +2295,7 @@
 
   (group style: "flow-col"
     ;;| Panes
-    (module {:@mode, :@program, :@layout, :@windows, :@window-selected, :@pretty} style: "fr-1 flow-row"
+    (module {:@mode, :@mutations, :@layout, :@windows, :@window-selected, :@pretty} style: "fr-1 flow-row"
       ;;| Left pane (the window pane).
       (guard (@layout {¦ pane-l}) style: "-layout.pane-r:fr-1" @:layout
         (limit max-w: @divider-l
@@ -2324,7 +2331,7 @@
 
       ;;| Right pane (the circuit pane).
       (guard (@layout {¦ pane-r}) style: "fr-1"
-        (module {:@pretty, :@mode, :@program}
+        (module {:@pretty, :@mode, :@mutations}
           (node @camera
             (box style: "membrane content clip clip-aim-off mode/insert:clip-aim \
                          mode/insert:cue-focused dragging:cursor-drag bg-transparent"
@@ -2332,9 +2339,6 @@
                  µ-page-x: (0 px)
                  µ-page-y: (0 px)
                  µ-scale: 1
-              ;(group style: "floating flow-col content dl-40"
-                (p ^(ml/display @pretty))
-                ;(p ^(ml/display @program)))
               (box style: "font-notation text-sm/5"
                 (node @pretty))))
 

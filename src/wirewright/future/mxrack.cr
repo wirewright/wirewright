@@ -375,13 +375,13 @@ module Ww::MxRack
       Rack::NodeSignature::SigWindowGroup
     end
 
-    # Calls *fn* with each *window*-owned node of type `T` and its address (i.e.,
+    # Calls *fn* with each *container*-owned node of type `T` and its address (i.e.,
     # doesn't descend into subwindows).
-    def self.each_subordinate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, window : WindowGroup, cls : T.class, &fn : T, Rack::NodeAddr ->) : Nil forall T
-      summary = Rack.summarize(window)
+    def self.each_subordinate(hg : Rack::Hypergraph, addr : Rack::NodeAddr, container : Rack::IParent, cls : T.class, &fn : T, Rack::NodeAddr ->) : Nil forall T
+      summary = Rack.summarize(container)
       return unless summary.includes?(T)
 
-      window.fanout.each_node_with_key do |child, key|
+      container.fanout.each_node_with_key do |child, key|
         each_subordinate_rec(hg, addr.append(key), child, fn)
       end
     end
@@ -896,11 +896,11 @@ module Ww::MxRack
     getter focus : Term
     getter charge : Term
     getter src : Term
-    getter frame : Term
+    getter retiring : Term
     getter dst : Term
     getter? last_wrote : Term?
 
-    def initialize(@original, @key, @inhibitors, @focus, @charge, @src, @frame, @dst, @last_wrote)
+    def initialize(@original, @key, @inhibitors, @focus, @charge, @src, @retiring, @dst, @last_wrote)
     end
 
     def self.signature : Rack::NodeSignature
@@ -918,7 +918,7 @@ module Ww::MxRack
       yield focus
       yield charge
       yield src
-      yield frame
+      yield retiring
       yield dst
     end
   end
@@ -1007,12 +1007,6 @@ module Ww::MxRack
   struct Recognizer < Rack::Recognizer
     def recognize!(original : Term) : Rack::Node
       MxRack.recognize!(self, original)
-    end
-
-    def sweep : Nil
-      if @cache.vertexcnt >= 512
-        @cache.sweep
-      end
     end
   end
 
@@ -1217,9 +1211,9 @@ module Ww::MxRack
         AutomatonManipulate.new(original, key, src, program, dst)
       end
 
-      matchpi %{[automaton ((not (%group inhibitors_ (%past @_ min: 0))) (@focus_ @charge_) @src_ -> (step key_) -> @frame_ @dst_) _?]} do
+      matchpi %{[automaton ((not (%group inhibitors_ (%past @_ min: 0))) (@focus_ @charge_) @src_ -> (step key_) -> @retiring_ @dst_) _?]} do
         last_wrote = original[2]?
-        AutomatonStep.new(original, key, inhibitors.items.to_readonly_slice(&.itself), focus, charge, src, frame, dst, last_wrote)
+        AutomatonStep.new(original, key, inhibitors.items.to_readonly_slice(&.itself), focus, charge, src, retiring, dst, last_wrote)
       end
 
       matchpi %{[head_ _*]} do
@@ -2330,27 +2324,27 @@ module Ww::MxRack
   # :nodoc:
   defrecord HandleContext,
     hg : Rack::Hypergraph,
-    node : WindowGroup,
+    container : Rack::IParent,
     addr : Rack::NodeAddr,
     submit : Rack::NodeAddr, Term ->
 
   def handle(ctx : HandleContext, spec : WindowSpec, message : WindowHoverChanged) : Nil
     if spec.flags.wants_hover?
-      ctx.submit.call(ctx.addr, Term.morph(ctx.node.original, {:hover, message.hover}))
+      ctx.submit.call(ctx.addr, Term.morph(ctx.container.original, {:hover, message.hover}))
     end
 
     if message.hover == false # Mouse moved out of window, not dragging
       # Unset `l: _` and `t: _` on `position: always` and `position: drag` mice. We don't do
       # this for `position: never` mice because we don't control their `l: _`, `t: _`.
-      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mouse::PositionAlways) do |mouse, addr|
         ctx.submit.call(addr, Term.morph(mouse.original, {:l, nil}, {:t, nil}))
       end
-      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionDrag) do |mouse, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mouse::PositionDrag) do |mouse, addr|
         ctx.submit.call(addr, Term.morph(mouse.original, {:l, nil}, {:t, nil}))
       end
 
       # Clear `mousearea` nodes when window loses all mice.
-      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::WithMice) do |mousearea, addr|
+      WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mousearea::WithMice) do |mousearea, addr|
         ctx.submit.call(addr, Term.of(mousearea.original.replace(1u32...mousearea.original.uitemsize, Term.rep)))
       end
     end
@@ -2358,13 +2352,13 @@ module Ww::MxRack
 
   def handle(ctx : HandleContext, spec : WindowSpec, message : WindowFocusChanged) : Nil
     if spec.flags.wants_focus?
-      ctx.submit.call(ctx.addr, Term.morph(ctx.node.original, {:focus, message.focus}))
+      ctx.submit.call(ctx.addr, Term.morph(ctx.container.original, {:focus, message.focus}))
     end
   end
 
   def handle(ctx : HandleContext, spec : WindowSpec, message : WindowFormChanged) : Nil
     if spec.flags.wants_form?
-      ctx.submit.call(ctx.addr, Term.morph(ctx.node.original, {:form, MxRack.transcribe(message.form)}))
+      ctx.submit.call(ctx.addr, Term.morph(ctx.container.original, {:form, MxRack.transcribe(message.form)}))
     end
   end
 
@@ -2372,7 +2366,7 @@ module Ww::MxRack
     return unless spec.flags.wants_size?
 
     ctx.submit.call(ctx.addr,
-      Term.morph(ctx.node.original,
+      Term.morph(ctx.container.original,
         {:width, message.width},
         {:height, message.height},
       ),
@@ -2380,7 +2374,7 @@ module Ww::MxRack
   end
 
   def handle(ctx : HandleContext, message : MouseMoved) : Nil
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionAlways) do |mouse, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mouse::PositionAlways) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
       ctx.submit.call(addr,
@@ -2391,7 +2385,7 @@ module Ww::MxRack
       )
     end
 
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionAlwaysWithMice) do |mousearea, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mousearea::PositionAlwaysWithMice) do |mousearea, addr|
       next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
 
       ctx.submit.call(addr,
@@ -2404,7 +2398,7 @@ module Ww::MxRack
   end
 
   def handle(ctx : HandleContext, message : MouseDragged) : Nil
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse::PositionDrag) do |mouse, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mouse::PositionDrag) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
       ctx.submit.call(addr,
@@ -2415,7 +2409,7 @@ module Ww::MxRack
       )
     end
 
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::PositionDragWithMice) do |mousearea, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mousearea::PositionDragWithMice) do |mousearea, addr|
       next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
       # Let Automaton#reflect() machinery define dl: _ and dt: _ first. Only then should we
       # stream l: _ and t: _.
@@ -2432,13 +2426,13 @@ module Ww::MxRack
   end
 
   def handle(ctx : HandleContext, message : MouseButtonPressed) : Nil
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mouse) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
       ctx.submit.call(addr, Term.morph(mouse.original, {message.button, message.clicks}))
     end
 
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::WithMice) do |mousearea, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mousearea::WithMice) do |mousearea, addr|
       next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
 
       ctx.submit.call(addr, Term.morph(mousearea.original, {mouse.index, message.button, message.clicks}))
@@ -2446,7 +2440,7 @@ module Ww::MxRack
   end
 
   def handle(ctx : HandleContext, message : MouseButtonReleased) : Nil
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mouse) do |mouse, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mouse) do |mouse, addr|
       next unless mouse.accepts?(message.mouse_id)
 
       repr = mouse.original.without(message.button)
@@ -2462,7 +2456,7 @@ module Ww::MxRack
       ctx.submit.call(addr, Term.of(repr))
     end
 
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Mousearea::WithMice) do |mousearea, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Mousearea::WithMice) do |mousearea, addr|
       next unless mouse = mousearea.mice.find { |mouse| mouse.id == message.mouse_id }
       next unless repr = mousearea.original[mouse.index]?.as_d?
 
@@ -2486,7 +2480,7 @@ module Ww::MxRack
     in RunePressed then repr = message.rune
     end
 
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Input::KeyReceiver) do |input, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Input::KeyReceiver) do |input, addr|
       next if message.is_a?(KeyPressed) && input.runic?
       next if message.is_a?(RunePressed) && !input.runic?
 
@@ -2522,7 +2516,7 @@ module Ww::MxRack
     in RuneReleased then repr = message.rune
     end
 
-    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.node, Input::KeyReceiver) do |input, addr|
+    WindowGroup.each_subordinate(ctx.hg, ctx.addr, ctx.container, Input::KeyReceiver) do |input, addr|
       next if message.is_a?(KeyReleased) && input.runic?
       next if message.is_a?(RuneReleased) && !input.runic?
 
@@ -2613,7 +2607,7 @@ module Ww::MxRack
   # or for the last one. Calls *submit* for each modified node.
   #
   # This is normally called when you press the Tab key.
-  def focus_prev(hg : Rack::Hypergraph, addr waddr : Rack::NodeAddr, node wnode : WindowGroup, &submit : Rack::NodeAddr, Term ->) : Nil
+  def focus_prev(hg : Rack::Hypergraph, addr waddr : Rack::NodeAddr, node wnode : Rack::IParent, &submit : Rack::NodeAddr, Term ->) : Nil
     inputs = Pf::Kit.stack_array({Input::Focusable, Rack::NodeAddr})
     WindowGroup.each_subordinate(hg, waddr, wnode, Input::Focusable) do |input, addr|
       inputs << {input, addr}
@@ -2659,7 +2653,7 @@ module Ww::MxRack
   # or for the first one. Calls *submit* for each modified node.
   #
   # This is normally called when you press the Tab key.
-  def focus_next(hg : Rack::Hypergraph, addr waddr : Rack::NodeAddr, node wnode : WindowGroup, &submit : Rack::NodeAddr, Term ->) : Nil
+  def focus_next(hg : Rack::Hypergraph, addr waddr : Rack::NodeAddr, node wnode : Rack::IParent, &submit : Rack::NodeAddr, Term ->) : Nil
     inputs = Pf::Kit.stack_array({Input::Focusable, Rack::NodeAddr})
     WindowGroup.each_subordinate(hg, waddr, wnode, Input::Focusable) do |input, addr|
       inputs << {input, addr}
@@ -2705,7 +2699,7 @@ module Ww::MxRack
   # for each modified node.
   #
   # This is normally called when you press the Escape key.
-  def focus_escape(hg : Rack::Hypergraph, addr waddr : Rack::NodeAddr, node wnode : WindowGroup, &submit : Rack::NodeAddr, Term ->) : Nil
+  def focus_escape(hg : Rack::Hypergraph, addr waddr : Rack::NodeAddr, node wnode : Rack::IParent, &submit : Rack::NodeAddr, Term ->) : Nil
     WindowGroup.each_subordinate(hg, waddr, wnode, Input::Active) do |input, addr|
       proposal = input.original
         .without(:focus)
@@ -2941,6 +2935,7 @@ module Ww::MxRack
     Probe
     Stat
     Live
+    SingleStep
   end
 
   private def boot(signal : BlockingSignal, eventq : EventQueue) : MediaProgramQueue
@@ -3023,6 +3018,8 @@ module Ww::MxRack
       into a running circuit. On the other hand, the best way to live-edit
       circuits is essentially to do what MuSoma does: to have an editor inside it
       and command/"drive" it remotely.
+    --single-step
+      Wait for input from the terminal after every frame.
 
   CIRCUIT ARGS
     Circuit arguments are passed to the circuit. They can be accessed through
@@ -3049,6 +3046,7 @@ module Ww::MxRack
     flags |= ArgFlags::Probe if args_conf.delete("--probe")
     flags |= ArgFlags::Stat if args_conf.delete("--stat")
     flags |= ArgFlags::Live if args_conf.delete("--live")
+    flags |= ArgFlags::SingleStep if args_conf.delete("--single-step")
 
     unless seed_filename = args_conf.shift?
       outp << HELP
@@ -3188,19 +3186,17 @@ module Ww::MxRack
         end
       end
     end
-
-    def sweep : Nil
-      if @cache.vertexcnt >= 512
-        @cache.sweep
-      end
-    end
   end
 
   def editor?(term : Term, token : Term::Num) : Bool
-    Term.case(term) do
-      matchpi %{(I ±candidate)} { candidate == token }
-      otherwise { false }
-    end
+    return false unless dict = term.as_d?
+    return false unless dict.itemsonly? && dict.itemsize == 2
+
+    head, _ = dict
+    return false unless head == SYM_IBEAM
+
+    _, candidate = dict
+    candidate == token
   end
 
   # :nodoc:
@@ -3260,8 +3256,23 @@ module Ww::MxRack
     repr(ctx, id, node.successor)
   end
 
-  def term_path?(circuit : Rack::ICircuit, addr : Rack::NodeAddr) : Bool
-    true # TODO
+  def term_follow?(node : Rack::ICircuit, addr : Rack::NodeAddr) : Rack::Node?
+    addr.each do |step|
+      loop do
+        case node
+        in Rack::IInert, Rack::IGnd, Rack::Mixture
+          return
+        in Rack::Scope, Rack::Guard
+          node = node.successor
+          next
+        in Rack::IParent
+          node = node.fanout[step]? || return
+          break
+        end
+      end
+    end
+
+    node
   end
 
   def repr(ctx : ReprContext, id : NodeId, node : Rack::IParent) : Term
@@ -3270,21 +3281,29 @@ module Ww::MxRack
     # the `widget` as a parent.
     pass do
       next unless node.is_a?(Widget)
-      next unless term_path?(ctx.hg.root, id.addr)
       next if editing?(node.original, ctx.token)
+      next unless widget = term_follow?(ctx.hg.root, id.addr)
+      next unless widget.is_a?(Widget)
 
-      distilled_roots = Visualize.distill(ctx.distill, ctx.components, node).to_readonly_slice do |root|
+      distilled_roots = Visualize.distill(ctx.distill, ctx.components, widget).to_readonly_slice do |root|
         Visualize::AutomatonIdStep.wrap(id.automaton, Visualize::AddrStep.wrap(id.addr, root))
       end
 
       instance_roots = Visualize.instantiate(ctx.hg, distilled_roots)
       situated_roots = Visualize.situate(instance_roots)
       visuals = Visualize.widgets(situated_roots)
+      next if visuals.empty?
+
+      markup = Term::Dict.build do |commit|
+        commit << :group
+        commit.concat(visuals)
+      end
+
+      scenery = Microfold.pooled_render(ctx.distill.microfold, Term.of(markup)).unwrap
 
       repr = Term::Dict.build do |commit|
-        commit << :widget
+        commit << :widget << scenery
         commit.with(:addr, id.addr)
-        commit.concat(visuals)
       end
 
       return Term.of(repr)
@@ -3318,9 +3337,10 @@ module Ww::MxRack
     raise ArgumentError.new
   end
 
-  def repr(auid : AutomatonId, recognizer : Rack::Recognizer, distill : Visualize::DistillContext, token : Term::Num, world : Term) : Term
+  def repr(auid : AutomatonId, recognizer : Rack::Recognizer, repr_recognizer : Rack::Recognizer, distill : Visualize::DistillContext, token : Term::Num, world : Term) : Term
     root = recognizer.recognize_world(world)
-    if root.is_a?(Rack::Inert)
+    repr_root = repr_recognizer.recognize_world(world)
+    if root.is_a?(Rack::Inert) || repr_root.is_a?(Rack::Inert)
       return Term.of(:inert, world)
     end
 
@@ -3339,7 +3359,7 @@ module Ww::MxRack
         commit.with(:editing, true)
       end
 
-      root.fanout.each_with_index do |child, index|
+      repr_root.fanout.each_with_index do |child, index|
         commit << repr(ctx, NodeId.new(auid, Rack::NodeAddr[index.to_u32]), child)
       end
     end

@@ -6863,3 +6863,589 @@
     (delay 998 x)))
   ;; ...
 
+;; probe (it's just a group to us)
+(rack
+  (frame
+    (probe
+      (cell @x 100)
+      (cell @y)
+      (feed @x @y)))
+
+  (frame
+    (probe
+      (cell @x)
+      (cell @y 100)
+      (feed @x @y)))
+
+  end)
+
+;; alias
+(group
+  ;; Direct
+  (rack
+    (frame
+      (cell @initial 100)
+      (feed @initial @y)
+      (alias @x @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @x))
+
+    (frame/tail (cell @x 100))
+    (frame/tail (cell @x 101))
+    (frame/tail (cell @x 102))
+    (frame/tail (cell @x 103)))
+    ;; ...
+
+  ;; Direct chain
+  (rack
+    (frame
+      (alias @x @y)
+      (alias @y @z)
+      (alias @z @a)
+      (backsys @a ±n <> {n: ^(+ n 1)})
+      (cell @x 100))
+
+    (frame/tail (cell @x 101))
+    (frame/tail (cell @x 102))
+    (frame/tail (cell @x 103)))
+
+  ;; Cycle
+  (rack
+    (frame
+      (alias @x @y)
+      (alias @y @z)
+      (alias @z @x)
+      (backsys @z ±n <> {n: ^(+ n 1)})
+      (cell @x 100))
+
+    ;; Cycle is avoided
+    (frame/tail (cell @x 101)))
+    ;; ...
+
+  ;; Cycle is unavoidable.
+  (rack
+    (frame
+      (alias @x @y)
+      (alias @y @x)
+      (backsys @x ±n <> {n: ^(+ n 1)}))
+
+    end)
+
+  ;; Multiple writes (conflict)
+  (rack
+    (frame
+      (alias @x @y)
+      (alias @y @z)
+      (alias @z @a)
+      (backsys @z ±n <> {n: ^(+ n 1)})
+      (backsys @a ±n <> {n: ^(+ n 2)})
+      (cell @x 100))
+
+    end)
+
+  ;; Multiple writes with working policy
+  (rack
+    (frame
+      (alias @x @y)
+      (alias @y @z)
+      (alias @z @a)
+      (backsys @z {¦ n⋮ 0} <> {n: ^(+ n 1)})
+      (backsys @a {¦ m⋮ 0} <> {m: ^(+ m 2)})
+      (cell (arena @x) {}))
+
+    (frame/tail (cell (arena @x) {n: 1, m: 2}))
+    (frame/tail (cell (arena @x) {n: 2, m: 4}))
+    (frame/tail (cell (arena @x) {n: 3, m: 6})))
+    ;; ...
+
+  ;; Some A
+  (rack
+    (frame
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (backsys @foo ±n <> {n: ^(+ n 1)})
+      (cell @x 100)
+      (cell @y))
+
+    (frame/tail (cell @x 101) (cell @y))
+    (frame/tail (cell @x 102) (cell @y)))
+    ;; ...
+
+  ;; Some B
+  (rack
+    (frame
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (backsys @foo ±n <> {n: ^(+ n 1)})
+      (cell @x)
+      (cell @y 200))
+
+    (frame/tail (cell @x) (cell @y 201))
+    (frame/tail (cell @x) (cell @y 202)))
+    ;; ...
+
+  ;; Some confused
+  (rack
+    (frame
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (backsys @foo ±n <> {n: ^(+ n 1)})
+      (cell @x 100)
+      (cell @y 200))
+
+    end)
+
+  ;; Some swap
+  (rack
+    (frame
+      (backsys @guest
+        ⟨(cell @x n_) (cell @y `>n)⟩ <> {(n): (), >n: ^n}
+        ⟨(cell @x `>n) (cell @y n_)⟩ <> {(n): (), >n: ^n})
+
+      (circuit @guest
+        (alias (some @x) @foo)
+        (alias (some @y) @foo)
+        (backsys
+          {¦ foo: ±n} <> {n: ^(+ n 1)})
+        (cell @x 100)
+        (cell @y)))
+
+    (frame pattern: true
+      (_
+       (circuit @guest
+         _*
+         (cell @x)
+         (cell @y 101))))
+
+    (frame pattern: true
+      (_
+       (circuit @guest
+         _*
+         (cell @x 102)
+         (cell @y))))
+
+    (frame pattern: true
+      (_
+       (circuit @guest
+         _*
+         (cell @x)
+         (cell @y 103)))))
+    ;; ...
+
+  ;; Some chain
+  (rack
+    (frame
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (alias (some @z) @qux)
+      (alias (some @foo) @qux)
+      (backsys @qux ±n <> {n: ^(+ n 1)})
+      (cell @x 100)
+      (cell @y))
+      ;; @z is missing
+
+    (frame/tail (cell @x 101) (cell @y))
+    (frame/tail (cell @x 102) (cell @y)))
+
+  (rack
+    (frame
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (alias (some @z) @qux)
+      (alias (some @foo) @qux)
+      (backsys @qux ±n <> {n: ^(+ n 1)})
+      (cell @x)
+      (cell @y 100))
+      ;; @z is missing
+
+    (frame/tail (cell @x) (cell @y 101))
+    (frame/tail (cell @x) (cell @y 102)))
+
+  (rack
+    (frame
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (alias (some @z) @qux)
+      (alias (some @foo) @qux)
+      (backsys @qux ±n <> {n: ^(+ n 1)})
+      (cell @x)
+      (cell @y)
+      (cell @z 100))
+      ;; @z is missing
+
+    (frame/tail (cell @x) (cell @y) (cell @z 101))
+    (frame/tail (cell @x) (cell @y) (cell @z 102)))
+
+  ;; Inhibited empty
+  (rack
+    (frame
+      (alias (not) @x @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a)
+      (cell @x 100))
+
+    (frame/tail (cell @a) (cell @x 101))
+    (frame/tail (cell @a) (cell @x 102)))
+
+  ;; Inhibited basic
+  (rack
+    (frame
+      (alias (not @a) @x @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a)
+      (cell @x 100))
+
+    (frame/tail (cell @a) (cell @x 101))
+    (frame/tail (cell @a) (cell @x 102)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias (not @a) @x @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a hello)
+      (cell @x 100))
+
+    end)
+
+  ;; Inhibited complementary
+  (rack
+    (frame
+      (alias (not @b) @a @y)
+      (alias (not @a) @b @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a 100)
+      (cell @b))
+
+    (frame/tail (cell @a 101) (cell @b))
+    (frame/tail (cell @a 102) (cell @b)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias (not @b) @a @y)
+      (alias (not @a) @b @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a)
+      (cell @b 100))
+
+    (frame/tail (cell @a) (cell @b 101))
+    (frame/tail (cell @a) (cell @b 102)))
+
+  (rack
+    (frame
+      (alias (not @b) @a @y)
+      (alias (not @a) @b @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a 100)
+      (cell @b 200))
+
+    end)
+
+  ;; Inhibited fallback
+  (rack
+    (frame
+      (alias (not @b) @a @y) ;; fallback
+      (alias (some @b) @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a 100)
+      (cell @b))
+
+    (frame/tail (cell @a 101) (cell @b))
+    (frame/tail (cell @a 102) (cell @b)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias (not @b) @a @y) ;; fallback
+      (alias (some @b) @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a)
+      (cell @b 100))
+
+    (frame/tail (cell @a) (cell @b 101))
+    (frame/tail (cell @a) (cell @b 102)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias (not @b) @a @y) ;; fallback
+      (alias (some @b) @y)
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @a 100)
+      (cell @b 200))
+
+    (frame/tail (cell @a 100) (cell @b 201))
+    (frame/tail (cell @a 100) (cell @b 202)))
+    ;; ...
+
+  ;; Inhibited chain
+  (rack
+    (frame
+      (alias (not @i) @x @y)
+      (alias (not @j) @y @z)
+      (backsys @z ±n <> {n: ^(+ n 1)})
+      (cell @i)
+      (cell @j)
+      (cell @x 100))
+
+    (frame/tail (cell @i) (cell @j) (cell @x 101))
+    (frame/tail (cell @i) (cell @j) (cell @x 102)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias (not @i) @x @y)
+      (alias (not @j) @y @z)
+      (backsys @z ±n <> {n: ^(+ n 1)})
+      (cell @i hello)
+      (cell @j)
+      (cell @x 100))
+
+    end)
+
+  (rack
+    (frame
+      (alias (not @i) @x @y)
+      (alias (not @j) @y @z)
+      (backsys @z ±n <> {n: ^(+ n 1)})
+      (cell @i)
+      (cell @j world)
+      (cell @x 100))
+
+    end)
+
+  ;; Mixed chain
+  (rack
+    (frame
+      (alias @u @v)
+      (alias (not @i) @v @w)
+      (alias (some @w) @x)
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (cell @i)
+      (cell @u 100))
+
+    (frame/tail (cell @i) (cell @u 101))
+    (frame/tail (cell @i) (cell @u 102)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias @u @v)
+      (alias (not @i) @v @w)
+      (alias (some @w) @x)
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (cell @i hello)
+      (cell @u 100))
+
+    end)
+
+  (rack
+    (frame
+      (alias @u @v)
+      (alias (not @i) @v @w)
+      (alias (some @w) @x)
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (feed @initial @x)
+      (cell @initial 100)
+      (cell @i)
+      (cell @u))
+
+    ;; can't feed due to (some @w) restriction
+    end)
+
+  (rack
+    (frame
+      (alias @u @v)
+      (alias (not @i) @v @w)
+      (alias @w @x)
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (feed @initial @x)
+      (cell @initial 100)
+      (cell @i)
+      (cell @u))
+
+    (frame/tail (cell @initial) (cell @i) (cell @u 100))
+    (frame/tail (cell @initial) (cell @i) (cell @u 101))
+    (frame/tail (cell @initial) (cell @i) (cell @u 102)))
+    ;; ...
+
+  ;; Part alias
+  (rack
+    (frame
+      (part (@wsp @x) {¦ x_})
+      (part (@wsp @y) {¦ y_})
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (backsys @foo ±n <> {n: ^(+ n 1)})
+      (cell @wsp {x: 100}))
+
+    (frame/tail (cell @wsp {x: 101}))
+    (frame/tail (cell @wsp {x: 102})))
+    ;; ...
+
+  (rack
+    (frame
+      (part (@wsp @x) {¦ x_})
+      (part (@wsp @y) {¦ y_})
+      (alias (some @x) @foo)
+      (alias (some @y) @foo)
+      (backsys @foo ±n <> {n: ^(+ n 1)})
+      (cell @wsp {y: 200}))
+
+    (frame/tail (cell @wsp {y: 201}))
+    (frame/tail (cell @wsp {y: 202})))
+    ;; ...
+
+  ;; Outlet entry alias
+  (rack
+    (frame
+      (alias (some @xf) @foo)
+      (alias (some @yf) @foo)
+      (backsys @foo ±n <> {n: ^(+ n 1)})
+      (form @xf (outlet @x 100))
+      (form @yf (outlet @x)))
+
+    (frame/tail
+      (form @xf (outlet @x 101))
+      (form @yf (outlet @x)))
+
+    (frame/tail
+      (form @xf (outlet @x 102))
+      (form @yf (outlet @x))))
+
+  ;; Form alias
+  (rack
+    (frame
+      (alias @xf @foo)
+      (backsys @foo {¦ ±x} <> {x: ^(+ x 1)})
+      (form @xf (field @x 100)))
+
+    (frame/tail (form @xf (field @x 101)))
+    (frame/tail (form @xf (field @x 102))))
+    ;; ...
+
+  ;; Changes count on upstream.
+  (rack
+    (frame
+      (alias @x @y)
+      (alias @y @z)
+      (backsys @z ±n <> {n: ^(+ n 1)})
+      (cell @x 100)
+      (changes (async @x maxdepth: 0))
+      (changes (async @y maxdepth: 0))
+      (changes (async @z maxdepth: 0)))
+
+    (frame/tail
+      (cell @x 101)
+      (changes (async @x maxdepth: 0) (set 101))
+      (changes (async @y maxdepth: 0))
+      (changes (async @z maxdepth: 0)))
+
+    (frame/tail
+      (cell @x 102)
+      (changes (async @x maxdepth: 0) (set 101) (set 102))
+      (changes (async @y maxdepth: 0))
+      (changes (async @z maxdepth: 0)))))
+    ;; ...
+
+;; parity
+(group
+  (rack
+    (frame
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (parity (@x (@y x)))
+      (cell @x 100)
+      (cell @y {}))
+
+    end)
+
+  (rack
+    (frame
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (parity (@x (@y x)))
+      (cell @x 100)
+      (cell @y {x: 100}))
+
+    (frame/tail (cell @x 101) (cell @y {x: 100}))
+    ;; This halts immediately because nothing maintains x and y x equality;
+    ;; they just happened to match.
+    end)
+
+  (rack
+    (frame
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (parity (@x (@y x))
+        {¦ y: {¦ ±x}} <> {x: ^(+ x 1)})
+      (cell @x 100)
+      (cell @y {x: 98}))
+
+    (frame/tail (cell @x 100) (cell @y {x: 99}))
+    (frame/tail (cell @x 100) (cell @y {x: 100}))
+    (frame/tail (cell @x 101) (cell @y {x: 100}))
+    (frame/tail (cell @x 101) (cell @y {x: 101}))
+    (frame/tail (cell @x 102) (cell @y {x: 101}))
+    (frame/tail (cell @x 102) (cell @y {x: 102})))
+    ;; ...
+
+  (rack
+    (frame
+      (feed @initial @x)
+      (parity (@x (@y x)))
+      (cell @initial 100)
+      (cell @x)
+      (cell @y {}))
+
+    (frame/tail
+      (cell @initial)
+      (cell @x 100)
+      (cell @y {}))
+
+    end)
+
+  ;; Uninitialized right-hand side
+  (rack
+    (frame
+      (feed @initial @x)
+      (parity (@x (@y x)))
+      (cell @initial 100)
+      (cell @x)
+      (cell @y))
+
+    end)
+
+  (rack
+    (frame
+      (parity (@x @y))
+      (backsys @x ±n <> {n: ^(+ n 1)})
+      (backsys @y ±n <> {n: ^(+ n 1)})
+      (cell @x 100)
+      (cell @y 95))
+
+    (frame/tail (cell @x 100) (cell @y 96))
+    (frame/tail (cell @x 100) (cell @y 97))
+    (frame/tail (cell @x 100) (cell @y 98))
+    (frame/tail (cell @x 100) (cell @y 99))
+    (frame/tail (cell @x 100) (cell @y 100))
+    (frame/tail (cell @x 101) (cell @y 101))
+    (frame/tail (cell @x 102) (cell @y 102)))
+    ;; ...
+
+  ;; Edge inference/writeback
+  (rack
+    (frame
+      (parity (@x @y) {¦ x_ -z_} <> {z: ^x})
+      (backsys (@a @x) (±n ±m) <> {n: ^(* n 2), m: ^(+ m 1)})
+      (feed @z (over @y))
+      (cell @a 2)
+      (cell @x 100)
+      (cell @y)
+      (cell @z))
+
+    (frame/tail (cell @a 2) (cell @x 100) (cell @y) (cell @z 100))
+    (frame/tail (cell @a 2) (cell @x 100) (cell @y 100) (cell @z))
+    (frame/tail (cell @a 4) (cell @x 101) (cell @y 100) (cell @z))
+    (frame/tail (cell @a 4) (cell @x 101) (cell @y 100) (cell @z 101))
+    (frame/tail (cell @a 4) (cell @x 101) (cell @y 101) (cell @z))
+    (frame/tail (cell @a 8) (cell @x 102) (cell @y 101) (cell @z))))
+    ;; ...
