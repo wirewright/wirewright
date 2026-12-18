@@ -394,9 +394,7 @@ module ::Ww::Rack
     SigViewManyOver
     SigDelay
     SigParity
-    SigAliasDirect
-    SigAliasSome
-    SigAliasInhibited
+    SigAlias
     SigPartBackmap
     SigPartBacksys
     SigBacksysSingle
@@ -1324,11 +1322,6 @@ module ::Ww::Rack
   class Parity
     include IGnd
 
-    alias Rhs = EdgeRhs | EdgeValueRhs
-
-    defrecord EdgeRhs, edge : Term
-    defrecord EdgeValueRhs, edge : Term, key : Term
-
     getter original : Term
     getter lhs : Term
     getter rhs : Rhs
@@ -1343,6 +1336,25 @@ module ::Ww::Rack
       NodeSignature::SigParity
     end
 
+    alias Rhs = EdgeRhs | EdgeValueRhs
+
+    defrecord EdgeRhs, edge : Term
+    defrecord EdgeValueRhs, edge : Term, key : Term
+
+    def self.rhs?(term : Term) : Rhs?
+      Term.case(term) do
+        matchpi %{@_} do
+          EdgeRhs.new(term)
+        end
+
+        matchpi %{(@edge_ key_)} do
+          EdgeValueRhs.new(edge, key)
+        end
+
+        otherwise { }
+      end
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -1355,61 +1367,48 @@ module ::Ww::Rack
   end
 
   # Representation of the `rack.alias` node.
-  abstract class Alias
+  class Alias
     include IGnd
 
     getter original : Term
-    getter src : Term
+    getter inhibitors : Slice(Term)
+    getter src : Src
     getter tgt : Term
 
-    def initialize(@original, @src, @tgt)
+    def initialize(@original, @inhibitors, @src, @tgt)
     end
 
     def self.signature : NodeSignature
-      Direct.signature | Some.signature | Inhibited.signature
+      NodeSignature::SigAlias
+    end
+
+    alias Src = DirectSrc | SomeSrc
+
+    defrecord DirectSrc, edge : Term
+    defrecord SomeSrc, edge : Term
+
+    def self.src?(term : Term) : Src?
+      Term.case(term) do
+        matchpi %{@_} do
+          DirectSrc.new(term)
+        end
+
+        matchpi %{(some @edge_)} do
+          SomeSrc.new(edge)
+        end
+
+        otherwise { }
+      end
     end
 
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
 
-    class Direct < Alias
-      def self.signature : NodeSignature
-        NodeSignature::SigAliasDirect
-      end
-
-      def each_edge(& : Term ->) : Nil
-        yield src
-        yield tgt
-      end
-    end
-
-    class Some < Alias
-      def self.signature : NodeSignature
-        NodeSignature::SigAliasSome
-      end
-
-      def each_edge(& : Term ->) : Nil
-        yield src
-        yield tgt
-      end
-    end
-
-    class Inhibited < Alias
-      getter inhibitors : Slice(Term)
-
-      def initialize(@original, @inhibitors, @src, @tgt)
-      end
-
-      def self.signature : NodeSignature
-        NodeSignature::SigAliasInhibited
-      end
-
-      def each_edge(& : Term ->) : Nil
-        inhibitors.each { |inhibitor| yield inhibitor }
-        yield src
-        yield tgt
-      end
+    def each_edge(& : Term ->) : Nil
+      inhibitors.each { |inhibitor| yield inhibitor }
+      yield src.edge
+      yield tgt
     end
   end
 
@@ -3613,8 +3612,60 @@ module ::Ww::Rack
     defrecord NodeKey, original : Term
     defrecord WorldKey, original : Term
 
-    def initialize
+    getter token : Term::Num
+
+    def initialize(@token)
       @cache = DependentCache(CacheKey, Node).new
+    end
+
+    # :nodoc:
+    def editor?(term : Term) : Bool
+      # (I candidate_number)
+      return false unless dict = term.as_d?
+      return false unless dict.itemsonly? && dict.itemsize == 2
+
+      head, _ = dict
+      return false unless head == SYM_IBEAM
+
+      _, candidate = dict
+      candidate == @token
+    end
+
+    # :nodoc:
+    SYM_IBEAM = Term[:I]
+
+    # :nodoc:
+    SYM_EDITOR_SUMMARY = Term::Dict::Summary.of(Term.of(SYM_IBEAM))
+
+    # Returns `true` if there is one or more editor in *world*.
+    #
+    # This function inspects *world* itself, its entries if it is a dict
+    # and so on, recursively (until *limit* is exhausted).
+    def editing?(world : Term, limit : UInt32 = UInt32::MAX) : Bool
+      if limit.zero?
+        return false # not editing
+      end
+
+      unless dict = world.as_d?
+        return false # not editing
+      end
+
+      unless dict.probably_includes?(SYM_IBEAM)
+        return false # not editing
+      end
+
+      if editor?(world)
+        return true # editing
+      end
+
+      # Use guided descent to speed up search.
+      dict.each_entry(SYM_EDITOR_SUMMARY) do |_, value|
+        if editing?(value, limit - 1)
+          return true # editing
+        end
+      end
+
+      false # not editing
     end
 
     def recognize_world(world : Term) : Root | Inert
@@ -3840,28 +3891,36 @@ module ::Ww::Rack
   def recognize!(recognizer : Recognizer, original : Term) : Node
     Term.case(original) do
       matchpi %{[cell @edge_]} do
+        continue if recognizer.editing?(original)
+
         policy = MergeDiff.new(0u32)
         Cell::Empty.new(original, policy, edge)
       end
 
       matchpi %{[cell @edge_ term_]} do
+        continue if recognizer.editing?(original)
+
         policy = MergeDiff.new(0u32)
         Cell::Occupied.new(original, policy, edge, term)
       end
 
       matchpiT %{[cell (policyQ_symbol @edge_)]} do
+        continue if recognizer.editing?(original)
         continue unless policy = merge_policy?(policyQ)
 
         Cell::Empty.new(original, policy, edge)
       end
 
       matchpiT %{[cell (policyQ_symbol @edge_) term_]} do
+        continue if recognizer.editing?(original)
         continue unless policy = merge_policy?(policyQ)
 
         Cell::Occupied.new(original, policy, edge, term)
       end
 
       matchpi %{[cell (edge←(%'edge capture_) pattern_) whole0_]} do
+        continue if recognizer.editing?(original)
+
         case replacer = replacer(pattern, capture, whole0)
         in ZeroReplacer
           continue
@@ -3896,6 +3955,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[feed (%group edges_ (%past @_ min: 3))]} do
+        continue if recognizer.editing?(original)
+
         defn = Term::Dict.build do |commit|
           commit << :group
           edges.items.each_cons_pair do |a, b|
@@ -3910,6 +3971,8 @@ module ::Ww::Rack
         %{[feed (srcQ_ items) dstQ_]},
         %{[feed (not _*) (srcQ_ items) dstQ_]},
       ) do
+        continue if recognizer.editing?(original)
+
         continue unless src = Feed.src?(srcQ)
         continue unless dst = Feed.dst_list?(dstQ)
 
@@ -3927,6 +3990,8 @@ module ::Ww::Rack
         %{[feed srcQ_ dstQ_]},
         %{[feed (not _*) srcQ_ dstQ_]},
       ) do
+        continue if recognizer.editing?(original)
+
         inhibitors = Slice(Feed::Inhibitor).empty
         if original.itemsize == 4 # Second pattern matched.
           _, not = original
@@ -3964,19 +4029,27 @@ module ::Ww::Rack
       end
 
       matchpi %{[discard @edge_]} do
+        continue if recognizer.editing?(original)
+
         Discard::Unconditional.new(original, edge)
       end
 
       matchpi %{[discard @edge_ patternQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Discard::Conditional.new(original, edge, pattern)
       end
 
       matchpi %{[reading @edge_]}, %{[reading @edge_ _]} do
+        continue if recognizer.editing?(original)
+
         Reading.new(original, edge)
       end
 
       matchpi %{[group _*]} do
+        # rack.group can be edited live. We don't disable it.
+
         childrenQ = original.items.move(1)
         children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 1u32...original.uitemsize
@@ -3984,6 +4057,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[probe _*]} do
+        # rack.probe can be edited live. We don't disable it.
+
         childrenQ = original.items.move(1)
         children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 1u32...original.uitemsize
@@ -3991,6 +4066,8 @@ module ::Ww::Rack
       end
 
       matchpiT %{[module bindings_dict _*]} do
+        # rack.module can be edited live (including bindings). We don't disable it.
+
         scope = ScopeClosedExcept.new(bindings)
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
@@ -4000,6 +4077,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[locals localsQ←((%past @_ min: 0)) _*]} do
+        # rack.locals can be edited live (including bindings). We don't disable it.
+
         locals = localsQ.items.to_readonly_slice(&.itself)
         scope = ScopeOpenExcept.new(locals)
         childrenQ = original.items.move(2)
@@ -4010,12 +4089,16 @@ module ::Ww::Rack
       end
 
       matchpi %{[transfer (@src_ patternQ_ @dst_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         Transfer::One.new(original, src, dst, pattern, template)
       end
 
       matchpi %{[transfer (srcsQ←((%past @_ min: 1)) patternQ_ @dst_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         inhibitors = Slice(Term).empty
         srcs = srcsQ.items.to_readonly_slice(&.itself)
         pattern = M1.operator(patternQ)
@@ -4024,6 +4107,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[transfer (not←(not (%past @_ min: 0)) srcsQ←((%past @_ min: 1)) patternQ_ @dst_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         inhibitorsQ = not.items.move(1)
         inhibitors = inhibitorsQ.to_readonly_slice(&.itself)
         srcs = srcsQ.items.to_readonly_slice(&.itself)
@@ -4033,6 +4118,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[view (@src_ patternQ_ @dst_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         nops = SyncLRU(Term::Str, Bool).new(capacity: 8)
@@ -4040,6 +4127,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[view (srcsQ←((%past @_ min: 1)) patternQ_ @dst_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         srcs = srcsQ.items.to_readonly_slice(&.itself)
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
@@ -4048,6 +4137,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[view (@src_ patternQ_ (over @dst_)) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         nops = SyncLRU(Term::Str, Bool).new(capacity: 8)
@@ -4055,6 +4146,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[view (srcsQ←((%past @_ min: 1)) patternQ_ (over @dst_)) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         srcs = srcsQ.items.to_readonly_slice(&.itself)
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
@@ -4063,10 +4156,14 @@ module ::Ww::Rack
       end
 
       matchpiT %{[delay countdown←(%number u32) successor_]} do
+        continue if recognizer.editing?(original)
+
         Delay.new(original, countdown, successor)
       end
 
       matchpi %{[device _*]} do
+        # rack.device can be edited live. We don't disable it.
+
         childrenQ = original.items.move(1)
         children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 1u32...original.uitemsize
@@ -4077,6 +4174,8 @@ module ::Ww::Rack
         %{[circuit @header_ children0_*]},
         %{[circuit header←(_symbol @_) children0_*]},
       ) do
+        continue if recognizer.editing?(header)
+
         if children0.empty?
           defn = Term.of(:cell, header)
         else
@@ -4102,6 +4201,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[circuit (edge←(%'edge capture_) pattern_) children0_*]} do
+        continue if recognizer.editing?(edge) || recognizer.editing?(pattern)
+
         replacer = replacer(pattern, capture, children0)
 
         children = children0.items.to_readonly_slice { |child| recognizer.recognize(child) }
@@ -4135,6 +4236,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[node @header_]}, %{[node header←(_symbol @_)]} do
+        continue if recognizer.editing?(header)
+
         defn = Term.of(:cell, header)
 
         fold = ->(mix : Term) do
@@ -4151,6 +4254,8 @@ module ::Ww::Rack
         %{[node @header_ child0_]},
         %{[node header←(_symbol @_) child0_]},
       ) do
+        continue if recognizer.editing?(header) || recognizer.editing?(child0, limit: 1)
+
         defn = Term.of(:group, {:cell, header, child0}, {:group, child0})
 
         fold = ->(mix : Term) do
@@ -4181,6 +4286,8 @@ module ::Ww::Rack
         %{[node (spec←edge←(%'edge capture_) pattern_) child0_]},
         %{[node (spec←(edge←(%'edge capture_)) pattern_) child0_]},
       ) do
+        continue if recognizer.editing?(spec) || recognizer.editing?(pattern) || recognizer.editing?(child0, limit: 1)
+
         # (@x) should splice
         # @x should not splice
         replacer = replacer(pattern, capture, child0, splice: !spec.same?(edge))
@@ -4225,6 +4332,8 @@ module ::Ww::Rack
         %{[nodes @header_ children0_*]},
         %{[nodes header←(_symbol @_) children0_*]},
       ) do
+        continue if recognizer.editing?(header)
+
         if children0.empty?
           defn = Term.morph(original, {0, :group}, {1, {:cell, header}})
         else
@@ -4258,6 +4367,8 @@ module ::Ww::Rack
                  max_: (%optional ∞ (%any° (%number +i32!) ∞)))
         buffer0_dict]
       WWML
+        continue if recognizer.editing?(original)
+
         defn = Term::Dict.build do |commit|
           commit << :group
 
@@ -4304,6 +4415,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[guard (@edge_) _*]} do
+        continue if recognizer.editing?(edge)
+
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
@@ -4312,6 +4425,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[guard (@edge_ patternQ_) _*]} do
+        continue if recognizer.editing?(edge) || recognizer.editing?(patternQ)
+
         pattern = M1.operator(patternQ)
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
@@ -4321,19 +4436,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[parity (@lhs_ rhsQ_) _*]} do
-        rhs = Term.case(rhsQ) do
-          matchpi %{@edge_} do
-            Parity::EdgeRhs.new(edge)
-          end
-
-          matchpi %{(@edge_ key_)} do
-            Parity::EdgeValueRhs.new(edge, key)
-          end
-
-          otherwise { }
-        end
-
-        continue if rhs.nil?
+        continue if recognizer.editing?(original)
+        continue unless rhs = Parity.rhs?(rhsQ)
 
         backsysQ = original.items.move(2)
         keys = keyset(rules: backsysQ)
@@ -4354,25 +4458,32 @@ module ::Ww::Rack
         Parity.new(original, lhs, rhs, template, templateQ, backsys)
       end
 
-      matchpi %{[alias @src_ @tgt_]} do
-        Alias::Direct.new(original, src, tgt)
+      matchpi %{[alias srcQ_ @tgt_]} do
+        continue if recognizer.editing?(original)
+        continue unless src = Alias.src?(srcQ)
+
+        inhibitors = Slice(Term).empty
+        Alias.new(original, inhibitors, src, tgt)
       end
 
-      matchpi %{[alias (some @src_) @tgt_]} do
-        Alias::Some.new(original, src, tgt)
-      end
+      matchpi %{[alias (not (%group inhibitorsQ_ (%past @_ min: 0))) srcQ_ @tgt_]} do
+        continue if recognizer.editing?(original)
+        continue unless src = Alias.src?(srcQ)
 
-      matchpi %{[alias (not (%group inhibitorsQ_ (%past @_ min: 0))) @src_ @tgt_]} do
         inhibitors = inhibitorsQ.items.to_readonly_slice(&.itself)
-        Alias::Inhibited.new(original, inhibitors, src, tgt)
+        Alias.new(original, inhibitors, src, tgt)
       end
 
       matchpi %{[part (@src_ dst←(%'edge capture_)) patternQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Part::Backmap.new(original, src, dst, capture, pattern)
       end
 
       matchpi %{[part (src←(%'edge whole_) dst←(%'edge capture_)) [backmap _ _] _*]} do
+        continue if recognizer.editing?(original)
+
         backsysQ = original.items.move(2)
         backsys = backsysQ.to_compact_readonly_slice do |item|
           Term.matchpiT?(item, %{[backmap pattern_ backspec_dict]}) do
@@ -4383,6 +4494,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[backsys @target_ _*]} do
+        continue if recognizer.editing?(original)
+
         backsysQ = original.items.move(2)
         backsys = backsysQ.to_compact_readonly_slice do |item|
           Term.matchpiT?(item, %{[backmap pattern_ backspec_dict]}) do
@@ -4395,6 +4508,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[backsys [backmap _ _] _*]} do
+        continue if recognizer.editing?(original)
+
         keys = keyset(rules: original.items.move(1))
 
         # Synthesize template based on the keys we've found.
@@ -4417,6 +4532,8 @@ module ::Ww::Rack
       end
 
       matchpiT %{[backsys templateQ_dict _*]} do
+        continue if recognizer.editing?(original)
+
         template = EdgeTemplate.recognize(templateQ)
         backsysQ = original.items.move(2)
         backsys = backsysQ.to_compact_readonly_slice do |item|
@@ -4430,6 +4547,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[log (@edge_ ⍊ limit_: (%optional 10 (%number +i32))) _*]}, limit: Int32 do
+        continue if recognizer.editing?(original)
+
         history = original.items.move(2)
 
         defn = Term.of(:reading, edge)
@@ -4469,6 +4588,8 @@ module ::Ww::Rack
            maxdepth: (%optional ∞ maxdepthQ←(%any° ∞ (%number u32))))
         _*]
       WWML
+        continue if recognizer.editing?(original)
+
         case behavior
         when Term.of(:async)
           writable = true
@@ -4509,53 +4630,62 @@ module ::Ww::Rack
         Mixture.new(original, defn, fold)
       end
 
-      matchpi %{[form fst←(%any° @edge_ (@edge_)) _*]} do
+      matchpi %{[form header←(%any° @edge_ (@edge_)) _*]} do
+        continue if recognizer.editing?(header)
+
         policy = MergeDiff.new(0u32)
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
-        uniform = fst != edge # @edge is not uniform, (@edge) is uniform
+        uniform = header != edge # @edge is not uniform, (@edge) is uniform
         Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
       end
 
-      matchpiT %{[form (policyQ_symbol fst←(%any° @edge_ (@edge_))) _*]} do
+      matchpiT %{[form (policyQ_symbol header←(%any° @edge_ (@edge_))) _*]} do
+        continue if recognizer.editing?(header)
         continue unless policy = merge_policy?(policyQ)
 
         childrenQ = original.items.move(2)
         children = childrenQ.to_readonly_slice { |child| recognizer.recognize(child) }
         range = 2u32...original.uitemsize
-        uniform = fst != edge # @edge is not uniform, (@edge) is uniform
+        uniform = header != edge # @edge is not uniform, (@edge) is uniform
         Form.new(original.as_d, policy, edge, NodeFanout.new(children, range), uniform)
       end
 
       matchpi %{[outlet specQ_]} do
+        continue if recognizer.editing?(original)
         continue unless spec = Outlet.spec?(specQ)
 
         Outlet::Empty.new(original, spec)
       end
 
       matchpi %{[outlet specQ_ value_]} do
+        continue if recognizer.editing?(original)
         continue unless spec = Outlet.spec?(specQ)
 
         Outlet::Occupied.new(original, spec, value)
       end
 
       matchpi %{[field specQ_]} do
+        continue if recognizer.editing?(original)
         continue unless spec = Field.spec?(specQ)
 
         Field::Empty.new(original, spec)
       end
 
       matchpi %{[field specQ_ value_]} do
+        continue if recognizer.editing?(original)
         continue unless spec = Field.spec?(specQ)
 
         Field::Occupied.new(original, spec, value)
       end
 
       matchpi(
-        %{[manipulator (@edge_ -> _*) child0_]},
-        %{[manipulator (@edge_ _ -> _*) child0_]},
+        %{[manipulator header←(@edge_ -> _*) child0_]},
+        %{[manipulator header←(@edge_ _ -> _*) child0_]},
       ) do
+        continue if recognizer.editing?(header) || recognizer.editing?(child0, limit: 1)
+
         defn = Term.of(:group, Term.morph(original, {0, :manipulable}), child0)
 
         fold = ->(mix : Term) do
@@ -4605,16 +4735,22 @@ module ::Ww::Rack
       end
 
       matchpi %{[supervisor (@tasks_ @task_ keypQ_ - @pool_ ⍊ reference_: (%optional @reference @_)) template_*]} do
+        continue if recognizer.editing?(original)
+
         keyp = M1.operator(keypQ)
         Supervisor.new(original, tasks, reference, task, keyp, Supervisor::DevicePool.new(pool), template.as_d)
       end
 
       matchpi %{[supervisor (@tasks_ @task_ keypQ_ - @pool_ bindings_dict ⍊ reference_: (%optional @reference @_)) template_*]} do
+        continue if recognizer.editing?(original)
+
         keyp = M1.operator(keypQ)
         Supervisor.new(original, tasks, reference, task, keyp, Supervisor::ModulePool.new(pool, bindings.as_d), template.as_d)
       end
 
       matchpiT %{[parser (@src_ -> top_symbol -> @dst_) grammarQ_*]} do
+        continue if recognizer.editing?(original)
+
         error = nil
         grammar = ParseKit.flatten(ParseKit.grammar(grammarQ))
         grammar_digest = Term.digest(grammarQ)
@@ -4623,6 +4759,8 @@ module ::Ww::Rack
       end
 
       matchpiT %{[parser (@src_ -> top_symbol -> @dst_ / @error_) grammarQ_*]} do
+        continue if recognizer.editing?(original)
+
         grammar = ParseKit.flatten(ParseKit.grammar(grammarQ))
         grammar_digest = Term.digest(grammarQ)
         cache = SyncLRU(Term::Str, Parser::Result).new(capacity: 8)
@@ -4630,6 +4768,8 @@ module ::Ww::Rack
       end
 
       matchpiT %{[parser (@src_ - top_symbol - @dst_) grammarQ_*]} do
+        continue if recognizer.editing?(original)
+
         error = nil
         grammar = ParseKit.flatten(ParseKit.grammar(grammarQ))
         grammar_digest = Term.digest(grammarQ)
@@ -4638,6 +4778,8 @@ module ::Ww::Rack
       end
 
       matchpiT %{[parser (@src_ - top_symbol - @dst_ / @error_) grammarQ_*]} do
+        continue if recognizer.editing?(original)
+
         grammar = ParseKit.flatten(ParseKit.grammar(grammarQ))
         grammar_digest = Term.digest(grammarQ)
         cache = SyncLRU(Term::Str, Parser::Result).new(capacity: 8)
@@ -4645,32 +4787,44 @@ module ::Ww::Rack
       end
 
       matchpiT %{[rewriter (@src_ -> specQ_ -> @dst_) data_*]} do
+        continue if recognizer.editing?(original)
+
         rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
         Rewriter::Transfer.new(original, src, dst, rewriter, cache)
       end
 
       matchpiT %{[rewriter (@src_ - specQ_ - @dst_) data_*]} do
+        continue if recognizer.editing?(original)
+
         rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
         Rewriter::View.new(original, src, dst, rewriter, cache)
       end
 
       matchpiT %{[rewriter ((@src_ @version_) - specQ_ - @dst_) data_*]} do
+        continue if recognizer.editing?(original)
+
         rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
         Rewriter::VersionedView.new(original, src, version, dst, rewriter, cache)
       end
 
       matchpiT %{[rewriter ((@src_ @version_) -> specQ_ - @dst_) data_*]} do
+        continue if recognizer.editing?(original)
+
         rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
         Rewriter::AsymmetricVersionedView.new(original, src, version, dst, rewriter, cache)
       end
 
       matchpiT %{[rewriter (specQ_ - @target_) data_*]} do
+        continue if recognizer.editing?(original)
+
         rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
         nop = SyncLRU(Term::Str, Bool).new(capacity: 8)
         Rewriter::RegimeTarget.new(original, target, rewriter, cache, nop)
       end
 
       matchpiT %{[rewriter (specQ_ - templateQ_dict) data_*]} do
+        continue if recognizer.editing?(original)
+
         template = EdgeTemplate.recognize(templateQ)
         rewriter, cache = Rewriter.rewriter_and_cache(specQ, data)
         nop = SyncLRU(Term::Str, Bool).new(capacity: 8)
@@ -4678,6 +4832,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[rewriter specQ_ (%group data_ [(%any rule backmap) _*] _*)]} do
+        continue if recognizer.editing?(original)
+
         keys = keyset(rules: original.items.move(2))
 
         templateQ = Term::Dict.build do |commit|
@@ -4693,6 +4849,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[rewriter specQ_ (%group data_ [stage _*] _*)]} do
+        continue if recognizer.editing?(original)
+
         keys = Set(Term).new
         stages = original.items.move(2)
         stages.each do |stage|
@@ -4712,6 +4870,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[rewriter (%group data_ [step _ _*] _*)]} do
+        continue if recognizer.editing?(original)
+
         keys = Set(Term).new
         steps = original.items.move(1)
         steps.each do |step|
@@ -4732,28 +4892,35 @@ module ::Ww::Rack
       end
 
       matchpi %{[fs @query_ @reply_]} do
+        continue if recognizer.editing?(original)
+
         Fs.new(original, query, reply)
       end
 
       matchpi %{[sequencer periodQ_ _*]} do
+        continue if recognizer.editing?(original)
+
         continue unless period = DurationLanguage.decode?(periodQ)
 
         Timing::Sequencer.new(original, period)
       end
 
       matchpi %{[ticker (%layer periodQ_ {| step⋮ 1}) ±state]} do
+        continue if recognizer.editing?(original)
         continue unless period = DurationLanguage.decode?(periodQ)
 
         Timing::Ticker.new(original, period, step.as_n, state.as_n)
       end
 
       matchpi %{[timesource (periodQ_ @edge_) message_]} do
+        continue if recognizer.editing?(original)
         continue unless period = DurationLanguage.decode?(periodQ)
 
         Timing::Timesource.new(original, period, edge, message)
       end
 
       matchpi %{[lfo (periodQ_ waveformQ_) _?]} do
+        continue if recognizer.editing?(original)
         continue unless period = DurationLanguage.decode?(periodQ)
         continue unless waveform = Timing.waveform?(waveformQ)
 
@@ -4761,12 +4928,14 @@ module ::Ww::Rack
       end
 
       matchpi %{[timer delayQ_ start]} do
+        continue if recognizer.editing?(original)
         continue unless delay = DurationLanguage.decode?(delayQ)
 
         Timing::PendingTimer.new(original, delay)
       end
 
       matchpi %{[timer delayQ_ (wait instant_string)]}, instant: String do
+        continue if recognizer.editing?(original)
         continue unless delay = DurationLanguage.decode?(delayQ)
 
         parts = instant.split(':', limit: 2)
@@ -4802,6 +4971,7 @@ module ::Ww::Rack
       # ```
 
       matchpi %{[countdown (%layer delayQ_ {| rate: rateQ_}) start]} do
+        continue if recognizer.editing?(original)
         continue unless delay = DurationLanguage.decode?(delayQ)
         continue unless rate = DurationLanguage.decode?(rateQ)
 
@@ -4809,6 +4979,7 @@ module ::Ww::Rack
       end
 
       matchpi %{[countdown (%layer delayQ_ {| rate: rateQ_}) (wait _number instant_string)]}, instant: String do
+        continue if recognizer.editing?(original)
         continue unless delay = DurationLanguage.decode?(delayQ)
         continue unless rate = DurationLanguage.decode?(rateQ)
 
@@ -4824,6 +4995,7 @@ module ::Ww::Rack
       end
 
       matchpi %{[clock (formatQ_string rate: rateQ_ location: locationQ_) _?]}, formatQ: String do
+        continue if recognizer.editing?(original)
         continue unless rate = DurationLanguage.decode?(rateQ)
         continue unless location = Timing.location?(locationQ)
 
@@ -4832,6 +5004,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[rule patternQ_ body←[slot templateQ_]]} do
+        continue if recognizer.editing?(original)
+
         digest = Term.hashcode(Term.of(original.itemspart))
         normal = M1.normal(patternQ)
         specificity = M1.specificity(normal)
@@ -4841,6 +5015,8 @@ module ::Ww::Rack
       end
 
       matchpiT %{[rule patternQ_ body←[component bindings_dict _*]]} do
+        continue if recognizer.editing?(original)
+
         digest = Term.hashcode(Term.of(original.itemspart))
         normal = M1.normal(patternQ)
         specificity = M1.specificity(normal)
@@ -4851,6 +5027,8 @@ module ::Ww::Rack
       end
 
       matchpi %{[rule patternQ_ templateQ_]} do
+        continue if recognizer.editing?(original)
+
         digest = Term.hashcode(Term.of(original.itemspart))
         normal = M1.normal(patternQ)
         specificity = M1.specificity(normal)
@@ -4860,16 +5038,22 @@ module ::Ww::Rack
       end
 
       matchpi %{[slot call_]} do
+        continue if recognizer.editing?(original)
+
         Slot::Empty.new(original, call)
       end
 
       matchpi %{[slot call_ childQ_]} do
+        continue if recognizer.editing?(call)
+
         children = Slice[recognizer.recognize(childQ)]
         range = 2u32...3u32
         Slot::Occupied.new(original.as_d, call, NodeFanout.new(children, range))
       end
 
       matchpi %{[template _*]} do
+        continue if recognizer.editing?(original)
+
         templateQ = Term.morph(original, {0, :group})
         template = Alloy.compile(Alloy.recognize(templateQ))
         TemplateLeaf.new(original, template)
@@ -5539,28 +5723,26 @@ module ::Ww::Rack
       end
 
       each(Alias, connected_to: abs_edge) do |candidate|
+        node = candidate.node
+
         # Aliases, too, have two (or more) edges:
         #
         #   (alias @src @tgt)
         #               ----
         #
         # We must verify we hit @tgt.
-        abs_tgt = resolve(candidate.addr, candidate.node.tgt)
+        abs_tgt = resolve(candidate.addr, node.tgt)
         next unless abs_edge == abs_tgt
         next unless seen.add?(candidate.addr)
+        next if node.inhibitors.any? { |inhibitor| !!occupied_place?(candidate.addr, inhibitor) }
 
-        case node = candidate.node
-        when Alias::Direct
-          next unless upstream = places(candidate.addr, node.src, seen).single?
-          places << upstream
-        when Alias::Some
-          next unless upstream = places(candidate.addr, node.src, seen).single?.as?(Place::Occupied)
-          places << upstream
-        when Alias::Inhibited
-          next if node.inhibitors.any? { |inhibitor| !!occupied_place?(candidate.addr, inhibitor) }
-          next unless upstream = places(candidate.addr, node.src, seen).single?
-          places << upstream
+        case src = node.src
+        in Alias::DirectSrc
+          next unless upstream = places(candidate.addr, src.edge, seen).single?
+        in Alias::SomeSrc
+          next unless upstream = places(candidate.addr, src.edge, seen).single?.as?(Place::Occupied)
         end
+        places << upstream
       end
 
       # Collect changes nodes so that the resulting Place can refer to them.
@@ -7673,9 +7855,13 @@ module ::Ww::Rack
     @displayed : Term
 
     def initialize(@signal : BlockingSignal, @display_mode : DisplayMode, @measure : Bool = false)
+      # Generate a token they won't be able to guess. Yeah, the whole approach is
+      # pretty gnarly, I agree.
+      token = Term[Random::Secure.rand(UInt64)]
+
       @ctx = Context.new(@signal)
       @pool = RulePool.new
-      @recognizer = DefaultRecognizer.new
+      @recognizer = DefaultRecognizer.new(token)
       @pending = Deque(Effect).new
       @displayed = Term.of
       @t = [] of Time::Span

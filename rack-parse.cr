@@ -10,39 +10,6 @@ require "./src/wirewright/mxrack/textoscope"
 # - Write docs for `rack.probe`.
 # - Write docs for `rack.parity`.
 #
-# --- MxRack ---
-#
-# - editor doesn't turn nodes inert (I forgot to implement it). Unfortunately this
-#   is a Rack-level, not MxRack-level feature. Rack should be aware of @token and
-#   every single recognize! branch should check for whether it's incomplete before
-#   constructing the appropriate node. similarly for MxRack recognizer: every branch
-#   checks whether it's incomplete before constructing nodes.
-#
-# - parity can refuse to accept automaton's transaction. this in turn breaks
-#   everything. because internally automaton is a mutable entity, it consumes events,
-#   and handles them, and steps everything etc., only to find out later that its
-#   patch was rejected... we need to make it so that such things don't happen...
-#   I don't know how. Generally there are two ways: verify you'll succeed before starting,
-#   or delay mutable/destructive ops until you know you're going to succeed. The latter
-#   is very difficult because we don't seem to have good points where we know a txn will
-#   succeed *and* where we can still propose some values. The former is likely possible
-#   with some restrictions.
-#
-#   More generally, an automaton may run if the resulting merged patch at the very end
-#   (in the step loop) doesn't modify its dependencies. It needs exclusive write access
-#   to its dependencies. The dependencies must also all be cells. We can't support
-#   anything fancier than that.
-#
-#   Another alternative is to consider removing transactions from the equation altogether.
-#   Automaton can contain the draft (and other things that we currently refer to by cells)
-#   inside itself. Then, no transactions can fail, and parity can't reject *its own* writes
-#   to itself (it will still rightfully reject all writes "from the side").
-#
-#   Even though the last alternative sounds nice, it actually destroys the reason we
-#   needed parity in the first place -- to make sure the circuit is displayed before
-#   being stepped. In this regard, the validation approach seems simplest and most correct.
-#   We still want to reduce the number of cells we have to worry about to one (the draft).
-#
 # --- Finalize implementation of Rack ---
 #
 # - (med) tspace: sensor
@@ -57,7 +24,7 @@ require "./src/wirewright/mxrack/textoscope"
 # - (hard) harmony: db
 #
 # Remove `rack.schema` for simplicity, it isn't used anywhere and is barely tested. We can
-# always add it later when we actually need it. Instead, introduce `rawjson` and `jsonp`
+# always add it later if we actually need it. Instead, introduce `rawjson` and `jsonp`
 # formats. We should also have `xml`, `html`.
 #
 # - (boring) harmony: server
@@ -94,11 +61,15 @@ module ::Ww::MxRack
     # obtained by other means -- depending on how the automaton is created and stepped.
     getter argv : Term::Dict
 
-    def initialize(@id : AutomatonId, @signal : BlockingSignal, @recognizer : Recognizer, @argv)
+    # Returns the recognizer used by this automaton.
+    getter recognizer : Recognizer
+
+    def initialize(@id : AutomatonId, @signal : BlockingSignal, @argv)
       @ctx = Rack::Context.new(@signal)
       @pool = Rack::RulePool.new
       @queue = Deque(WindowEvent).new
       @token = Term[Term.hashcode(Term.of(@id))]
+      @recognizer = Recognizer.new(@token)
       @repr_recognizer = ReprRecognizer.new(@token)
     end
 
@@ -118,6 +89,7 @@ module ::Ww::MxRack
 
     # Sweeps internal caches.
     def sweep : Nil
+      @recognizer.sweep
       @repr_recognizer.sweep
     end
 
@@ -126,7 +98,7 @@ module ::Ww::MxRack
       nested_id = @id.append(key)
       automata.put_if_absent(nested_id) do
         # TODO: Should we have a way to provide argv to nested automata?
-        Automaton.new(nested_id, @signal, @recognizer, argv: Term[])
+        Automaton.new(nested_id, @signal, argv: Term[])
       end
     end
 
@@ -369,7 +341,7 @@ module ::Ww::MxRack
     # See also: `MxRack.repr`.
     def repr(distill_cache : Visualize::DistillCache, microfold : Microfold::Codex, world : Term) : Term
       distill_ctx = Visualize::DistillContext.new(distill_cache, microfold)
-      MxRack.repr(@id, @recognizer, @repr_recognizer, distill_ctx, @token, world)
+      MxRack.repr(@id, @recognizer, @repr_recognizer, distill_ctx, world)
     end
 
     # Returns the windows found in this automaton.
@@ -492,7 +464,6 @@ module ::Ww::MxRack
         next if au.node.inhibitors.present? && au.node.inhibitors.any? { |inhibitor| !!hg.occupied_place?(au.addr, inhibitor) }
 
         next unless charge = hg.occupied_place?(au.addr, au.node.charge)
-        next unless retiring = hg.empty_place?(au.addr, au.node.retiring)
         focus = hg.occupied_place?(au.addr, au.node.focus).try(&.value)
 
         guest = host.nested(frame.automata, au.node.key)
@@ -540,8 +511,6 @@ module ::Ww::MxRack
           Rack.txn(au, {2, world_fingerprint}),
           input.write(Term.rep),
           output.write(Term.rep(world2)),
-          # TODO: write a list of subframes?
-          retiring.write(Term.rep(world0)),
           charge_patch,
         )
       end
@@ -582,6 +551,8 @@ module ::Ww::MxRack
 
     @displayed : Term?
 
+    @recognizer : Recognizer
+
     # :nodoc:
     def initialize(
       @outp : IO,
@@ -598,9 +569,16 @@ module ::Ww::MxRack
         mxrack: LiveDocument.new(NormalPath["runtime/codices/mxrack.codex.wwml"], entity: "MxRack codex"),
         microfold: LiveDocument.new(NormalPath["runtime/codices/ufold.codex.wwml"], entity: "Microfold codex"),
       )
-      @draft = VersionedTerm.new(initial: Term.of)
-      @recognizer = Recognizer.new
+
+      # Initialize the automata table & the root automaton (whose id is
+      # the special empty id).
       @automata = {} of AutomatonId => Automaton
+      @automata[AutomatonId.empty] = root = Automaton.new(AutomatonId.empty, @signal, @argv)
+
+      # Use the root automaton's recognizer as the global recognizer.
+      @recognizer = root.recognizer
+
+      @draft = VersionedTerm.new(initial: Term.of)
       @mixin_digests = Slice(Term::Str).empty # FIXME: Term::Digest
       @windows = Slice(GlobalWindow).empty
       @distill_cache = Visualize::DistillCache.new
@@ -774,9 +752,7 @@ module ::Ww::MxRack
       @perf.stage("Step automata") do
         next unless microfold = @microfold # Microfold codex must be initialized
 
-        root_id = AutomatonId.empty
-        root_automaton = @automata.put_if_absent(root_id) { Automaton.new(root_id, @signal, @recognizer, @argv) }
-
+        root_automaton = @automata[AutomatonId.empty]
         library = @codices.mxrack.latest.document
         @draft.set(root_automaton.process(@windows, ixfb, @draft.latest))
         frame_context = Automaton::FrameContext.new(@distill_cache, microfold, @automata, @windows, ixfb, library)
@@ -810,7 +786,6 @@ module ::Ww::MxRack
 
       @perf.stage("GC") do
         @wm.gc
-        @recognizer.sweep
         @automata.each_value(&.sweep)
         @microfold.try(&.sweep)
         @distill_cache.sweep

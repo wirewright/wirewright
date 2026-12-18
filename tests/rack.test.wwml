@@ -7215,6 +7215,40 @@
 
     end)
 
+  ;; Inhibited some
+  (rack
+    (frame
+      (alias (not @i) (some @a) @b)
+      (backsys @b ±n <> {n: ^(+ n 1)})
+      (cell @i)
+      (cell @a 100))
+
+    (frame/tail (cell @i) (cell @a 101))
+    (frame/tail (cell @i) (cell @a 102)))
+    ;; ...
+
+  (rack
+    (frame
+      (alias (not @i) (some @a) @b)
+      (backsys @b ±n <> {n: ^(+ n 1)})
+      (cell @i hello)
+      (cell @a 100))
+
+    ;; inhibited
+    end)
+
+  (rack
+    (frame
+      (alias (not @i) (some @a) @b)
+      (backsys @b ±n <> {n: ^(+ n 1)})
+      (feed @initial @b)
+      (cell @initial 100)
+      (cell @i)
+      (cell @a))
+
+    ;; can't write at b due to some
+    end)
+
   ;; Mixed chain
   (rack
     (frame
@@ -7407,11 +7441,15 @@
   (rack
     (frame
       (feed @initial @x)
-      (parity (@x (@y x)))
+      (parity (@x (@y x))
+        {¦ -pending_} <> {pending: true})
       (cell @initial 100)
       (cell @x)
-      (cell @y))
+      (cell @y)
+      (cell @pending))
 
+    (frame/tail (cell @initial) (cell @x 100) (cell @y) (cell @pending))
+    (frame/tail (cell @initial) (cell @x 100) (cell @y) (cell @pending true))
     end)
 
   (rack

@@ -1,8 +1,6 @@
-;; - do not insert duplicate frames to history
-;; - when navigating history and interacting with @circuit, if user input fall onto
-;;   out-of-sync frame, we risk losing user input before stuff is in sync. we need
-;;   to queue user input in the main rewriter
-
+;; TODO: when navigating history and interacting with @circuit, if user input fall onto
+;;       out-of-sync frame, we risk losing user input before stuff is in sync. we need
+;;       to queue user input in the main rewriter
 ;; TODO: opening/closing things doesn't work in an intuitive way in pretty printer.
 ;;       while editing, we should assume open form, and we should not allow to close
 ;;       it -- right now, we fall back to text repr
@@ -625,33 +623,33 @@
          (box style: "fr-1 clip"
            (PresentReadingContent ^reading))))
 
-;;| This module manipulates @circuit based on (program _) `@mutation`s.
-(module {:@circuit, :@mutation}
+;;| This module manipulates @circuit/writable based on (program _) `@mutation`s.
+(module {:@circuit/writable, :@mutation}
   (cell @in)
   (cell @program)
   (cell @out)
   (automaton (@in @program -> (manipulate µ) -> @out))
 
   (backsys
-    {¦ circuit_ mutation: (program P_) -in_ -out -program_}
+    {¦ circuit/writable: circuit_ mutation: (program P_) -in_ -out -program_}
       <> {in: ^circuit, program: ^P}
 
-    {¦ circuit_ mutation_ out_}
+    {¦ circuit/writable: circuit_ mutation_ out_}
       <> {circuit: ^out, (mutation): (), (out): ()}))
 
-;;| This module manipulates @circuit based on `(motion _)` `@mutation`s,
-(module {:@display, :@circuit, :@mutation}
+;;| This module manipulates @circuit/writable based on `(motion _)` `@mutation`s,
+(module {:@display, :@circuit/writable, :@mutation}
   (cell @in)
   (cell @out)
 
   (backsys
     ;; The editor rewriter requires quite a bit of information, which we
     ;; collect here.
-    {¦ circuit_ mutation: (motion motion_) display: {¦ token_ editing_} -in_ -out}
+    {¦ circuit/writable: circuit_ mutation: (motion motion_) display: {¦ token_ editing_} -in_ -out}
       <> {in: {^:circuit, ^:motion, ^:token, ^:editing}}
 
     ;; When the resulting circuit is ready, write it back and announce a new @wsp.
-    {¦ circuit_ mutation_ out_}
+    {¦ circuit/writable: circuit_ mutation_ out_}
       <> {circuit: ^out, (mutation): (), (out): ()})
 
   (rewriter (chainR - {@:in, @:out})
@@ -940,11 +938,11 @@
         <> {(M): (), (term): (), r: ^(ml/display term)}
 
       ;; Escape dict left.
-      {¦ motion: (M←(key left) _*) locus: ⟨P←[E←["" I° ""] _*]⟩}
+      {¦ motion: (M←(key (%any left home)) _*) locus: ⟨P←[E←["" I° ""] _*]⟩}
         <> {(M): (), (P): (^E ^(up P)), (E): ()}
 
       ;; Escape dict right.
-      {¦ motion: (M←(key right) _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
+      {¦ motion: (M←(key (%any right end)) _*) locus: ⟨P←[_* E←["" I° ""]]⟩}
         <> {(M): (), (P): (^(up P) ^E), (E): ()}
 
       ;; Enter dict from back.
@@ -1007,6 +1005,10 @@
       ;; Submit pair and leave.
       {¦ motion: (M←(rune " ") _*) locus: (_* ¦ (%entry key_ [_string I° ""]))}
         <> {M: (submit entry nop (subst " "))}
+
+      ;; Duplicate term before cursor.
+      {¦ motion: (M←(rune "d") _*) locus: ⟨pred_ [l←"," I° ""]⟩}
+        <> {(M): (), (pred): (^pred ^pred), l: ""}
 
       ;; Utility: Submit.
 
@@ -2105,8 +2107,8 @@
 
     ;; \normal `g`
     ;; Go to Grab mode.
-    {¦ mode_: normal input: ⟨K←(key "g")⟩ windows: (_+) window-selected_ ⋮window-focus}
-      <> {(K): (), mode: grab, window-focus: ^window-selected}
+    {¦ mode_: normal input: ⟨K←(key "g")⟩ windows: (_+) window-selected_ ⋮window-focused}
+      <> {(K): (), mode: grab, window-focused: ^window-selected}
     {¦ mode: normal input: ⟨K←(key "g")⟩ windows: () -statuses_}
       <> {(K): (), statuses: (err "No window to grab")}
 
@@ -2117,8 +2119,8 @@
 
     ;; \grab `Esc`
     ;; Go to Normal mode.
-    {¦ mode_: grab input: ⟨K←(key escape)⟩ window-focus_}
-      <> {(K): (), mode: normal, (window-focus): ()})
+    {¦ mode_: grab input: ⟨K←(key escape)⟩ window-focused_}
+      <> {(K): (), mode: normal, (window-focused): ()})
 
   ;; Execute actions or evolve (we make them mutually exclusive to avoid conflicts).
   (step (rulesysR depth-limit: 2)
@@ -2187,13 +2189,7 @@
 ;;| is the seed writer.
 (section "Seed (warning: this can be very large)"
   (module {:@seed, :@seed-src, :@seed-dst}
-    (cell @seed
-      {document:
-        ((widget
-           (box (node @x (mousearea)) style: "max-w-64px max-h-64px bg-red-500"))
-         (reading @x)
-          ;(widget ($Button (@action inc) "increment")))})
-
+    (cell @seed)
     (node @seed-src)
     (cell @seed-dst)
 
@@ -2214,18 +2210,14 @@
       {¦ seed-src: [path ((/ path_* name_string) reading) _] seed-dst: document_ -win_ -wout}
         <> {(document): (), win: (overwrite file ^"/⸢(join path "/")⸣/⸢name⸣.snapshot" ^(ml/display-document document))})))
 
-;;| @circuit refers to the active (currently displayed) circuit.
-(alias (some @present) @circuit)
-(alias (not @present) @draft @circuit)
-
-;;| The cell storing the current mode.
+;;| The cell storing the current MuSoma mode.
 ;;| - *Empty*: some other input should handle input. MuSoma core will ignore them.
 ;;| - `normal`: Normal mode lets you interact with MuSoma itself.
 ;;| - `insert`: Insert mode lets you interact with the editor in the circuit,
 ;;|   thereby, modifying and navigating the circuit, live.
 ;;| - `grab`: Grab mode focuses the automaton: forwards all input to it
 ;;|   and so on.
-(cell @mode normal)
+(cell @mode)
 
 ;;| The time budget, metaphorically the *charge* of the automaton.
 ;;| - Zero means paused.
@@ -2244,39 +2236,68 @@
 ;;| Each window projection is expressed in Scenery, as [window _*]
 (cell @windows ())
 
+;;| Stores the currently selected window. This cell determines the window
+;;| that is shown in the left pane. This cell is for the window's global key.
 (cell @window-selected)
 
-(cell @window-focus)
+;;| Stores the window that receives events. This cell is empty while we're
+;;| out of grab mode. This cell is for the window's global key.
+(cell @window-focused)
 
+;;| Circuit visualization workspace.
 (cell (arena @wsp))
+
+;;| A queue of mutations to the circuit, applied one after another by dedicated
+;;| modules (see above).
 (queue (@mutation @mutations) ())
+
+;;| Information about the currently displayed circuit, including:
+;;| - the circuit term itself (`circuit: _`)
+;;| - editor token (`token: _number`)
+;;| - `editing: _boolean` to indicate whether the circuit is contains an editor.
 (cell @display)
-(probe
-(cell @draft))
+
+(cell @draft)
+
+;;| Notice how we give way to mutations by inhibiting the automaton...step node
+;;| if one is present.
+(automaton ((not @mutation) (@window-focused @charge) @draft -> (step µ) -> @staging))
+(cell @staging)
+(feed @staging @draft)
+
+;;| Read-only access to the active circuit. This is used for display.
+(alias (some @present) @circuit/goal)
+(alias (not @present) (some @draft) @circuit/goal)
+(alias (not @present) (some @staging) @circuit/goal)
+
+;;| Write access to the active circuit. This is used for mutating the circuit
+;;| (while it is running or paused).
+(alias (some @present) @circuit/writable)
+(alias (not @present) (some @draft) @circuit/writable)
+
+;;| These three lines are *very* important.
+;;|
+;;| Basically, the `parity` node works in concert with @goal. It refuses any
+;;| changes at @circuit/goal until the value of *circuit* at @display matches
+;;| that at @circuit/goal.
+;;|
+;;| To "enforce" parity, it runs the backsystem, which schedules a workspace-filling
+;;| round that is expected to bring both sides into sync.
+(parity (@circuit/goal (@display circuit))
+  {¦ -wsp_ circuit/goal_}
+    <> {wsp: {circuit: ^circuit/goal, original: ^circuit/goal}})
 
 ;;| Once we're satisfied with the content of @wsp, disband it into
 ;;| dedicated cells and save some info to @display.
 (backsys
-  {¦ ⋮display wsp_: {¦ circuit_ printout: {¦ token_ editing⋮ false} pretty: prettyO_ windows: windowsO_} ⋮pretty ⋮windows}
-    <> {display: {^:circuit, ^:token, ^:editing}, (wsp): (), pretty: ^prettyO, windows: ^windowsO})
-
-;;| Notice how we give way to mutations by inhibiting the automaton...step node
-;;| if one is present.
-(automaton ((not @mutation) (@window-focus @charge) @draft -> (step µ) -> @retiring @draft'))
-(cell @draft')
-(feed @draft' @draft)
-
-;;| These three lines are *very* important.
-;;|
-;;| Basically, the `parity` node works in concert with @circuit. It refuses any
-;;| changes at @circuit until the value of *circuit* at @display matches
-;;| that at @circuit.
-;;|
-;;| To "enforce" parity, it runs the backsystem, which schedules a workspace-filling
-;;| round that is expected to bring both sides into sync.
-(parity (@circuit (@display circuit))
-  {¦ -wsp_ circuit_}
-    <> {wsp: {^:circuit}})
+  {¦ wsp_: {¦ original_ circuit_ printout: {¦ token_ editing⋮ false} pretty: wsp-pretty_ windows: wsp-windows_}
+     ⋮display ⋮pretty ⋮windows
+     -retiring_}
+    <> {(wsp): (),
+        display: {^:circuit, ^:token, ^:editing},
+        pretty: ^wsp-pretty,
+        windows: ^wsp-windows
+        retiring: ^original})
 
 (window title: "MuSoma"
         style: "input backdrop-theme-base"

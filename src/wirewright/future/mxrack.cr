@@ -355,6 +355,26 @@ module Ww::MxRack
       Rack::NodeSignature::SigWidget
     end
 
+    def self.follow?(node : Rack::ICircuit, addr : Rack::NodeAddr) : Widget?
+      addr.each do |step|
+        loop do
+          case node
+          in Rack::IInert, Rack::IGnd, Rack::Mixture
+            return
+          in Rack::Scope, Rack::Guard
+            node = node.successor
+            next
+          in Rack::IParent
+            index = step - node.fanout.begin
+            node = node.fanout[index]? || return
+            break
+          end
+        end
+      end
+
+      node.as?(Widget)
+    end
+
     def map(& : Rack::Node -> Rack::Node) : Widget
       Widget.new(@original_dict, @fanout.map { |child| yield child })
     end
@@ -896,11 +916,10 @@ module Ww::MxRack
     getter focus : Term
     getter charge : Term
     getter src : Term
-    getter retiring : Term
     getter dst : Term
     getter? last_wrote : Term?
 
-    def initialize(@original, @key, @inhibitors, @focus, @charge, @src, @retiring, @dst, @last_wrote)
+    def initialize(@original, @key, @inhibitors, @focus, @charge, @src, @dst, @last_wrote)
     end
 
     def self.signature : Rack::NodeSignature
@@ -918,7 +937,6 @@ module Ww::MxRack
       yield focus
       yield charge
       yield src
-      yield retiring
       yield dst
     end
   end
@@ -1015,6 +1033,8 @@ module Ww::MxRack
   def recognize!(recognizer : Rack::Recognizer, original : Term) : Rack::Node
     Term.case(original) do
       matchpi %{(window _* ⍊ key_⋮ main)} do
+        continue if recognizer.editing?(key)
+
         childrenQ = original.items.move(1)
         children = childrenQ.to_readonly_slice { |childQ| recognizer.recognize(childQ) }
         range = 1u32...original.uitemsize
@@ -1039,6 +1059,8 @@ module Ww::MxRack
         %{(mouse idQ←* ⍊ position_: (%optional never (%any never drag always)))},
         %{(mouse idQ←(%number u64) ⍊ position_: (%optional never (%any never drag always)))},
       ) do
+        continue if recognizer.editing?(original)
+
         filter = idQ == Term.of(:*) ? nil : idQ.to(UInt64)
 
         case position
@@ -1054,6 +1076,8 @@ module Ww::MxRack
         %{(head←input _* ⍊ focus: (%optional false focusQ_))},
         %{(head←keyboard _* ⍊ focus: (%optional false focusQ_))},
       ) do
+        continue if recognizer.editing?(original)
+
         keysQ = original.items.move(1)
         keys = keysQ.to_compact_readonly_slice do |keyQ, index|
           Term.matchpi?(keyQ, %{[rune _]}, %{[key _]}) do
@@ -1117,6 +1141,8 @@ module Ww::MxRack
         ⍊ position_: (%optional never (%any never drag always))
           opacity_: (%optional opaque (%any transparent fallthrough opaque)))
       WWML
+        continue if recognizer.editing?(original)
+
         miceQ = original.items.move(1)
         mice = miceQ.to_compact_readonly_slice do |mouseQ, index|
           Term.matchpi?(mouseQ, %{[mouse id←(%number u64)]}) do
@@ -1159,6 +1185,8 @@ module Ww::MxRack
       end
 
       matchpi %{[site]} do
+        continue if recognizer.editing?(original)
+
         Site.new(original)
       end
 
@@ -1177,43 +1205,61 @@ module Ww::MxRack
       end
 
       matchpi %{[visual _*]} do
+        continue if recognizer.editing?(original)
+
         templateQ = Term.morph(Term.of(original.itemspart), {0, :"^splice"})
         Visual.new(original, templateQ)
       end
 
       matchpi %{[p @edge_]} do
+        continue if recognizer.editing?(original)
+
         offspring = Visualize.print_edge_gnd(original.as_d, edge)
         VisualPrint.new(original, offspring)
       end
 
       matchpi %{[p (^ expr_)]} do
+        continue if recognizer.editing?(original)
+
         offspring = Visualize.print_expr_gnd(original.as_d, expr)
         VisualPrint.new(original, offspring)
       end
 
       matchpi %{[theme]} do
+        continue if recognizer.editing?(original)
+
         ThemeMixin.new(original)
       end
 
       matchpi %{[argv]} do
+        continue if recognizer.editing?(original)
+
         ArgvLeaf.new(original)
       end
 
       matchpi %{[automaton (@src_ -> (visualize key_) -> @dst_)]} do
+        continue if recognizer.editing?(original)
+
         AutomatonVisualize.new(original, key, src, dst)
       end
 
       matchpi %{[automaton (@src_ -> (print key_) -> @dst_)]} do
+        continue if recognizer.editing?(original)
+
         AutomatonPrint.new(original, key, src, dst)
       end
 
       matchpi %{[automaton (@src_ @program_ -> (manipulate key_) -> @dst_)]} do
+        continue if recognizer.editing?(original)
+
         AutomatonManipulate.new(original, key, src, program, dst)
       end
 
-      matchpi %{[automaton ((not (%group inhibitors_ (%past @_ min: 0))) (@focus_ @charge_) @src_ -> (step key_) -> @retiring_ @dst_) _?]} do
+      matchpi %{[automaton ((not (%group inhibitors_ (%past @_ min: 0))) (@focus_ @charge_) @src_ -> (step key_) -> @dst_) _?]} do
+        continue if recognizer.editing?(original)
+
         last_wrote = original[2]?
-        AutomatonStep.new(original, key, inhibitors.items.to_readonly_slice(&.itself), focus, charge, src, retiring, dst, last_wrote)
+        AutomatonStep.new(original, key, inhibitors.items.to_readonly_slice(&.itself), focus, charge, src, dst, last_wrote)
       end
 
       matchpi %{[head_ _*]} do
@@ -3138,12 +3184,6 @@ module Ww::MxRack
   end
 
   struct ReprRecognizer < Rack::Recognizer
-    getter token : Term::Num
-
-    def initialize(@token)
-      super()
-    end
-
     def recognize!(original : Term) : Rack::Node
       node = MxRack.recognize!(self, original)
       if node.is_a?(Rack::IInert)
@@ -3159,7 +3199,7 @@ module Ww::MxRack
           %{(section _string _* ⍊ -open)},
           %{(supervisor (@_ @_ _ - @_) _* ⍊ -open)},
         ) do
-          continue if MxRack.editing?(original, @token)
+          continue if editing?(original)
 
           ReprGnd.new(node.original)
         end
@@ -3188,57 +3228,11 @@ module Ww::MxRack
     end
   end
 
-  def editor?(term : Term, token : Term::Num) : Bool
-    return false unless dict = term.as_d?
-    return false unless dict.itemsonly? && dict.itemsize == 2
-
-    head, _ = dict
-    return false unless head == SYM_IBEAM
-
-    _, candidate = dict
-    candidate == token
-  end
-
-  # :nodoc:
-  SYM_IBEAM = Term[:I]
-
-  # :nodoc:
-  SYM_EDITOR_SUMMARY = Term::Dict::Summary.of(Term.of(SYM_IBEAM))
-
-  # Returns `true` if there is at least one editor in *world*. This function inspects
-  # *world* itself, its entries if it is a dict and so on, recursively.
-  def editing?(world : Term, token : Term::Num, limit : UInt32 = UInt32::MAX) : Bool
-    if limit.zero?
-      return false # not editing
-    end
-
-    unless dict = world.as_d?
-      return false # not editing
-    end
-
-    unless dict.probably_includes?(SYM_IBEAM)
-      return false # not editing
-    end
-
-    if editor?(world, token)
-      return true # editing
-    end
-
-    # Use guided descent to speed up search.
-    dict.each_entry(SYM_EDITOR_SUMMARY) do |_, value|
-      if editing?(value, token, limit - 1)
-        return true # editing
-      end
-    end
-
-    false # not editing
-  end
-
   defrecord ReprContext,
     distill : Visualize::DistillContext,
     components : Visualize::ComponentArray,
     hg : Rack::Hypergraph,
-    token : Term::Num
+    recognizer : Rack::Recognizer
 
   def repr(ctx : ReprContext, id : NodeId, node : Rack::IInert) : Term
     Term.of(:inert, node.original)
@@ -3256,34 +3250,14 @@ module Ww::MxRack
     repr(ctx, id, node.successor)
   end
 
-  def term_follow?(node : Rack::ICircuit, addr : Rack::NodeAddr) : Rack::Node?
-    addr.each do |step|
-      loop do
-        case node
-        in Rack::IInert, Rack::IGnd, Rack::Mixture
-          return
-        in Rack::Scope, Rack::Guard
-          node = node.successor
-          next
-        in Rack::IParent
-          node = node.fanout[step]? || return
-          break
-        end
-      end
-    end
-
-    node
-  end
-
   def repr(ctx : ReprContext, id : NodeId, node : Rack::IParent) : Term
     # If there is a passable path to this `widget` node, we visualize it. If there is
     # no such path (e.g. widget is inside a supervisor template), we simply render
     # the `widget` as a parent.
     pass do
       next unless node.is_a?(Widget)
-      next if editing?(node.original, ctx.token)
-      next unless widget = term_follow?(ctx.hg.root, id.addr)
-      next unless widget.is_a?(Widget)
+      next if ctx.recognizer.editing?(node.original)
+      next unless widget = Widget.follow?(ctx.hg.root, id.addr)
 
       distilled_roots = Visualize.distill(ctx.distill, ctx.components, widget).to_readonly_slice do |root|
         Visualize::AutomatonIdStep.wrap(id.automaton, Visualize::AddrStep.wrap(id.addr, root))
@@ -3315,7 +3289,7 @@ module Ww::MxRack
       commit.with(:reference, node.original)
 
       # Mark parents that contain the editor with editing: true.
-      if editing?(node.original, ctx.token)
+      if ctx.recognizer.editing?(node.original)
         commit.with(:editing, true)
       end
 
@@ -3337,7 +3311,7 @@ module Ww::MxRack
     raise ArgumentError.new
   end
 
-  def repr(auid : AutomatonId, recognizer : Rack::Recognizer, repr_recognizer : Rack::Recognizer, distill : Visualize::DistillContext, token : Term::Num, world : Term) : Term
+  def repr(auid : AutomatonId, recognizer : Rack::Recognizer, repr_recognizer : Rack::Recognizer, distill : Visualize::DistillContext, world : Term) : Term
     root = recognizer.recognize_world(world)
     repr_root = repr_recognizer.recognize_world(world)
     if root.is_a?(Rack::Inert) || repr_root.is_a?(Rack::Inert)
@@ -3346,16 +3320,16 @@ module Ww::MxRack
 
     hg = Rack::Hypergraph.new(root)
     components = Visualize.components(root)
-    ctx = ReprContext.new(distill, components, hg, token)
+    ctx = ReprContext.new(distill, components, hg, repr_recognizer)
 
     repr = Term::Dict.build do |commit|
       commit << :root
       commit.with(:addr, Term[])
       commit.with(:reference, world.pairspart)
-      commit.with(:token, token)
+      commit.with(:token, repr_recognizer.token)
 
       # Mark parents that contain the editor with editing: true.
-      if editing?(world, token)
+      if repr_recognizer.editing?(world)
         commit.with(:editing, true)
       end
 
