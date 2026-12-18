@@ -1447,10 +1447,28 @@ module ::Ww::Rack
 
     def self.src?(term : Term) : Src?
       Term.case(term) do
+        # |@ rack.alias.src
+        #
+        # |@pattern
+        # @edge_
+        #
+        # |@block
+        # A direct alias for *edge*. It doesn't matter whether the place at *edge*
+        # is occupied or empty. All reads and writes are forwarded.
         matchpi %{@_} do
           DirectSrc.new(term)
         end
 
+        # |@ rack.alias.src
+        #
+        # |@pattern
+        # (some @edge_)
+        #
+        # |@block
+        # A conditional alias for *edge*. The place at *edge* must be occupied
+        # for the alias to be active. All reads and writes will be forwarded.
+        # If a write clears the place at *edge*, this will render the alias
+        # inactive in subsequent frames.
         matchpi %{(some @edge_)} do
           SomeSrc.new(edge)
         end
@@ -4337,6 +4355,50 @@ module ::Ww::Rack
         Group.new(original.as_d, NodeFanout.new(children, range))
       end
 
+      # |@ rack.probe
+      #
+      # |@pattern
+      # [probe children_*]
+      #
+      # |@key children rack
+      # Zero or more child nodes.
+      #
+      # |@summary
+      # A group-like node that helps to debug the circuit.
+      #
+      # |@block
+      # `probe`s are picked up by Rack "shells" to let you print only the parts
+      # of your circuit that interest you, instead of dumping the entire circuit
+      # and leaving you to figure things out.
+      #
+      # The metaphor is that of an electrical probe: you attach it to parts
+      # of the circuit that you're interested in observing, and get live
+      # readouts of what's happening there.
+      #
+      # For Rack, `probe` acts like `rack.group`. Rack "shells" such as irack
+      # and MxRack "pick up" probes when they are configured appropriately (usually
+      # by passing the `--probe` flag). They then print `probe` nodes in
+      # the terminal instead of printing the entire circuit.
+      #
+      # |@example
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (probe
+      #   (cell @x 100))
+      # (cell @y)
+      # (feed @x @y @x)
+      #
+      # ;; Prints in the terminal for Frame 1:
+      #
+      # (probe (cell @x))
+      #
+      # ;; Prints in the terminal for Frame 2:
+      #
+      # (probe (cell @x 100))
+      #
+      # ;; ...
+      # ```
       matchpi %{[probe _*]} do
         # rack.probe can be edited live. We don't disable it.
 
@@ -4738,6 +4800,138 @@ module ::Ww::Rack
 
         Parity.new(original, lhs, rhs, template, templateQ, backsys)
       end
+
+      # |@ rack.alias
+      #
+      # |@pattern
+      # [alias src_ @tgt_]
+      # [alias (not inhibitors_*) src_ @tgt_]
+      #
+      # |@key src rack.alias.src
+      # Specifies the source place.
+      #
+      # |@key tgt rack.edge
+      # Specifies the target edge (name of the alias).
+      #
+      # |@key inhibitors rack.edge
+      # A list of zero or more edges whose occupancy should inhibit the `alias` node
+      # (render it inactive for that frame).
+      #
+      # |@summary
+      # A primitive for introducing place edge indirection.
+      #
+      # |@block
+      # Defines directly or conditionally an *alias* of a place edge, which lets you
+      # refer to multiple things (predominantly mutually exclusive things) under
+      # one name.
+      #
+      # An alternative explanation is that aliases introduce indirection without
+      # needing to introduce actual intermediate places.
+      #
+      # |@example
+      # The simplest kind of alias is the *direct* one:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (cell @x 100)
+      # (cell @y)
+      # (alias @x @x-alias)
+      # (feed @x-alias @y @x-alias)
+      #
+      # ;; Frame 1
+      #
+      # (cell @x)
+      # (cell @y 100)
+      # (alias @x @x-alias)
+      # (feed @x-alias @y @x-alias)
+      #
+      # ;; Frame 2
+      #
+      # (cell @x 100)
+      # (cell @y)
+      # (alias @x @x-alias)
+      # (feed @x-alias @y @x-alias)
+      #
+      # ;; ...
+      # ```
+      #
+      # Aliases may require that the source place is occupied:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (cell @x 100)
+      # (cell @y)
+      # (alias (some @x) @x-alias)
+      # (feed @x-alias @y @x-alias)
+      #
+      # ;; Frame 1
+      #
+      # (cell @x)
+      # (cell @y 100)
+      # (alias (some @x) @x-alias)
+      # (feed @x-alias @y @x-alias)
+      # ```
+      #
+      # This example terminates because the alias is no longer active in Frame 1.
+      # `@x` is empty, and the alias requires there to be `(some @x)`. So the alias
+      # is disabled. Thus, nothing can make progress in Frame 1.
+      #
+      # An alias can have places whose occupancy it is inhibited by. Inhibitors are
+      # important in defining mutually exclusive aliases.
+      #
+      # The following is a *conflict* (multiple definitions of `@a`) because
+      # the second alias is too unrestricted. Consider the following. The first
+      # alias disables itself if `@y` is occupied. So if `@y` is empty, the first
+      # alias is active. The second alias is always active — it's just a direct link
+      # to `@y`. So in case `@y` is empty, both aliases are active. This is a conflict,
+      # so `@a` remains undefined.
+      #
+      # ```wwml
+      # (alias (not @y) @x @a)
+      # (alias @y @a)
+      # ```
+      #
+      # On the other hand, the following works:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (alias (not @y) @x @a)
+      # (alias (some @y) @a)
+      # (discard @a)
+      #
+      # (cell @x 100)
+      # (cell @y)
+      #
+      # ;; Frame 1
+      #
+      # ;; ...
+      # (cell @x)
+      # (cell @y)
+      # ```
+      #
+      # Here, `@x` acts as a "fallback" for `@y`. While `@y` is empty, `@x` catches
+      # all writes and clears to `@a`. When `@y` becomes occupied, `@a` immediately
+      # switches its definition to it.
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (alias (not @y) @x @a)
+      # (alias (some @y) @a)
+      # (discard @a)
+      #
+      # (cell @x)
+      # (cell @y 100)
+      #
+      # ;; Frame 1
+      #
+      # ;; ...
+      # (cell @x)
+      # (cell @y)
+      # ```
 
       matchpi %{[alias srcQ_ @tgt_]} do
         continue if recognizer.editing?(original)

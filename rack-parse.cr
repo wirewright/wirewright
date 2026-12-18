@@ -1,9 +1,6 @@
 require "benchmark"
 require "./src/wirewright"
 
-# - Write docs for `rack.alias`.
-# - Write docs for `rack.probe`.
-#
 # - (med) tspace: sensor many
 # - (med) tspace: sensor queue
 # - (med) tspace: sensor journal
