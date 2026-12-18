@@ -2015,7 +2015,7 @@ module Ww::Rack
       # |@pattern
       # [sensor (tspace_ pattern_)]
       # [sensor (tspace_ pattern_) percept_]
-      matchpi %{[sensor (_ _)]} do
+      matchpi %{[sensor (_ _)]} do # x
         D7.gnd(node)
       end
 
@@ -2039,7 +2039,7 @@ module Ww::Rack
       #
       # |@pattern
       # [sensor (view tspace_ pattern_) percepts_*]
-      matchpi %{[sensor (view _ _) _*]} do
+      matchpi %{[sensor (view _ _) _*]} do # x
         D7.gnd(node)
       end
 
@@ -2056,12 +2056,12 @@ module Ww::Rack
       # |@pattern
       # [appearance tspace_]
       # [appearance tspace_ value_]
-      matchpi %{[appearance _ _]} do
+      matchpi %{[appearance _ _]} do # x
         D7.gnd(node)
       end
 
       # |@ rack.surface
-      matchpi %{[surface storage←[cell @_] [sensor (_ _) _]]} do
+      matchpi %{[surface storage←[cell @_] [sensor (_ _) _]]} do # x
         mix0 = storage
         D7.mixture(node, mix0) do |mix1|
           Term.morph(node, {1, mix1})
@@ -2077,7 +2077,7 @@ module Ww::Rack
       end
 
       # |@ rack.surface
-      matchpi %{[surface storage←[cell @_] [sensor (view _ _) _]]} do
+      matchpi %{[surface storage←[cell @_] [sensor (view _ _) _]]} do # x
         mix0 = storage
         D7.mixture(node, mix0) do |mix1|
           Term.morph(node, {1, mix1})

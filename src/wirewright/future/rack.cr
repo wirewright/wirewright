@@ -430,6 +430,14 @@ module ::Ww::Rack
     SigSlotOccupied
     SigTemplateLeaf
 
+    SigSensorView
+    SigSensorViewTemplate
+    SigSensorSingle
+    SigSensorSingleTemplate
+
+    SigAppearanceSelfStanding
+    SigAppearanceDependent
+
     # Unfortunately, Crystal doesn't allow us to extend Flags enums from MxRack,
     # so we have to use this...
     {% if flag?(:neomxrack) %}
@@ -472,18 +480,66 @@ module ::Ww::Rack
     {% end %}
   end
 
-  struct EdgeRoster
+  struct TermSet64
+    # :nodoc:
+    def initialize(@blk : UInt64)
+    end
+
+    # Constructs an empty term set.
+    def self.new : TermSet64
+      new(0u64)
+    end
+
+    # :nodoc:
+    def set?(bit_index : UInt64) : Bool
+      (@blk & (1u64 << bit_index)) > 0
+    end
+
+    # :nodoc:
+    def set(bit_index : UInt64) : TermSet64
+      TermSet64.new(@blk | (1u64 << bit_index))
+    end
+
+    # Returns `true` if term set probably contains *term*.
+    def probably_includes?(term : Term) : Bool
+      digest = Term.hashcode(term)
+      bit_index0 = (digest >> 32) % 64            # msb 32 bits -> 0-63
+      bit_index1 = (digest & 0xffff_ffffu64) % 64 # lsb 32 bits -> 0-63
+      set?(bit_index0) && set?(bit_index1)
+    end
+
+    # Returns the union of two term sets.
+    def |(other : TermSet64) : TermSet64
+      TermSet64.new(@blk | other.@blk)
+    end
+
+    # Adds *term* to term set.
+    def add(term : Term) : TermSet64
+      digest = Term.hashcode(term)
+      bit_index0 = (digest >> 32) % 64            # msb 32 bits -> 0-63
+      bit_index1 = (digest & 0xffff_ffffu64) % 64 # lsb 32 bits -> 0-63
+      set(bit_index0).set(bit_index1)
+    end
+
+    def inspect(io)
+      io << "TermSet64["
+      @blk.to_s(io, base: 16, precision: 16)
+      io << "]"
+    end
+  end
+
+  struct TermSet256
     # :nodoc:
     def initialize(@blks : UInt64[4])
     end
 
-    # Constructs an empty edge roster.
-    def self.new : EdgeRoster
+    # Constructs an empty term set.
+    def self.new : TermSet256
       new(StaticArray[0u64, 0u64, 0u64, 0u64])
     end
 
     # :nodoc:
-    def set?(bit_index : UInt32) : Bool
+    def set?(bit_index : UInt64) : Bool
       blki = bit_index & 0b11u32
       biti = bit_index >> 2
       blk = @blks[blki]
@@ -491,25 +547,25 @@ module ::Ww::Rack
     end
 
     # :nodoc:
-    def set(bit_index : UInt32) : EdgeRoster
+    def set(bit_index : UInt64) : TermSet256
       blki = bit_index & 0b11u32
       biti = bit_index >> 2
       blks = @blks
       blks[blki] |= 1u64 << biti
-      EdgeRoster.new(blks)
+      TermSet256.new(blks)
     end
 
-    # Returns `true` if this roster probably contains *edge*.
-    def probably_includes?(edge : Term) : Bool
-      digest = Term.hashcode(edge)
-      bit_index0 = (digest & 0xffu64).to_u32
-      bit_index1 = ((digest >> 8) & 0xffu64).to_u32
+    # Returns `true` if term set probably contains *term*.
+    def probably_includes?(term : Term) : Bool
+      digest = Term.hashcode(term)
+      bit_index0 = digest & 0xffu64
+      bit_index1 = (digest >> 8) & 0xffu64
       set?(bit_index0) && set?(bit_index1)
     end
 
-    # Returns the union of two edge rosters.
-    def |(other : EdgeRoster) : EdgeRoster
-      EdgeRoster.new(
+    # Returns the union of two term sets.
+    def |(other : TermSet256) : TermSet256
+      TermSet256.new(
         StaticArray[
           @blks[0] | other.@blks[0],
           @blks[1] | other.@blks[1],
@@ -519,16 +575,16 @@ module ::Ww::Rack
       )
     end
 
-    # Adds *edge* to this roster.
-    def add(edge : Term) : EdgeRoster
-      digest = Term.hashcode(edge)
-      bit_index0 = (digest & 0xffu64).to_u32
-      bit_index1 = ((digest >> 8) & 0xffu64).to_u32
+    # Adds *term* to term set.
+    def add(term : Term) : TermSet256
+      digest = Term.hashcode(term)
+      bit_index0 = digest & 0xffu64
+      bit_index1 = (digest >> 8) & 0xffu64
       set(bit_index0).set(bit_index1)
     end
 
     def inspect(io)
-      io << "EdgeRoster["
+      io << "TermSet256["
       @blks.each do |blk|
         blk.to_s(io, base: 16, precision: 16)
       end
@@ -571,18 +627,20 @@ module ::Ww::Rack
     @summary : Summary? = nil
     @summary_lock : Sync::Mutex = Sync::Mutex.new
 
-    # Returns the summary of this node.
+    # :nodoc:
+    #
+    # WARNING: Do not call this outside of `Rack.summarize`.
     def summary : Summary
       @summary_lock.synchronize do
         @summary ||= begin
           signature = self.class.signature
 
-          roster = EdgeRoster.new
+          edges = TermSet256.new
           each_edge do |edge|
-            roster = roster.add(edge)
+            edges = edges.add(edge)
           end
 
-          Summary.with(content: signature, roster: roster)
+          Summary.with(content: signature, edges: edges)
         end
       end
     end
@@ -625,14 +683,14 @@ module ::Ww::Rack
       case scope
       in ScopeOpenExcept
         # We let local edges climb because there's no way we can subtract them
-        # from the edge roster (it's a Bloom filter-like thing).
+        # from the edge set (it's a Bloom filter-like thing).
       in ScopeClosedExcept
         # We need to translate the roster.
-        roster = EdgeRoster.new
+        edges = TermSet256.new
         scope.bindings.each_entry do |interior, exterior|
-          roster = roster.add(exterior)
+          edges = edges.add(exterior)
         end
-        summary = summary.copy_with(roster: roster)
+        summary = summary.copy_with(edges: edges)
       end
 
       # Scopes convert unscoped rules into scoped ones.
@@ -3492,6 +3550,223 @@ module ::Ww::Rack
     end
   end
 
+  # Representations of `rack.sensor` nodes.
+  abstract class Sensor
+    include IGnd
+
+    getter original : Term
+    getter tspace : Term
+    getter pattern : M1::Op::Any
+
+    def initialize(@original, @tspace, @pattern)
+    end
+
+    def self.signature : NodeSignature
+      Single.signature | SingleTemplate.signature | View.signature | ViewTemplate.signature
+    end
+
+    def self.each(root : Root, &fn : Sensor, NodeAddr ->) : Nil
+      Rack.walk(root, Sensor) do |appearance, addr|
+        fn.call(appearance, addr)
+        true # continue
+      end
+    end
+
+    defrecord StagingStimulus,
+      percept : Term,
+      features : Term::Dict
+
+    defrecord Stimulus,
+      percept : Term,
+      features : Term::Dict,
+      clear : -> Txn
+
+    def self.match?(pattern : M1::Op::Any, value : Term) : StagingStimulus?
+      return unless M1.probably_matches?(pattern, value)
+      return unless env = M1.match?(Term[], pattern, value)
+
+      if env.empty?
+        # If pattern makes no captures, percept is the matchee.
+        StagingStimulus.new(value, env)
+      elsif env.size == 1
+        # If pattern makes one capture, percept is the value of that capture.
+        _, match = env.ee.first
+        StagingStimulus.new(match, env)
+      else
+        # If pattern makes many captures, percept is the env itself.
+        StagingStimulus.new(Term.of(env), env)
+      end
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    class Single < Sensor
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorSingle
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
+
+    class SingleTemplate < Sensor
+      getter tgt : Term
+      getter template : Alloy::CompiledTemplate
+
+      def initialize(@original, @tspace, @pattern, @tgt, @template)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorSingleTemplate
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield tgt
+      end
+    end
+
+    class View < Sensor
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorView
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
+
+    class ViewTemplate < Sensor
+      getter tgt : Term
+      getter template : Alloy::CompiledTemplate
+
+      def initialize(@original, @tspace, @pattern, @tgt, @template)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorViewTemplate
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield tgt
+      end
+    end
+  end
+
+  # Representations of `rack.appearance` nodes.
+  abstract class Appearance
+    include IGnd
+
+    getter original : Term
+    getter tspace : Term
+
+    def initialize(@original, @tspace)
+    end
+
+    def self.signature : NodeSignature
+      SelfStanding.signature | Dependent.signature
+    end
+
+    # :nodoc:
+    defrecord StimulateContext, hg : Hypergraph, sensor : Sensor, fn : Sensor::Stimulus ->
+
+    # Attempts to stimulate *ctx*'s sensor using the given self-standing *appearance*.
+    private def self.stimulate_leaf(ctx : StimulateContext, addr : Rack::NodeAddr, appearance : Appearance::SelfStanding) : Nil
+      return unless staging_stimulus = Sensor.match?(ctx.sensor.pattern, appearance.value)
+
+      clear = -> do
+        # (appearance _ ⏏_⏏) -> (appearance _)
+        Rack.txn(NodeRef.new(addr, appearance), {2, nil}).as(Txn)
+      end
+
+      stimulus = Sensor::Stimulus.new(staging_stimulus.percept, staging_stimulus.features, clear)
+      ctx.fn.call(stimulus)
+    end
+
+    # Attempts to stimulate *ctx*'s sensor using the given dependent *appearance*.
+    private def self.stimulate_leaf(ctx : StimulateContext, addr : Rack::NodeAddr, appearance : Appearance::Dependent) : Nil
+      return unless src = ctx.hg.occupied_place?(addr, appearance.src)
+      return unless staging_stimulus = Sensor.match?(ctx.sensor.pattern, src.value)
+
+      clear = -> do
+        src.write(Term.rep)
+      end
+
+      stimulus = Sensor::Stimulus.new(staging_stimulus.percept, staging_stimulus.features, clear)
+      ctx.fn.call(stimulus)
+    end
+
+    def self.stimulate(ctx : StimulateContext, addr : Rack::NodeAddr, node : Node) : Nil
+      if node.is_a?(Appearance)
+        return unless ctx.sensor.tspace == node.tspace
+
+        stimulate_leaf(ctx, addr, node)
+        return
+      end
+
+      case node
+      in IInert, IGnd
+      in Mixture, Scope
+        stimulate(ctx, addr, node.successor)
+      in IParent, Guard
+        summary = Rack.summarize(node)
+        return unless summary.includes?(Appearance)
+        return unless summary.tspaces.probably_includes?(ctx.sensor.tspace)
+
+        case node
+        in IParent
+          node.fanout.each_node_with_key do |child, key|
+            stimulate(ctx, addr.append(key), child)
+          end
+        in Guard
+          return unless node.passable?(ctx.hg, addr)
+
+          stimulate(ctx, addr, node.successor)
+        end
+      end
+    end
+
+    def self.stimulate(root : Root, matching sensor : Sensor, &fn : Sensor::Stimulus ->) : Nil
+      hg = Hypergraph.new(root)
+      ctx = StimulateContext.new(hg, sensor, fn)
+      addr = NodeAddr.empty
+      stimulate(ctx, addr, root)
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    class SelfStanding < Appearance
+      getter value : Term
+
+      def initialize(@original, @tspace, @value)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigAppearanceSelfStanding
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
+
+    class Dependent < Appearance
+      getter src : Term
+
+      def initialize(@original, @tspace, @src)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigAppearanceDependent
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield src
+      end
+    end
+  end
+
   # Represents the toplevel circuit.
   defcase Root, original_dict : Term::Dict, fanout : NodeFanout, includes: {ICircuit}
 
@@ -3511,7 +3786,8 @@ module ::Ww::Rack
   defrecord Summary,
     content : NodeSignature,
     toplevel_rule_digest : UInt64,
-    roster : EdgeRoster,
+    tspaces : TermSet64,
+    edges : TermSet256,
     maxlevel : UInt32,
     copying: true
 
@@ -3522,7 +3798,8 @@ module ::Ww::Rack
       new(
         maxlevel: 0u32,
         content: NodeSignature::None,
-        roster: EdgeRoster.new,
+        tspaces: TermSet64.new,
+        edges: TermSet256.new,
         toplevel_rule_digest: 0u64,
       )
     end
@@ -3534,7 +3811,8 @@ module ::Ww::Rack
     def self.union(a : Summary, b : Summary) : Summary
       maxlevel = Math.max(a.maxlevel, b.maxlevel)
       content = a.content | b.content
-      roster = a.roster | b.roster
+      tspaces = a.tspaces | b.tspaces
+      edges = a.edges | b.edges
       # NOTE: In theory we should combine with an unordered operator here, but I'm
       # afraid the result isn't going to be particularly strong. We don't use strong
       # hashes to begin with -- for now -- so using something commutative here is
@@ -3542,7 +3820,7 @@ module ::Ww::Rack
       # there are very few rules -- their number isn't expected to exceed thousands --
       # we still want to have an OK hash here.
       toplevel_rule_digest = Int.mix(a.toplevel_rule_digest, b.toplevel_rule_digest)
-      new(content, toplevel_rule_digest, roster, maxlevel)
+      new(content, toplevel_rule_digest, tspaces, edges, maxlevel)
     end
 
     def includes?(cls : T.class) forall T
@@ -3552,7 +3830,7 @@ module ::Ww::Rack
     def probably_includes?(cls : T.class, edge : Term) forall T
       signature = T.signature
       return false if (@content & signature).none?
-      return false unless @roster.probably_includes?(edge)
+      return false unless @edges.probably_includes?(edge)
 
       true
     end
@@ -3563,14 +3841,18 @@ module ::Ww::Rack
   end
 
   def summarize(node : Rule) : Summary
-    signature = node.class.signature
-    roster = EdgeRoster.new # Rules don't participate in any edge
+    # Extend cached summary.
+    node.summary.copy_with(toplevel_rule_digest: node.digest)
+  end
 
-    Summary.with(
-      content: signature,
-      roster: roster,
-      toplevel_rule_digest: node.digest,
-    )
+  def summarize(node : Sensor) : Summary
+    # Extend cached summary.
+    node.summary.copy_with(tspaces: node.summary.tspaces | TermSet64.new.add(node.tspace))
+  end
+
+  def summarize(node : Appearance) : Summary
+    # Extend cached summary.
+    node.summary.copy_with(tspaces: node.summary.tspaces | TermSet64.new.add(node.tspace))
   end
 
   def summarize(node : IGnd) : Summary
@@ -3583,7 +3865,6 @@ module ::Ww::Rack
 
   def summarize(node : Scope) : Summary
     node.summary # Use cached summary for performance
-
   end
 
   def summarize(node : ICircuit) : Summary
@@ -5057,6 +5338,36 @@ module ::Ww::Rack
         templateQ = Term.morph(original, {0, :group})
         template = Alloy.compile(Alloy.recognize(templateQ))
         TemplateLeaf.new(original, template)
+      end
+
+      matchpi %{[sensor (view tspace_ patternQ_) _*]} do
+        pattern = M1.operator(patternQ)
+        Sensor::View.new(original, tspace, pattern)
+      end
+
+      matchpi %{[sensor (view tspace_ patternQ_ @tgt_) templateQ_]} do
+        pattern = M1.operator(patternQ)
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        Sensor::ViewTemplate.new(original, tspace, pattern, tgt, template)
+      end
+
+      matchpi %{[sensor (tspace_ patternQ_)]} do
+        pattern = M1.operator(patternQ)
+        Sensor::Single.new(original, tspace, pattern)
+      end
+
+      matchpi %{[sensor (tspace_ patternQ_ @tgt_) templateQ_]} do
+        pattern = M1.operator(patternQ)
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        Sensor::SingleTemplate.new(original, tspace, pattern, tgt, template)
+      end
+
+      matchpi %{[appearance (tspace_ @src_)]} do
+        Appearance::Dependent.new(original, tspace, src)
+      end
+
+      matchpi %{[appearance tspace_ value_]} do
+        Appearance::SelfStanding.new(original, tspace, value)
       end
 
       otherwise do
@@ -7176,6 +7487,102 @@ module ::Ww::Rack
     end
   end
 
+  # Performs one _t_ermspace _step_ on *world*. Returns the resulting world.
+  #
+  # During a termspace step, sensors exchange values with appearances.
+  def tstep(recognizer : Recognizer, world : Term) : Term
+    root = recognizer.recognize_world(world)
+    if root.is_a?(Inert)
+      return world
+    end
+
+    summary = summarize(root)
+    unless summary.includes?(Sensor)
+      return world
+    end
+
+    stimuli = [] of {NodeRef(Sensor), Array(Sensor::Stimulus)}
+
+    # NOTE: Obviously this is a very naive solution, since it requires us to walk
+    # through all sensors in the circuit. For transfer sensors this isn't a problem,
+    # but for view sensors it is. Re-scanning all view sensors and rebuilding their
+    # views all the time is rather bad.
+    Sensor.each(root) do |sensor, addr|
+      bucket = [] of Sensor::Stimulus
+      Appearance.stimulate(root, matching: sensor) do |stimulus|
+        bucket << stimulus
+      end
+
+      if bucket.empty?
+        # The following types of sensors can be skipped if they don't perceive
+        # anything during this frame.
+        next if sensor.is_a?(Sensor::Single)
+      end
+
+      stimuli << {NodeRef.new(addr, sensor), bucket}
+    end
+
+    if stimuli.empty?
+      return world
+    end
+
+    hg = Hypergraph.new(root)
+    txns = [] of Txn
+
+    # Deliver stimuli.
+    stimuli.each do |sensor, bucket|
+      case node = sensor.node
+      when Sensor::Single
+        next unless stimulus = bucket.single?
+
+        txns << txn(
+          # (sensor tspace_ ⏏)
+          txn(sensor, {2, stimulus.percept}),
+          stimulus.clear.call,
+        )
+      when Sensor::SingleTemplate
+        next unless stimulus = bucket.single?
+        next unless target = hg.empty_place?(sensor.addr, node.tgt)
+
+        instance_rep = Alloy.render_rep(node.template, locals: stimulus.features)
+        txns << txn(target.write(instance_rep), stimulus.clear.call)
+      when Sensor::View
+        view = Term::Dict.build do |commit|
+          bucket.each do |stimulus|
+            commit << stimulus.percept
+          end
+        end
+
+        txns << txn(sensor, {2, view})
+      when Sensor::ViewTemplate
+        next unless target = hg.place?(sensor.addr, node.tgt)
+
+        view = Term::Dict.build do |commit|
+          bucket.each do |stimulus|
+            instance_rep = Alloy.render_rep(node.template, locals: stimulus.features)
+            commit.concat(instance_rep)
+          end
+        end
+
+        txns << target.write(Term.rep_of(view))
+      end
+    end
+
+    if txns.empty?
+      return world
+    end
+
+    # Merge transactions so that we have one final patch that we can apply
+    # to the circuit.
+    patch = merge(hg, txns)
+    if patch.empty?
+      return world
+    end
+
+    router = NodeAddrRouter.build(patch, &.itself)
+    apply(root, router)
+  end
+
   def step(recognizer : Recognizer, world : Term, & : Hypergraph, Array(Txn) ->) : {Slice(Frame | Subframe), Term}
     root = recognizer.recognize_world(world)
     if root.is_a?(Inert)
@@ -7273,12 +7680,18 @@ module ::Ww::Rack
     ctx.epoch do |epoch|
       _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
 
+      world1 = tstep(recognizer, world)
+      unless world == world1
+        _, world1 = step(recognizer, world1) { |hg, txns| repair(hg, txns) }
+        history << Subframe.new(world1)
+        world = world1
+      end
+
       subframes, world = step(recognizer, world) do |hg, txns|
         advance.each do |fn|
           fn.call(epoch, hg, txns)
         end
       end
-
       _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
 
       history.concat(subframes)
@@ -7847,14 +8260,14 @@ module ::Ww::Rack
     defrecord Wait, deadline : Time::Instant?, smart: true
     defrecord Halt
 
-    enum DisplayMode
+    enum Grain
       Frames
       Subframes
     end
 
     @displayed : Term
 
-    def initialize(@signal : BlockingSignal, @display_mode : DisplayMode, @measure : Bool = false)
+    def initialize(@signal : BlockingSignal, @grain : Grain, @measure : Bool = false)
       # Generate a token they won't be able to guess. Yeah, the whole approach is
       # pretty gnarly, I agree.
       token = Term[Random::Secure.rand(UInt64)]
@@ -7868,9 +8281,9 @@ module ::Ww::Rack
       @epoch = 0u64
     end
 
-    def self.new : Simulator
+    def self.new(grain : Grain = :frames) : Simulator
       signal = BlockingSignal.new
-      new(signal, :frames)
+      new(signal, grain)
     end
 
     private def measure(&)
@@ -7945,7 +8358,7 @@ module ::Ww::Rack
       # any progress on its own. Note that we check all frames to avoid ABA. Although
       # I don't know whether ABA matters here...
       unless frameseq.all? { |frame| frame.world == world }
-        case @display_mode
+        case @grain
         in .frames?
           fusedseq = Rack.fuse(@recognizer, @displayed, frameseq) do |frame|
             frame.is_a?(Frame) ? frame.world : nil
@@ -8024,7 +8437,7 @@ module ::Ww::Rack
     end
 
     # Blocks until all subordinate background tasks / workers and so on terminate.
-    # Part of a proper Simulator teardown routine.
+    # Part of a well-formed Simulator teardown routine.
     def sync : Nil
       @ctx.sync
     end
