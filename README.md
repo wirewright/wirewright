@@ -462,13 +462,19 @@ The relevant ideas come mainly from the field of *cybernetics*. My thinking appe
 
 Another bunch of ideas comes from cellular automata, in particular from Stephen Wolfram's A New Kind of Science book and his Physics Project.
 
+There are considerable similarities with so-called propagators (see The Art of the Propagator).
+
 Some inspiration is coming from the work of Michael Levin, and also Joscha Bach.
 
-Complex systems and systems theory and philosophy are also quite relevant. Wirewright's notion of a *world* or a *circuit* is very similar if not the same as the notion of a *system* in the most general sense of the word; although an important difference is, I think, the fact that a system's behavior is determined by its composition more than any imposed *laws* (as in laws of physics); although of course laws act as the thing that "evaluates" or time-steps the system eventually. Put plainly, a *world* in Wirewright's sense is matter under law; whereas a system is more like a set of interacting components.
+Complex systems and systems theory and philosophy appear relevant. Wirewright's notion of a *world* or a *circuit* is very similar if not the same as the notion of a *system* in the most general sense of the word; although an important difference is, I think, the fact that a system's behavior is determined by its composition more than any imposed *laws* (as in laws of physics); although of course laws act as the thing that "evaluates" or time-steps the system eventually. Put plainly, a *world* in Wirewright's sense is matter under law; whereas a system is more like a set of interacting components.
+
+On the side of philosophy, Wirewright appears (to my untrained eye) to be aligned with what is called the "non-reductive physicalism" approach to the mind-body problem -- if one applies Wirewright's "worldview" onto the latter, that is.
 
 Bret Victor demonstrated what interactivity means, and Wirewright tries to follow his advice.
 
-*Obviously* I must reference Casey Muratori and Jonathan Blow. The ideas of Alan Key have proved useful as well.
+*Obviously* I must reference Casey Muratori and Jonathan Blow.
+
+The ideas of Alan Key have proved useful as well.
 
 The *term* side of the project and the project's focus on immutability are greatly inspired by the work and talks of Rich Hickey.
 
