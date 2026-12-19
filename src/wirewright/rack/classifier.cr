@@ -2023,7 +2023,7 @@ module Ww::Rack
       #
       # |@pattern
       # [sensor (many tspace_ pattern_) percepts_*]
-      matchpi %{[sensor (many _ _)]} do
+      matchpi %{[sensor (many _ _)]} do # x
         D7.gnd(node)
       end
 
@@ -2031,7 +2031,7 @@ module Ww::Rack
       #
       # |@pattern
       # [sensor (queue tspace_ pattern_) percepts_*]
-      matchpi %{[sensor (queue _ _) _*]} do
+      matchpi %{[sensor (queue _ _) _*]} do # x
         D7.gnd(node)
       end
 
@@ -2047,7 +2047,7 @@ module Ww::Rack
       #
       # |@pattern
       # [sensor (journal tspace_ pattern_) events_*]
-      matchpi %{[sensor (journal _ _) _*]} do
+      matchpi %{[sensor (journal _ _) _*]} do # x
         D7.gnd(node)
       end
 

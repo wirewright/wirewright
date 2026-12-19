@@ -115,44 +115,48 @@
 (group
   (rack
     (frame
-      (sensor (many Ta _))
+      (sensor (batch Ta _))
       (appearance Ta 100)
       (appearance Ta 200)
       (appearance Ta 300)
       (appearance Tb)
       (appearance Tb 400))
+
     (frame
-      (sensor (many Ta _) 100 200 300)
+      (sensor (batch Ta _) (100 200 300))
       (appearance Ta)
       (appearance Ta)
       (appearance Ta)
       (appearance Tb)
       (appearance Tb 400))
+
     end)
 
   (rack
     (frame
-      (sensor (many Ta _))
-      (sensor (many Tb _))
-      (sensor (many Tc _))
-      (sensor (many Td _))
+      (sensor (batch Ta _))
+      (sensor (batch Tb _))
+      (sensor (batch Tc _))
+      (sensor (batch Td _))
       (appearance Ta 100)
       (appearance Ta 200)
       (appearance Ta 300)
       (appearance Tb)
       (appearance Tb 400)
       (appearance Tc))
+
     (frame
-      (sensor (many Ta _) 100 200 300)
-      (sensor (many Tb _) 400)
-      (sensor (many Tc _))
-      (sensor (many Td _))
+      (sensor (batch Ta _) (100 200 300))
+      (sensor (batch Tb _) (400))
+      (sensor (batch Tc _))
+      (sensor (batch Td _))
       (appearance Ta)
       (appearance Ta)
       (appearance Ta)
       (appearance Tb)
       (appearance Tb)
       (appearance Tc))
+
     end))
 
 ;; Elementary view sensor.
@@ -165,90 +169,122 @@
     (appearance Tc 200)
     (appearance Tc 300)
     (appearance Tc 400))
+
   (frame
-    (sensor (view Ta _))
-    (sensor (view Tb _) 100)
-    (sensor (view Tc _) 200 300 400)
+    (sensor (view Ta _) ())
+    (sensor (view Tb _) (100))
+    (sensor (view Tc _) (200 300 400))
     (appearance Tb 100)
     (appearance Tc 200)
     (appearance Tc 300)
     (appearance Tc 400))
+
   end)
 
 ;; All sensors combined on the same termspace, same appearance (single confused).
 (rack
   (frame
     (sensor (T _))
-    (sensor (many T _))
+    (sensor (batch T _))
     (sensor (view T _))
     (appearance T 100)
     (appearance T 200)
     (appearance T 300))
+
   (frame
     (sensor (T _))
-    (sensor (many T _) 100 200 300)
-    (sensor (view T _) 100 200 300)
+    (sensor (batch T _) (100 200 300))
+    (sensor (view T _) (100 200 300))
     (appearance T)
     (appearance T)
     (appearance T))
+
   (frame
     (sensor (T _))
-    (sensor (many T _) 100 200 300)
-    (sensor (view T _))
+    (sensor (batch T _) (100 200 300))
+    (sensor (view T _) ())
     (appearance T)
     (appearance T)
     (appearance T))
+
   end)
 
-;; All sensors combined on the same termspace, same appearance (single consensus).
+;; All sensors combined on the same termspace, same appearance.
 (rack
   (frame
     (sensor (T _))
-    (sensor (many T _))
+    (sensor (batch T _))
     (sensor (view T _))
     (appearance T 100)
     (appearance T 100)
-    (appearance T 100))
+    (appearance T 100)
+    (delay 1 (appearance T 200)))
+
   (frame
-    (sensor (T _) 100)
-    (sensor (many T _) 100 100 100)
-    (sensor (view T _) 100 100 100)
+    (sensor (T _))
+    (sensor (batch T _) (100 100 100))
+    (sensor (view T _) (100 100 100))
+    (appearance T)
+    (appearance T)
+    (appearance T)
+    (delay 1 (appearance T 200)))
+
+  (frame
+    (sensor (T _))
+    (sensor (batch T _) (100 100 100))
+    (sensor (view T _) (100 100 100))
+    (appearance T)
+    (appearance T)
+    (appearance T)
+    (appearance T 200))
+
+  (frame
+    (sensor (T _) 200)
+    (sensor (batch T _) (100 100 100))
+    (sensor (view T _) (200))
+    (appearance T)
     (appearance T)
     (appearance T)
     (appearance T))
+
   (frame
-    (sensor (T _) 100)
-    (sensor (many T _) 100 100 100)
-    (sensor (view T _))
+    (sensor (T _) 200)
+    (sensor (batch T _) (100 100 100))
+    (sensor (view T _) ())
+    (appearance T)
     (appearance T)
     (appearance T)
     (appearance T))
+
   end)
 
 ;; All sensors combined on the same termspace, same appearance (single 1).
 (rack
   (frame
     (sensor (T _))
-    (sensor (many T _))
+    (sensor (batch T _))
     (sensor (view T _))
     (appearance T 100))
+
   (frame
     (sensor (T _) 100)
-    (sensor (many T _) 100)
-    (sensor (view T _) 100)
+    (sensor (batch T _) (100))
+    (sensor (view T _) (100))
     (appearance T))
+
   (frame
     (sensor (T _) 100)
-    (sensor (many T _) 100)
-    (sensor (view T _))
+    (sensor (batch T _) (100))
+    (sensor (view T _) ())
     (appearance T))
+
   end)
 
 ;; No captures makes the matchee the toplevel term in single, many, view sensors
 (rack
   (frame
     (sensor (Ta _))
-    (sensor (many Tb _))
+    (sensor (batch Tb _))
     (sensor (view Tc _))
     (appearance Ta 100)
     (group
@@ -259,10 +295,11 @@
       (appearance Tc 500)
       (appearance Tc 600)
       (appearance Tc 700)))
+
   (frame
     (sensor (Ta _) 100)
-    (sensor (many Tb _) 200 300 400)
-    (sensor (view Tc _) 500 600 700)
+    (sensor (batch Tb _) (200 300 400))
+    (sensor (view Tc _) (500 600 700))
     (appearance Ta)
     (group
       (appearance Tb)
@@ -272,13 +309,14 @@
       (appearance Tc 500)
       (appearance Tc 600)
       (appearance Tc 700)))
+
   end)
 
 ;; One capture makes its value the toplevel term in single, many, view sensors
 (rack
   (frame
     (sensor (Ta (n value_)))
-    (sensor (many Tb (n value_)))
+    (sensor (batch Tb (n value_)))
     (sensor (view Tc (n value_)))
     (appearance Ta (n 100))
     (group
@@ -289,10 +327,11 @@
       (appearance Tc (n 500))
       (appearance Tc (n 600))
       (appearance Tc (n 700))))
+
   (frame
     (sensor (Ta (n value_)) 100)
-    (sensor (many Tb (n value_)) 200 300 400)
-    (sensor (view Tc (n value_)) 500 600 700)
+    (sensor (batch Tb (n value_)) (200 300 400))
+    (sensor (view Tc (n value_)) (500 600 700))
     (appearance Ta)
     (group
       (appearance Tb)
@@ -302,13 +341,14 @@
       (appearance Tc (n 500))
       (appearance Tc (n 600))
       (appearance Tc (n 700))))
+
   end)
 
 ;; Many captures make the match env the toplevel term in single, many, view sensors
 (rack
   (frame
     (sensor (Ta (n a_ b_)))
-    (sensor (many Tb (n a_ b_)))
+    (sensor (batch Tb (n a_ b_)))
     (sensor (view Tc (n a_ b_)))
     (appearance Ta (n 100 200))
     (group
@@ -319,16 +359,17 @@
       (appearance Tc (n 900 10))
       (appearance Tc (n 20 30))
       (appearance Tc (n 40 50))))
+
   (frame
     (sensor (Ta (n a_ b_)) {a: 100, b: 200})
-    (sensor (many Tb (n a_ b_))
-      {a: 300, b: 400}
-      {a: 500, b: 600}
-      {a: 700, b: 800})
+    (sensor (batch Tb (n a_ b_))
+      ({a: 300, b: 400}
+       {a: 500, b: 600}
+       {a: 700, b: 800}))
     (sensor (view Tc (n a_ b_))
-      {a: 20, b: 30}
-      {a: 40, b: 50}
-      {a: 900, b: 10})
+      ({a: 20, b: 30}
+       {a: 40, b: 50}
+       {a: 900, b: 10}))
     (appearance Ta)
     (group
       (appearance Tb)
@@ -338,6 +379,7 @@
       (appearance Tc (n 900 10))
       (appearance Tc (n 20 30))
       (appearance Tc (n 40 50))))
+
   end)
 
 ;; Legacy: sensor-appearance chan M:1
@@ -388,47 +430,52 @@
 ;; Elementary surface single sensor
 (rack
   (frame
-    (surface (cell @value)
-      (sensor (local (±a ±b)) ^(+ a b)))
+    (cell @value)
+    (sensor (local (±a ±b) @value) ^(+ a b))
     (appearance local (100 200))
     (feed @value @dst)
     (cell @dst))
+
   (frame
-    (surface (cell @value 300)
-      (sensor (local (±a ±b)) ^(+ a b)))
+    (cell @value 300)
+    (sensor (local (±a ±b) @value) ^(+ a b))
     (appearance local)
     (feed @value @dst)
     (cell @dst))
+
   (frame
-    (surface (cell @value)
-      (sensor (local (±a ±b)) ^(+ a b)))
+    (cell @value)
+    (sensor (local (±a ±b) @value) ^(+ a b))
     (appearance local)
     (feed @value @dst)
     (cell @dst 300))
+
   end)
 
 ;; Surface single sensor (legacy: sensor-appearance chan parallel match)
 (rack
   (frame
     (module {}
-      (surface (cell @value)
-        (sensor (T ±n) ^(+ n 1))))
+      (cell @value)
+      (sensor (T ±n @value) ^(+ n 1)))
     (module {}
-      (surface (cell @value)
-        (sensor (T name_string)
-          ^"Hi, ⸢name⸣!")))
+      (cell @value)
+      (sensor (T name_string @value)
+        ^"Hi, ⸢name⸣!"))
     (module {} (appearance T "Alice"))
     (module {} (appearance T 100)))
+
   (frame
     (module {}
-      (surface (cell @value 101)
-        (sensor (T ±n) ^(+ n 1))))
+      (cell @value 101)
+      (sensor (T ±n @value) ^(+ n 1)))
     (module {}
-      (surface (cell @value "Hi, Alice!")
-        (sensor (T name_string)
-          ^"Hi, ⸢name⸣!")))
+      (cell @value "Hi, Alice!")
+      (sensor (T name_string @value)
+        ^"Hi, ⸢name⸣!"))
     (module {} (appearance T))
     (module {} (appearance T)))
+
   end)
 
 ;; Counter view
@@ -439,24 +486,34 @@
         (appearance T 0))
       (backsys @count ±n <> {n: ^(+ n 1)}))
     (module {} (sensor (view T _number))))
+
+  (frame
+    (module {}
+      (node (@count (appearance _ ±count))
+        (appearance T 0))
+      (backsys @count ±n <> {n: ^(+ n 1)}))
+    (module {} (sensor (view T _number) (0))))
+
   (frame
     (module {}
       (node (@count (appearance _ ±count))
         (appearance T 1))
       (backsys @count ±n <> {n: ^(+ n 1)}))
-    (module {} (sensor (view T _number) 0)))
+    (module {} (sensor (view T _number) (0))))
+
   (frame
     (module {}
       (node (@count (appearance _ ±count))
         (appearance T 2))
       (backsys @count ±n <> {n: ^(+ n 1)}))
-    (module {} (sensor (view T _number) 1)))
+    (module {} (sensor (view T _number) (1))))
+
   (frame
     (module {}
       (node (@count (appearance _ ±count))
         (appearance T 3))
       (backsys @count ±n <> {n: ^(+ n 1)}))
-    (module {} (sensor (view T _number) 2))))
+    (module {} (sensor (view T _number) (2)))))
   ;; ...
 
 ;; View sensor updates (1)
@@ -468,31 +525,45 @@
         (appearance T 100)))
     (delay 3
       (discard @appearance)))
+
   (frame
-    (sensor (view T _))
+    (sensor (view T _) ())
+    (delay 1
+      (node @appearance
+        (appearance T 100)))
+    (delay 3
+      (discard @appearance)))
+
+  (frame
+    (sensor (view T _) ())
     (node @appearance
       (appearance T 100))
     (delay 2
       (discard @appearance)))
+
   (frame
-    (sensor (view T _) 100)
+    (sensor (view T _) (100))
     (node @appearance
       (appearance T 100))
     (delay 1
       (discard @appearance)))
+
   (frame
-    (sensor (view T _) 100)
+    (sensor (view T _) (100))
     (node @appearance
       (appearance T 100))
     (discard @appearance))
+
   (frame
-    (sensor (view T _) 100)
+    (sensor (view T _) (100))
     (node @appearance)
     (discard @appearance))
+
   (frame
-    (sensor (view T _))
+    (sensor (view T _) ())
     (node @appearance)
     (discard @appearance))
+
   end)
 
 ;; Legacy: sensor-appearance queue flow
@@ -598,18 +669,24 @@
     (appearance T (l 3))
     (appearance T (r 4))
     (sensor (view T _)))
+
   (frame/tail
     (appearance T)
     (appearance T)
-    (sensor (view T _) (l 3) (r 4)))
+    (sensor (view T _) ((l 3) (r 4))))
+
   (frame/tail ;; computing sum...
-    (sensor (view T _) (l 3) (r 4)))
+    (sensor (view T _) ((l 3) (r 4))))
+
   (frame/tail ;; ready
-    (sensor (view T _) (sum 7)))
+    (sensor (view T _) ((sum 7))))
+
   (frame/tail ;; computing double, square
-    (sensor (view T _) (sum 7)))
+    (sensor (view T _) ((sum 7))))
+
   (frame/tail ;; ready
-    (sensor (view T _) (double 14) (square 49)))
+    (sensor (view T _) ((double 14) (square 49))))
+
   end)
 
 ;; Create sensor in response to sensor
@@ -659,7 +736,7 @@
       (feed @value @frag)
       (node @frag))
 
-    (sensor (many T _number))
+    (sensor (batch T _number))
     (appearance T (appearance T 100)))
 
   (frame
@@ -677,7 +754,7 @@
       (feed @value @frag)
       (node @frag))
 
-    (sensor (many T _number))
+    (sensor (batch T _number))
     (appearance T))
 
   (frame
@@ -693,7 +770,7 @@
       (feed @value @frag)
       (node @frag (appearance T 100)))
 
-    (sensor (many T _number))
+    (sensor (batch T _number))
     (appearance T))
 
   (frame
@@ -709,49 +786,49 @@
       (feed @value @frag)
       (node @frag (appearance T)))
 
-    (sensor (many T _number) 100 100)
+    (sensor (batch T _number) (100 100))
     (appearance T))
 
   end)
 
-;; Surface view
+;; Cell view
 (rack
   (frame
-    (surface
-      (cell @value)
-      (sensor (view local ±n)
-        ^(+ n 1)))
+    (cell @value)
+    (sensor (view local ±n @value) ^(+ n 1))
     (appearance local 100)
     (appearance local 200))
+
   (frame
-    (surface
-      (cell @value (101 201))
-      (sensor (view local ±n)
-        ^(+ n 1)))
+    (cell @value (101 201))
+    (sensor (view local ±n @value) ^(+ n 1))
     (appearance local 100)
     (appearance local 200))
+
   end)
 
 ;; Devices etc.
 (rack
   (frame
     (device
-      (sensor (many chat _string))
+      (sensor (batch chat _string))
       (appearance chat)
       (appearance users "a"))
     (device
-      (sensor (many chat _string))
+      (sensor (batch chat _string))
       (appearance chat "b: z\n")
       (appearance users "b")))
+
   (frame
     (device
-      (sensor (many chat _string) "b: z\n")
+      (sensor (batch chat _string) ("b: z\n"))
       (appearance chat)
       (appearance users "a"))
     (device
-      (sensor (many chat _string) "b: z\n")
+      (sensor (batch chat _string) ("b: z\n"))
       (appearance chat)
       (appearance users "b")))
+
   end)
 
 ;; Basic journal sensor
@@ -764,9 +841,21 @@
     (node @x (appearance local 200))
     (cell @y)
     (feed @x @y @x))
+
   (frame
     (sensor (local ±n))
-    (sensor (view local ±n) 100 200)
+    (sensor (view local ±n) (100 200))
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200))
+    (appearance local 100)
+    (node @x (appearance local 200))
+    (cell @y)
+    (feed @x @y @x))
+
+  (frame
+    (sensor (local ±n))
+    (sensor (view local ±n) (100 200))
     (sensor (journal local ±n)
       (appeared 100)
       (appeared 200))
@@ -774,9 +863,10 @@
     (node @x)
     (cell @y (appearance local 200))
     (feed @x @y @x))
+
   (frame
     (sensor (local ±n) 100) ;; now that there's no confusion this sensor was able to consume!
-    (sensor (view local ±n) 100)
+    (sensor (view local ±n) (100))
     (sensor (journal local ±n)
       (appeared 100)
       (appeared 200)
@@ -785,9 +875,10 @@
     (node @x (appearance local 200))
     (cell @y)
     (feed @x @y @x))
+
   (frame
     (sensor (local ±n) 100)
-    (sensor (view local ±n) 200)
+    (sensor (view local ±n) (200))
     (sensor (journal local ±n)
       (appeared 100)
       (appeared 200)
@@ -799,9 +890,10 @@
     (node @x)
     (cell @y (appearance local 200))
     (feed @x @y @x))
+
   (frame
     (sensor (local ±n) 100)
-    (sensor (view local ±n))
+    (sensor (view local ±n) ())
     (sensor (journal local ±n)
       (appeared 100)
       (appeared 200)
@@ -813,9 +905,10 @@
     (node @x (appearance local 200))
     (cell @y)
     (feed @x @y @x))
+
   (frame
     (sensor (local ±n) 100)
-    (sensor (view local ±n) 200)
+    (sensor (view local ±n) (200))
     (sensor (journal local ±n)
       (appeared 100)
       (appeared 200)
@@ -846,6 +939,7 @@
     (circuit @john
       (appearance local (user "john")))
     (delay 1 (discard @john)))
+
   (frame
     (sensor (journal local (user name_string))
       (appeared "alice")
@@ -883,7 +977,11 @@
     (appearance local (user "bob"))
     (circuit @john
       (appearance local (user "john")))
+    (delay 1 (discard @john)))
+
+  (frame/tail
     (discard @john))
+
   (frame
     (sensor (journal local (user name_string))
       (appeared "alice")
@@ -982,27 +1080,40 @@
       (appearance local 201))
     (node (@c (appearance _ c_))
       (appearance local 300)))
+
   (frame/tail
-    (sensor (view local (%pipe (mod 2) 0)) 100 300)
-    (sensor (view local (%pipe (mod 2) 1)) 201)
+    (sensor (view local (%pipe (mod 2) 0)) (100 300))
+    (sensor (view local (%pipe (mod 2) 1)) (201))
+    (node (@a (appearance _ a_))
+      (appearance local 100))
+    (node (@b (appearance _ b_))
+      (appearance local 201))
+    (node (@c (appearance _ c_))
+      (appearance local 300)))
+
+  (frame/tail
+    (sensor (view local (%pipe (mod 2) 0)) (100 300))
+    (sensor (view local (%pipe (mod 2) 1)) (201))
     (node (@a (appearance _ a_))
       (appearance local 101))
     (node (@b (appearance _ b_))
       (appearance local 202))
     (node (@c (appearance _ c_))
       (appearance local 301)))
+
   (frame/tail
-    (sensor (view local (%pipe (mod 2) 0)) 202)
-    (sensor (view local (%pipe (mod 2) 1)) 101 301)
+    (sensor (view local (%pipe (mod 2) 0)) (202))
+    (sensor (view local (%pipe (mod 2) 1)) (101 301))
     (node (@a (appearance _ a_))
       (appearance local 102))
     (node (@b (appearance _ b_))
       (appearance local 203))
     (node (@c (appearance _ c_))
       (appearance local 302)))
+
   (frame/tail
-    (sensor (view local (%pipe (mod 2) 0)) 102 302)
-    (sensor (view local (%pipe (mod 2) 1)) 203)
+    (sensor (view local (%pipe (mod 2) 0)) (102 302))
+    (sensor (view local (%pipe (mod 2) 1)) (203))
     (node (@a (appearance _ a_))
       (appearance local 103))
     (node (@b (appearance _ b_))
@@ -1113,24 +1224,31 @@
 
   (frame
     (node (@count (appearance _ count_))
+      (appearance local 0))
+    (backsys @count
+      ±n <> {n: ^(+ n 1)})
+    (sensor (view local _number) (0)))
+
+  (frame
+    (node (@count (appearance _ count_))
       (appearance local 1))
     (backsys @count
       ±n <> {n: ^(+ n 1)})
-    (sensor (view local _number) 0))
+    (sensor (view local _number) (0)))
 
   (frame
     (node (@count (appearance _ count_))
       (appearance local 2))
     (backsys @count
       ±n <> {n: ^(+ n 1)})
-    (sensor (view local _number) 1))
+    (sensor (view local _number) (1)))
 
   (frame
     (node (@count (appearance _ count_))
       (appearance local 3))
     (backsys @count
       ±n <> {n: ^(+ n 1)})
-    (sensor (view local _number) 2))))
+    (sensor (view local _number) (2))))
   ;; ...
 
 ;; part integration with tspace, manipulator node
@@ -1145,17 +1263,394 @@
 
   (frame pattern: true
     ⟨& (cell @expr (+ 1 2))
-       (sensor _ 1)⟩)
+       (sensor _ (1))⟩)
 
   (frame pattern: true
     ⟨& (cell @expr (+ 2 2))
-       (sensor _ 1)⟩)
+       (sensor _ (1))⟩)
 
   (frame pattern: true
     ⟨& (cell @expr (+ 3 2))
-       (sensor _ 2)⟩)
+       (sensor _ (2))⟩)
 
   (frame pattern: true
     ⟨& (cell @expr (+ 4 2))
-       (sensor _ 3)⟩))
+       (sensor _ (3))⟩))
   ;; ...
+
+(rack
+  (frame
+    (feed @x @y)
+    (sensor (local ±n @x) ^n)
+    (appearance (local @y))
+    (cell @x)
+    (cell @y 100))
+
+  (frame/tail (cell @x 100) (cell @y))
+  (frame/tail (cell @x) (cell @y 100)))
+  ;; ...
+
+(rack
+  (frame
+    (backsys @x ±n <> {n: ^(+ n 1)})
+    (appearance (local @x))
+    (appearance local 200)
+    (sensor (view local ±n @view) ^(+ n 1))
+    (cell @x 0)
+    (cell @view))
+
+  (frame/tail (cell @x 0) (cell @view (1 201)))
+  (frame/tail (cell @x 1) (cell @view (1 201)))
+  (frame/tail (cell @x 2) (cell @view (2 201)))
+  (frame/tail (cell @x 3) (cell @view (3 201))))
+  ;; ...
+
+(rack
+  (frame
+    (cell @batch) ;; => (101 201 301)
+    (sensor (batch local (k_ ±n) @batch) ^(+ n 1))
+    (appearance local (y 200))
+    (appearance local (x 100))
+    (appearance local (z 300)))
+
+  (frame
+    (cell @batch (101 201 301))
+    (sensor (batch local (k_ ±n) @batch) ^(+ n 1))
+    (appearance local)
+    (appearance local)
+    (appearance local))
+
+  end)
+
+(rack
+  (frame
+    (sensor (queue local ±n))
+    (appearance local 200)
+    (appearance local 100)
+    (appearance local 300)
+    (delay 1 (appearance local 400)))
+
+  (frame
+    (sensor (queue local ±n) 100 200 300)
+    (appearance local)
+    (appearance local)
+    (appearance local)
+    (delay 1 (appearance local 400)))
+
+  (frame
+    (sensor (queue local ±n) 100 200 300)
+    (appearance local)
+    (appearance local)
+    (appearance local)
+    (appearance local 400))
+
+  (frame
+    (sensor (queue local ±n) 100 200 300 400)
+    (appearance local)
+    (appearance local)
+    (appearance local)
+    (appearance local))
+
+  end)
+
+(rack
+  (frame
+    (cell @queue ())
+    (sensor (queue local (k_ ±n) @queue) ^(+ n 1))
+    (appearance local (v 200))
+    (appearance local (u 100))
+    (appearance local (w 300))
+    (delay 1 (appearance local (x 400))))
+
+  (frame
+    (cell @queue (101 201 301))
+    (sensor (queue local (k_ ±n) @queue) ^(+ n 1))
+    (appearance local)
+    (appearance local)
+    (appearance local)
+    (delay 1 (appearance local (x 400))))
+
+  (frame
+    (cell @queue (101 201 301))
+    (sensor (queue local (k_ ±n) @queue) ^(+ n 1))
+    (appearance local)
+    (appearance local)
+    (appearance local)
+    (appearance local (x 400)))
+
+  (frame
+    (cell @queue (101 201 301 401))
+    (sensor (queue local (k_ ±n) @queue) ^(+ n 1))
+    (appearance local)
+    (appearance local)
+    (appearance local)
+    (appearance local))
+
+  end)
+
+(rack
+  (frame
+    (sensor (journal local ±n))
+    (node @y (appearance local 200))
+    (node @x (appearance local 100))
+    (node @z (appearance local 300))
+    (delay 1 (appearance local 400))
+    (delay 2 (discard @x))
+    (delay 3 (discard @y))
+    (delay 4 (discard @z)))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300))
+    (node @y (appearance local 200))
+    (node @x (appearance local 100))
+    (node @z (appearance local 300))
+    (delay 1 (appearance local 400))
+    (delay 2 (discard @x))
+    (delay 3 (discard @y))
+    (delay 4 (discard @z)))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300))
+    (node @y (appearance local 200))
+    (node @x (appearance local 100))
+    (node @z (appearance local 300))
+    (appearance local 400)
+    (delay 1 (discard @x))
+    (delay 2 (discard @y))
+    (delay 3 (discard @z)))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300)
+      (appeared 400))
+    (node @y (appearance local 200))
+    (node @x (appearance local 100))
+    (node @z (appearance local 300))
+    (appearance local 400)
+    (discard @x)
+    (delay 1 (discard @y))
+    (delay 2 (discard @z)))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300)
+      (appeared 400))
+    (node @y (appearance local 200))
+    (node @x)
+    (node @z (appearance local 300))
+    (appearance local 400)
+    (discard @x)
+    (discard @y)
+    (delay 1 (discard @z)))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300)
+      (appeared 400)
+      (disappeared 100))
+    (node @y)
+    (node @x)
+    (node @z (appearance local 300))
+    (appearance local 400)
+    (discard @x)
+    (discard @y)
+    (discard @z))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300)
+      (appeared 400)
+      (disappeared 100)
+      (disappeared 200))
+    (node @y)
+    (node @x)
+    (node @z)
+    (appearance local 400)
+    (discard @x)
+    (discard @y)
+    (discard @z))
+
+  (frame
+    (sensor (journal local ±n)
+      (appeared 100)
+      (appeared 200)
+      (appeared 300)
+      (appeared 400)
+      (disappeared 100)
+      (disappeared 200)
+      (disappeared 300))
+    (node @y)
+    (node @x)
+    (node @z)
+    (appearance local 400)
+    (discard @x)
+    (discard @y)
+    (discard @z))
+
+  end)
+
+(rack
+  (frame
+    (part (@wsp @x) {¦ x_})
+    (part (@wsp @z) {¦ -z_})
+    (appearance (local @x))
+    (sensor (local ±n @z) ^(+ n 1))
+    (cell @wsp {x: 100, y: 200}))
+
+  (frame/tail
+    (cell @wsp {y: 200, z: 101}))
+
+  end)
+
+(rack
+  (frame
+    (alias @x @u)
+    (alias @y @v)
+    (appearance (local @u))
+    (sensor (local ±n @v) ^(+ n 1))
+    (cell @x 100)
+    (cell @y))
+
+  (frame/tail
+    (cell @x)
+    (cell @y 101))
+
+  end)
+
+;; changes async
+(rack
+  (frame
+    (appearance (local @x))
+    (sensor (local ±n @y) ^(+ n 1))
+    (changes (async @x))
+    (changes (async @y))
+    (cell @x 100)
+    (cell @y))
+
+  (frame/tail
+    (changes (async @x) (drop 100))
+    (changes (async @y) (put 101))
+    (cell @x)
+    (cell @y 101))
+
+  end)
+
+;; changes sync
+(rack
+  (frame
+    (appearance (local @x))
+    (sensor (local ±n @y) ^(+ n 1))
+    (changes (sync @x))
+    (changes (sync @y))
+    (cell @x 100)
+    (cell @y))
+
+  (frame/tail
+    (changes (sync @x) (drop 100))
+    (changes (sync @y) (put 101))
+    (cell @x)
+    (cell @y 101))
+
+  end)
+
+;; changes sync blocked
+(rack
+  (frame
+    (appearance (local @x0))
+    (appearance (local @x1))
+    (sensor (local ±n @y) ^(+ n 1))
+    (node (@chg0 (changes _ chg0_))
+      (changes (sync @x) (drop 100)))
+    (node (@chg1 (changes _ chg1_))
+      (changes (sync @y) (put 101)))
+    (cell @x0)
+    (cell @y)
+    (cell @x1 101)
+    (delay 1 (discard @chg0))
+    (delay 2 (discard @chg1)))
+
+  (frame
+    (appearance (local @x0))
+    (appearance (local @x1))
+    (sensor (local ±n @y) ^(+ n 1))
+    (node (@chg0 (changes _ chg0_))
+      (changes (sync @x) (drop 100)))
+    (node (@chg1 (changes _ chg1_))
+      (changes (sync @y) (put 101)))
+    (cell @x0)
+    (cell @y)
+    (cell @x1 101)
+    (discard @chg0)
+    (delay 1 (discard @chg1)))
+
+  (frame
+    (appearance (local @x0))
+    (appearance (local @x1))
+    (sensor (local ±n @y) ^(+ n 1))
+    (node (@chg0 (changes _ chg0_))
+      (changes (sync @x)))
+    (node (@chg1 (changes _ chg1_))
+      (changes (sync @y) (put 101)))
+    (cell @x0)
+    (cell @y)
+    (cell @x1 101)
+    (discard @chg0)
+    (discard @chg1))
+
+  (frame
+    (appearance (local @x0))
+    (appearance (local @x1))
+    (sensor (local ±n @y) ^(+ n 1))
+    (node (@chg0 (changes _ chg0_))
+      (changes (sync @x)))
+    (node (@chg1 (changes _ chg1_))
+      (changes (sync @y)))
+    (cell @x0)
+    (cell @y)
+    (cell @x1 101)
+    (discard @chg0)
+    (discard @chg1))
+
+  (frame
+    (appearance (local @x0))
+    (appearance (local @x1))
+    (sensor (local ±n @y) ^(+ n 1))
+    (node (@chg0 (changes _ chg0_))
+      (changes (sync @x)))
+    (node (@chg1 (changes _ chg1_))
+      (changes (sync @y) (put 102)))
+    (cell @x0)
+    (cell @y 102)
+    (cell @x1)
+    (discard @chg0)
+    (discard @chg1))
+
+  (frame
+    (appearance (local @x0))
+    (appearance (local @x1))
+    (sensor (local ±n @y) ^(+ n 1))
+    (node (@chg0 (changes _ chg0_))
+      (changes (sync @x)))
+    (node (@chg1 (changes _ chg1_))
+      (changes (sync @y)))
+    (cell @x0)
+    (cell @y 102)
+    (cell @x1)
+    (discard @chg0)
+    (discard @chg1))
+
+  end)

@@ -65,7 +65,7 @@ uiR: {codex: "../runtime/codices/uiR.codex.wwml"}
 
 (test "rack/tspace.test.wwml"
   color: (oklch 0.7 0.1 violet)
-  tags: (d7 delta7 rack rack-tspace))
+  tags: (d7 delta7 rack rack-future rack-tspace))
 
 (test "rack/supervisor.test.wwml"
   color: (oklch 0.7 0.1 violet)

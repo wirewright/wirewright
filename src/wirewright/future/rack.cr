@@ -430,12 +430,17 @@ module ::Ww::Rack
     SigSlotOccupied
     SigTemplateLeaf
 
-    SigSensorView
-    SigSensorViewTemplate
     SigSensorSingle
     SigSensorSingleTemplate
+    SigSensorView
+    SigSensorViewTemplate
+    SigSensorBatch
+    SigSensorBatchTemplate
+    SigSensorQueue
+    SigSensorQueueTemplate
+    SigSensorJournal
 
-    SigAppearanceSelfStanding
+    SigAppearanceStandalone
     SigAppearanceDependent
 
     # Unfortunately, Crystal doesn't allow us to extend Flags enums from MxRack,
@@ -478,6 +483,42 @@ module ::Ww::Rack
 
       SigReprGnd
     {% end %}
+
+    # NOTE: Please keep track of free slots by taking them away. This way,
+    # it is easier to see how much spare space is available.
+
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
+    # <free>
   end
 
   struct TermSet64
@@ -1466,7 +1507,7 @@ module ::Ww::Rack
         #
         # |@block
         # A conditional alias for *edge*. The place at *edge* must be occupied
-        # for the alias to be active. All reads and writes will be forwarded.
+        # for the alias to be active. All reads and writes are forwarded.
         # If a write clears the place at *edge*, this will render the alias
         # inactive in subsequent frames.
         matchpi %{(some @edge_)} do
@@ -3580,7 +3621,9 @@ module ::Ww::Rack
     end
 
     def self.signature : NodeSignature
-      Single.signature | SingleTemplate.signature | View.signature | ViewTemplate.signature
+      Single.signature | SingleTemplate.signature | View.signature |
+        ViewTemplate.signature | Batch.signature | BatchTemplate.signature |
+        Queue.signature | QueueTemplate.signature | Journal.signature
     end
 
     def self.each(root : Root, &fn : Sensor, NodeAddr ->) : Nil
@@ -3669,6 +3712,65 @@ module ::Ww::Rack
         yield tgt
       end
     end
+
+    class Batch < Sensor
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorBatch
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
+
+    class BatchTemplate < Sensor
+      getter tgt : Term
+      getter template : Alloy::CompiledTemplate
+
+      def initialize(@original, @tspace, @pattern, @tgt, @template)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorBatchTemplate
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield tgt
+      end
+    end
+
+    class Queue < Sensor
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorQueue
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
+
+    class QueueTemplate < Sensor
+      getter tgt : Term
+      getter template : Alloy::CompiledTemplate
+
+      def initialize(@original, @tspace, @pattern, @tgt, @template)
+      end
+
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorQueueTemplate
+      end
+
+      def each_edge(& : Term ->) : Nil
+        yield tgt
+      end
+    end
+
+    class Journal < Sensor
+      def self.signature : NodeSignature
+        NodeSignature::SigSensorJournal
+      end
+
+      def each_edge(& : Term ->) : Nil
+      end
+    end
   end
 
   # Representations of `rack.appearance` nodes.
@@ -3682,14 +3784,14 @@ module ::Ww::Rack
     end
 
     def self.signature : NodeSignature
-      SelfStanding.signature | Dependent.signature
+      Standalone.signature | Dependent.signature
     end
 
     # :nodoc:
     defrecord StimulateContext, hg : Hypergraph, sensor : Sensor, fn : Sensor::Stimulus ->
 
-    # Attempts to stimulate *ctx*'s sensor using the given self-standing *appearance*.
-    private def self.stimulate_leaf(ctx : StimulateContext, addr : Rack::NodeAddr, appearance : Appearance::SelfStanding) : Nil
+    # Attempts to stimulate *ctx*'s sensor using the given standalone *appearance*.
+    private def self.stimulate_leaf(ctx : StimulateContext, addr : Rack::NodeAddr, appearance : Appearance::Standalone) : Nil
       return unless staging_stimulus = Sensor.match?(ctx.sensor.pattern, appearance.value)
 
       clear = -> do
@@ -3714,7 +3816,7 @@ module ::Ww::Rack
       ctx.fn.call(stimulus)
     end
 
-    def self.stimulate(ctx : StimulateContext, addr : Rack::NodeAddr, node : Node) : Nil
+    private def self.stimulate(ctx : StimulateContext, addr : Rack::NodeAddr, node : Node) : Nil
       if node.is_a?(Appearance)
         return unless ctx.sensor.tspace == node.tspace
 
@@ -3744,25 +3846,57 @@ module ::Ww::Rack
       end
     end
 
-    def self.stimulate(root : Root, matching sensor : Sensor, &fn : Sensor::Stimulus ->) : Nil
+    # Calls *fn* with stimuli matching the given *sensor*. Stimuli are found by
+    # inspecting appearances in *root*.
+    def self.stimulate(root : Root | Inert, matching sensor : Sensor, &fn : Sensor::Stimulus ->) : Nil
+      return if root.is_a?(Inert)
+
       hg = Hypergraph.new(root)
       ctx = StimulateContext.new(hg, sensor, fn)
       addr = NodeAddr.empty
       stimulate(ctx, addr, root)
     end
 
+    alias Event = Appeared | Disappeared
+
+    defrecord Appeared, percept : Term
+    defrecord Disappeared, percept : Term
+
+    # TODO: Optimize this -- somehow -- with the help of summaries on *older* and *newer*.
+    def self.diff(older : Root | Inert, newer : Root | Inert, matching sensor : Sensor, &fn : Event ->) : Nil
+      pred = Set(Term).new
+      stimulate(older, matching: sensor) do |stimulus|
+        pred << stimulus.percept
+      end
+
+      succ = Set(Term).new
+      stimulate(newer, matching: sensor) do |stimulus|
+        succ << stimulus.percept
+      end
+
+      pred.each do |percept|
+        next if percept.in?(succ)
+        fn.call(Disappeared.new(percept))
+      end
+
+      succ.each do |percept|
+        next if percept.in?(pred)
+        fn.call(Appeared.new(percept))
+      end
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
 
-    class SelfStanding < Appearance
+    class Standalone < Appearance
       getter value : Term
 
       def initialize(@original, @tspace, @value)
       end
 
       def self.signature : NodeSignature
-        NodeSignature::SigAppearanceSelfStanding
+        NodeSignature::SigAppearanceStandalone
       end
 
       def each_edge(& : Term ->) : Nil
@@ -3810,8 +3944,6 @@ module ::Ww::Rack
     copying: true
 
   struct Summary
-    alias RuleList = Slice(ScopedRule | Rule)
-
     def self.new : Summary
       new(
         maxlevel: 0u32,
@@ -3831,7 +3963,7 @@ module ::Ww::Rack
       content = a.content | b.content
       tspaces = a.tspaces | b.tspaces
       edges = a.edges | b.edges
-      # NOTE: In theory we should combine with an unordered operator here, but I'm
+      # FIXME: In theory we should combine with an unordered operator here, but I'm
       # afraid the result isn't going to be particularly strong. We don't use strong
       # hashes to begin with -- for now -- so using something commutative here is
       # probably going to result in an incredibly low quality hash. Even though
@@ -3868,7 +4000,12 @@ module ::Ww::Rack
     node.summary.copy_with(tspaces: node.summary.tspaces | TermSet64.new.add(node.tspace))
   end
 
-  def summarize(node : Appearance) : Summary
+  def summarize(node : Appearance::Standalone) : Summary
+    # Extend cached summary.
+    node.summary.copy_with(tspaces: node.summary.tspaces | TermSet64.new.add(node.tspace))
+  end
+
+  def summarize(node : Appearance::Dependent) : Summary
     # Extend cached summary.
     node.summary.copy_with(tspaces: node.summary.tspaces | TermSet64.new.add(node.tspace))
   end
@@ -4810,10 +4947,10 @@ module ::Ww::Rack
       # |@key src rack.alias.src
       # Specifies the source place.
       #
-      # |@key tgt rack.edge
+      # |@key tgt rack.[edge]
       # Specifies the target edge (name of the alias).
       #
-      # |@key inhibitors rack.edge
+      # |@key inhibitors rack.[edge]
       # A list of zero or more edges whose occupancy should inhibit the `alias` node
       # (render it inactive for that frame).
       #
@@ -4822,8 +4959,8 @@ module ::Ww::Rack
       #
       # |@block
       # Defines directly or conditionally an *alias* of a place edge, which lets you
-      # refer to multiple things (predominantly mutually exclusive things) under
-      # one name.
+      # refer to multiple things (predominantly mutually exclusive things) with
+      # the same edge.
       #
       # An alternative explanation is that aliases introduce indirection without
       # needing to introduce actual intermediate places.
@@ -4913,7 +5050,7 @@ module ::Ww::Rack
       # ```
       #
       # Here, `@x` acts as a "fallback" for `@y`. While `@y` is empty, `@x` catches
-      # all writes and clears to `@a`. When `@y` becomes occupied, `@a` immediately
+      # all reads and writes to `@a`. When `@y` becomes occupied, `@a` immediately
       # switches its definition to it.
       #
       # ```wwml
@@ -5545,6 +5682,33 @@ module ::Ww::Rack
         Sensor::ViewTemplate.new(original, tspace, pattern, tgt, template)
       end
 
+      matchpi %{[sensor (batch tspace_ patternQ_)]} do
+        pattern = M1.operator(patternQ)
+        Sensor::Batch.new(original, tspace, pattern)
+      end
+
+      matchpi %{[sensor (batch tspace_ patternQ_ @tgt_) templateQ_]} do
+        pattern = M1.operator(patternQ)
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        Sensor::BatchTemplate.new(original, tspace, pattern, tgt, template)
+      end
+
+      matchpi %{[sensor (queue tspace_ patternQ_) _*]} do
+        pattern = M1.operator(patternQ)
+        Sensor::Queue.new(original, tspace, pattern)
+      end
+
+      matchpi %{[sensor (queue tspace_ patternQ_ @tgt_) templateQ_]} do
+        pattern = M1.operator(patternQ)
+        template = Alloy.compile(Alloy.recognize(templateQ))
+        Sensor::QueueTemplate.new(original, tspace, pattern, tgt, template)
+      end
+
+      matchpi %{[sensor (journal tspace_ patternQ_) _*]} do
+        pattern = M1.operator(patternQ)
+        Sensor::Journal.new(original, tspace, pattern)
+      end
+
       matchpi %{[sensor (tspace_ patternQ_)]} do
         pattern = M1.operator(patternQ)
         Sensor::Single.new(original, tspace, pattern)
@@ -5561,7 +5725,7 @@ module ::Ww::Rack
       end
 
       matchpi %{[appearance tspace_ value_]} do
-        Appearance::SelfStanding.new(original, tspace, value)
+        Appearance::Standalone.new(original, tspace, value)
       end
 
       otherwise do
@@ -6814,6 +6978,8 @@ module ::Ww::Rack
   alias FsRdv = TaskBoard::Rdv(BlockingSignal, Fs::Request, Fs::Response)
 
   class Context
+    property? last_tstep_root : Root | Inert?
+
     def initialize(@signal : BlockingSignal)
       @wg = WaitGroup.new
 
@@ -7684,26 +7850,32 @@ module ::Ww::Rack
   # Performs one _t_ermspace _step_ on *world*. Returns the resulting world.
   #
   # During a termspace step, sensors exchange values with appearances.
-  def tstep(recognizer : Recognizer, world : Term) : Term
-    root = recognizer.recognize_world(world)
-    if root.is_a?(Inert)
+  def tstep(ctx : Context, recognizer : Recognizer, world : Term) : Term
+    root0 = ctx.last_tstep_root? || recognizer.recognize_world(Term.of)
+    root1 = recognizer.recognize_world(world)
+    ctx.last_tstep_root = root1
+
+    if root1.is_a?(Inert)
       return world
     end
 
-    summary = summarize(root)
+    summary = summarize(root1)
     unless summary.includes?(Sensor)
       return world
     end
 
     stimuli = [] of {NodeRef(Sensor), Array(Sensor::Stimulus)}
+    notifications = [] of {NodeRef(Sensor), Array(Term)}
 
     # NOTE: Obviously this is a very naive solution, since it requires us to walk
     # through all sensors in the circuit. For transfer sensors this isn't a problem,
     # but for view sensors it is. Re-scanning all view sensors and rebuilding their
     # views all the time is rather bad.
-    Sensor.each(root) do |sensor, addr|
+    Sensor.each(root1) do |sensor, addr|
+      next if sensor.is_a?(Sensor::Journal) # Journal sensors are handled below, separately.
+
       bucket = [] of Sensor::Stimulus
-      Appearance.stimulate(root, matching: sensor) do |stimulus|
+      Appearance.stimulate(root1, matching: sensor) do |stimulus|
         bucket << stimulus
       end
 
@@ -7713,27 +7885,46 @@ module ::Ww::Rack
         next if sensor.is_a?(Sensor::Single)
       end
 
+      # Sort the bucket by percept to achieve deterministic order.
+      bucket.sort_by!(&.percept)
+
       stimuli << {NodeRef.new(addr, sensor), bucket}
     end
 
-    if stimuli.empty?
+    if summary.includes?(Sensor::Journal)
+      Sensor::Journal.each(root1) do |sensor, addr|
+        events = [] of Term
+
+        Appearance.diff(root0, root1, matching: sensor) do |event|
+          case event
+          in Appearance::Appeared
+            events << Term.of(:appeared, event.percept)
+          in Appearance::Disappeared
+            events << Term.of(:disappeared, event.percept)
+          end
+        end
+
+        # Sort events to achieve deterministic order.
+        events.sort!
+
+        notifications << {NodeRef.new(addr, sensor), events}
+      end
+    end
+
+    if stimuli.empty? && notifications.empty?
       return world
     end
 
-    hg = Hypergraph.new(root)
+    hg = Hypergraph.new(root1)
     txns = [] of Txn
 
-    # Deliver stimuli.
     stimuli.each do |sensor, bucket|
       case node = sensor.node
       when Sensor::Single
         next unless stimulus = bucket.single?
 
-        txns << txn(
-          # (sensor tspace_ ⏏)
-          txn(sensor, {2, stimulus.percept}),
-          stimulus.clear.call,
-        )
+        # (sensor tspace_ ⏏)
+        txns << txn(txn(sensor, {2, stimulus.percept}), stimulus.clear.call)
       when Sensor::SingleTemplate
         next unless stimulus = bucket.single?
         next unless target = hg.empty_place?(sensor.addr, node.tgt)
@@ -7742,9 +7933,7 @@ module ::Ww::Rack
         txns << txn(target.write(instance_rep), stimulus.clear.call)
       when Sensor::View
         view = Term::Dict.build do |commit|
-          bucket.each do |stimulus|
-            commit << stimulus.percept
-          end
+          commit.concat(bucket, &.percept)
         end
 
         txns << txn(sensor, {2, view})
@@ -7752,13 +7941,79 @@ module ::Ww::Rack
         next unless target = hg.place?(sensor.addr, node.tgt)
 
         view = Term::Dict.build do |commit|
-          bucket.each do |stimulus|
-            instance_rep = Alloy.render_rep(node.template, locals: stimulus.features)
-            commit.concat(instance_rep)
+          commit.concat(bucket) do |stimulus|
+            Alloy.render_rep(node.template, locals: stimulus.features)
           end
         end
 
         txns << target.write(Term.rep_of(view))
+      when Sensor::Batch
+        next if bucket.empty?
+
+        batch = Term::Dict.build do |commit|
+          commit.concat(bucket, &.percept)
+        end
+
+        # (sensor (batch _*) ⏏)
+        txns << txn(txn(sensor, {2, batch}), txn(bucket, &.clear.call))
+      when Sensor::BatchTemplate
+        next if bucket.empty?
+        next unless target = hg.empty_place?(sensor.addr, node.tgt)
+
+        batch = Term::Dict.build do |commit|
+          commit.concat(bucket) do |stimulus|
+            Alloy.render_rep(node.template, locals: stimulus.features)
+          end
+        end
+
+        txns << txn(
+          target.write(Term.rep_of(batch)),
+          txn(bucket, &.clear.call),
+        )
+      when Sensor::Queue
+        next if bucket.empty?
+
+        # (sensor (queue _*) ⏏)
+        # (sensor (queue _*) _ ⏏)
+        # (sensor (queue _*) _ _ ⏏)
+        # ...
+        surface = sensor.node.original.transaction do |commit|
+          commit.concat(bucket, &.percept)
+        end
+
+        txns << txn(replace(sensor, Term.of(surface)), txn(bucket, &.clear.call))
+      when Sensor::QueueTemplate
+        next if bucket.empty?
+        next unless target = hg.occupied_place?(sensor.addr, node.tgt)
+        next unless buffer = target.value.as_d?
+
+        buffer = buffer.transaction do |commit|
+          commit.concat(bucket) do |stimulus|
+            Alloy.render_rep(node.template, locals: stimulus.features)
+          end
+        end
+
+        txns << txn(
+          target.write(Term.rep_of(buffer)),
+          txn(bucket, &.clear.call),
+        )
+      end
+    end
+
+    notifications.each do |sensor, events|
+      case node = sensor.node
+      when Sensor::Journal
+        next if events.empty?
+
+        # (sensor (journal _*) ⏏)
+        # (sensor (journal _*) _ ⏏)
+        # (sensor (journal _*) _ _ ⏏)
+        # ...
+        surface = node.original.transaction do |commit|
+          commit.concat(events)
+        end
+
+        txns << replace(sensor, Term.of(surface))
       end
     end
 
@@ -7774,7 +8029,7 @@ module ::Ww::Rack
     end
 
     router = NodeAddrRouter.build(patch, &.itself)
-    apply(root, router)
+    apply(root1, router)
   end
 
   def step(recognizer : Recognizer, world : Term, & : Hypergraph, Array(Txn) ->) : {Slice(Frame | Subframe), Term}
@@ -7874,10 +8129,10 @@ module ::Ww::Rack
     ctx.epoch do |epoch|
       _, world = step(recognizer, world) { |hg, txns| repair(hg, txns) }
 
-      world1 = tstep(recognizer, world)
+      world1 = tstep(ctx, recognizer, world)
       unless world == world1
         _, world1 = step(recognizer, world1) { |hg, txns| repair(hg, txns) }
-        history << Subframe.new(world1)
+        history << Frame.new(world1)
         world = world1
       end
 

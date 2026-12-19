@@ -126,8 +126,13 @@ module Ww
 
       # Shorthand for a chain of `append`s for each element of the enumerable *ee*.
       # The block is given each item of *ee* and its result is appended to the transaction.
-      def concat(ee : Enumerable(T), & : T -> Term) : self forall T
-        ee.each { |term0| append(yield term0) }
+      def concat(ee : Enumerable(T), & : T -> Term | Indexable(Term)) : self forall T
+        ee.each do |term0|
+          case result = yield term0
+          in Term            then append(result)
+          in Indexable(Term) then concat(result)
+          end
+        end
 
         self
       end

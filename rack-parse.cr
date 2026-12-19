@@ -1,23 +1,15 @@
 require "benchmark"
 require "./src/wirewright"
 
-# - (med) tspace: sensor many
-# - (med) tspace: sensor queue
-# - (med) tspace: sensor journal
-#
 # - `parity` node should probably be implemented (or have a complementary part) in
 #   Hypergraph#places(). We want sensors and other things to respect it just like they
 #   will respect alias and part. Basically we want the "head" part of arity there (the one
 #   that rejects transactions). We'd also like to reuse it somehow in the implementation of
 #   Parity itself (i.e. the backsys stuff).
 #
-# - Test interaction of surfaces with `part`, `alias`, `changes`
 # - Test interaction of surfaces with `parity`
 # - Write docs for surfaces.
 # - Write docs for `rack.parity`.
-#
-# - Think about running assembler and tspace stuff during repair(), because,
-#   in a sense, they *are* doing repair...
 #
 # --- Finalize implementation of Rack ---
 #
@@ -33,6 +25,9 @@ require "./src/wirewright"
 # - (boring) harmony: client
 #
 # --- Work on getting all Rack tests to pass ---
+#
+# - Think about running assembler and tspace stuff during repair(), because,
+#   in a sense, they *are* doing repair...
 #
 # --- Work on getting self-hosted MuSoma to fully run. ---
 #
@@ -52,29 +47,15 @@ require "./src/wirewright"
 #   information about the flattening is erased. We may want to preserve it or detect
 #   change somehow...
 
-# Add to tests:
-#   (cell @x)
-#   (cell @y 100)
-#   (feed @x @y)
-#   (sensor (local ±n @x) ^n)
-#   (appearance (local @y))
-#   ;; must oscillate in subframe mode. in frame mode it stays at @y
-#
-# Add to tests:
-#   (cell @x 0)
-#   (backsys @x ±n <> {n: ^(+ n 1)})
-#   (appearance (local @x))
-#   (appearance local 200)
-#   (sensor (view local ±n @view) ^(+ n 1))
-#   (cell @view)
-#   ;; 0 1 201
-#   ;; 1 1 201
-#   ;; 2 2 201
-#   ;; 3 3 201
-#   ;; ...
-#
-
 seed = ML.document(<<-WWML)
+(sensor (journal local ±n))
+(node @y (appearance local 200))
+(node @x (appearance local 100))
+(node @z (appearance local 300))
+;(delay 1 (appearance local 400))
+;(delay 2 (discard @x))
+;(delay 3 (discard @y))
+;(delay 4 (discard @z))
 WWML
 
 sim = Rack::Simulator.new(:subframes)
