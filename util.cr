@@ -4091,6 +4091,28 @@ class AtomicQueue(T)
     self
   end
 
+  def enqueue(object : T, & : T -> Bool) : self
+    @lock.synchronize do
+      enqueue = true
+      if last = @queue.last?
+        enqueue = yield last
+      end
+
+      # Don't call alert, exit immediately. Since the queue is atomic,
+      # they'll handle all pending Ts anyway.
+      return unless enqueue
+
+      @queue << object
+    end
+
+    @alert.call
+    self
+  end
+
+  def clear
+    @lock.synchronize { @queue.clear }
+  end
+
   def swap : Deque(T)
     @lock.synchronize do
       queue0 = @queue

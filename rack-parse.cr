@@ -1,20 +1,11 @@
 require "benchmark"
 require "./src/wirewright"
 
-# - `parity` node should probably be implemented (or have a complementary part) in
-#   Hypergraph#places(). We want sensors and other things to respect it just like they
-#   will respect alias and part. Basically we want the "head" part of arity there (the one
-#   that rejects transactions). We'd also like to reuse it somehow in the implementation of
-#   Parity itself (i.e. the backsys stuff).
-#
-# - Test interaction of surfaces with `parity`
 # - Write docs for surfaces.
 # - Write docs for `rack.parity`.
 #
 # --- Finalize implementation of Rack ---
 #
-# - (hard) harmony: resource
-# - (hard) harmony: path...reading, path...report
 # - (hard) harmony: db
 #
 # Remove `rack.schema` for simplicity, it isn't used anywhere and is barely tested. We can
@@ -48,30 +39,25 @@ require "./src/wirewright"
 #   change somehow...
 
 seed = ML.document(<<-WWML)
-(sensor (journal local ±n))
-(node @y (appearance local 200))
-(node @x (appearance local 100))
-(node @z (appearance local 300))
-;(delay 1 (appearance local 400))
-;(delay 2 (discard @x))
-;(delay 3 (discard @y))
-;(delay 4 (discard @z))
+(path ("/tmp/hello" report))
 WWML
 
 sim = Rack::Simulator.new(:subframes)
 world = seed
 puts ML.display(world)
-gets
+# gets
 loop do
   world, effect = sim.blocking_next(world)
 
   case effect
   in Rack::Simulator::Display
     puts ML.display(effect.frame)
-    gets
+    # gets
   in Rack::Simulator::Halt
     break
   end
 end
+
+sim.shutdown
 
 # MxRack.run

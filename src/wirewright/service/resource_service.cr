@@ -138,13 +138,13 @@ module Ww
     # :nodoc:
     alias ResolvedQuery = FileQuery | HTTPQuery | IdQuery
 
-    private def resolve(query : CodexQuery) : Promise(Resn)
+    def resolve(query : CodexQuery) : Promise(Resn)
       member = "codices/#{query.name}.codex.wwml"
 
       resolve(RuntimeQuery.new(member))
     end
 
-    private def resolve(query : RuntimeQuery) : Promise(Resn)
+    def resolve(query : RuntimeQuery) : Promise(Resn)
       unless runtime = Ww.roots.runtime
         return Promise(Resn).resolved(Absent.new("Wirewright runtime directory does not exist"))
       end
@@ -152,11 +152,11 @@ module Ww
       resolve(FileQuery.new(NormalPath[runtime / query.member]))
     end
 
-    private def resolve(query : ResolvedQuery) : Promise(Resn)
+    def resolve(query : ResolvedQuery) : Promise(Resn)
       Promise(Resn).resolved(query)
     end
 
-    private def resolve(query : FontQuery) : Promise(Resn)
+    def resolve(query : FontQuery) : Promise(Resn)
       unless runtime = Ww.roots.runtime
         return Promise(Resn).resolved(Absent.new("Wirewright runtime directory does not exist"))
       end
@@ -192,7 +192,7 @@ module Ww
       end
     end
 
-    private def resolve(query : CodepointsQuery) : Promise(Resn)
+    def resolve(query : CodepointsQuery) : Promise(Resn)
       unless runtime = Ww.roots.runtime
         return Promise(Resn).resolved(Absent.new("Wirewright runtime directory does not exist"))
       end
@@ -214,7 +214,7 @@ module Ww
       end
     end
 
-    private def get!(query : FileQuery) : Promise(Response)
+    def get!(query : FileQuery) : Promise(Response)
       PathService.read(query.path).map do |reading|
         case reading
         in PathService::ContentReading
@@ -229,7 +229,7 @@ module Ww
       end
     end
 
-    private def get!(query : HTTPQuery) : Promise(Response)
+    def get!(query : HTTPQuery) : Promise(Response)
       HTTPService.get(query.uri).map do |response|
         case response
         in HTTPService::Present
@@ -240,7 +240,7 @@ module Ww
       end
     end
 
-    private def get!(query : IdQuery) : Promise(Response)
+    def get!(query : IdQuery) : Promise(Response)
       Promise(Response).resolved(Present.new(query, query.content))
     end
 

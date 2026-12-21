@@ -177,7 +177,7 @@ module Testtool
 
       # Teardown by passing empty circuit.
       simulator.blocking_next(Term.of)
-      simulator.sync
+      simulator.shutdown
     end
   {% else %}
     def run(test : RackTest, assets, stat, complaints) : Nil

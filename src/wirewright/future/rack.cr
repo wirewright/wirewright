@@ -443,6 +443,10 @@ module ::Ww::Rack
     SigAppearanceStandalone
     SigAppearanceDependent
 
+    SigResource
+    SigPathReport
+    SigPathReading
+
     # Unfortunately, Crystal doesn't allow us to extend Flags enums from MxRack,
     # so we have to use this...
     {% if flag?(:neomxrack) %}
@@ -487,9 +491,6 @@ module ::Ww::Rack
     # NOTE: Please keep track of free slots by taking them away. This way,
     # it is easier to see how much spare space is available.
 
-    # <free>
-    # <free>
-    # <free>
     # <free>
     # <free>
     # <free>
@@ -3919,6 +3920,110 @@ module ::Ww::Rack
     end
   end
 
+  class Resource
+    include IGnd
+
+    getter original : Term
+    getter query : ResourceService::Query
+
+    def initialize(@original, @query)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigResource
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  class PathReading
+    include IGnd
+
+    getter original : Term
+    getter path : NormalPath
+
+    def initialize(@original, @path)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigPathReading
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  class PathReport
+    include IGnd
+
+    getter original : Term
+    getter path : NormalPath
+
+    def initialize(@original, @path)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigPathReport
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  class CwdReport
+    include IGnd
+
+    getter original : Term
+
+    def initialize(@original)
+    end
+
+    def self.signature : NodeSignature
+      # Reuse the same signature since this node is rather rare, and we
+      # don't want to waste a signature slot on it.
+      NodeSignature::SigPathReport
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  def path?(term : Term) : NormalPath?
+    Term.case(term) do
+      matchpi %{_string} do
+        term.to(NormalPath)
+      end
+
+      matchpi %{(/ _string*)} do
+        path = Path["/"]
+        parts = term.items.move(1)
+        parts.each do |part|
+          path /= part.to(String)
+        end
+        NormalPath.new(path)
+      end
+
+      otherwise { }
+    end
+  end
+
   # Represents the toplevel circuit.
   defcase Root, original_dict : Term::Dict, fanout : NodeFanout, includes: {ICircuit}
 
@@ -5671,7 +5776,107 @@ module ::Ww::Rack
         TemplateLeaf.new(original, template)
       end
 
-      matchpi %{[sensor (view tspace_ patternQ_) _*]} do
+      # |@ rack.sensor
+      #
+      # |@summary
+      # Sensors match appearances in a termspace.
+
+      # |@ rack.sensor
+      #
+      # |@pattern
+      # [sensor (view tspace_ pattern_)]
+      # [sensor (view tspace_ pattern_) percepts←(_*)]
+      #
+      # |@key tspace
+      # The name of the termspace the sensor should be a member of.
+      #
+      # |@key pattern m1.operator
+      # The pattern that matches appearances in the termspace. It can make
+      # zero or more captures.
+      #
+      # - *Zero captures*: the appearance's value becomes a percept in *view*.
+      # - *One capture*: the value of that capture becomes a percept in *view*.
+      # - *Two or more captures*: the dictionary of captures becomes a percept in *view*.
+      #
+      # |@key percepts
+      # Percepts matching the pattern. Unknown if missing. Empty if none.
+      #
+      # |@block
+      # Maintains a view of zero or more matching appearances. The appearances
+      # themselves are not affected by this type of sensor.
+      #
+      # |@example
+      # No matching appearances:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (sensor (view local _number))
+      #
+      # ;; Frame 1
+      #
+      # (sensor (view local _number) ())
+      # ```
+      #
+      # One matching appearance:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (sensor (view local _number))
+      # (appearance local 100)
+      #
+      # ;; Frame 1
+      #
+      # (sensor (view local _number) (100))
+      # (appearance local 100)
+      # ```
+      #
+      # Multiple matching appearances:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (sensor (view local _number))
+      # (appearance local 100)
+      # (appearance local 200)
+      # (appearance local 300)
+      #
+      # ;; Frame 1
+      #
+      # (sensor (view local _number) (100 200 300))
+      # (appearance local 100)
+      # (appearance local 200)
+      # (appearance local 300)
+      # ```
+      #
+      # Changing appearance:
+      #
+      # ```wwml
+      # ;; Frame 0 (seed)
+      #
+      # (sensor (view local _number))
+      # (appearance (local @count))
+      # (cell @count 0)
+      # (backsys @count ±n <> {n: ^(+ n 1)})
+      #
+      # ;; Frame 1
+      #
+      # (sensor (view local _number) (0))
+      # (appearance (local @count))
+      # (cell @count 1)
+      # (backsys @count ±n <> {n: ^(+ n 1)})
+      #
+      # ;; Frame 2
+      #
+      # (sensor (view local _number) (1))
+      # (appearance (local @count))
+      # (cell @count 2)
+      # (backsys @count ±n <> {n: ^(+ n 1)})
+      #
+      # ;; ...
+      # ```
+      matchpi %{[sensor (view tspace_ patternQ_) _?]} do
         pattern = M1.operator(patternQ)
         Sensor::View.new(original, tspace, pattern)
       end
@@ -5726,6 +5931,28 @@ module ::Ww::Rack
 
       matchpi %{[appearance tspace_ value_]} do
         Appearance::Standalone.new(original, tspace, value)
+      end
+
+      matchpi %{[resource queryQ_ _?]} do
+        continue unless query = ResourceService.query?(queryQ)
+
+        Resource.new(original, query)
+      end
+
+      matchpi %{[path (pathQ_ reading) _?]} do
+        continue unless path = Rack.path?(pathQ)
+
+        PathReading.new(original, path)
+      end
+
+      matchpi %{[path (pathQ_ report) _?]} do
+        continue unless path = Rack.path?(pathQ)
+
+        PathReport.new(original, path)
+      end
+
+      matchpi %{[path (. report) _?]} do
+        CwdReport.new(original)
       end
 
       otherwise do
@@ -6980,24 +7207,26 @@ module ::Ww::Rack
   class Context
     property? last_tstep_root : Root | Inert?
 
-    def initialize(@signal : BlockingSignal)
+    def initialize(signal : BlockingSignal)
       @wg = WaitGroup.new
 
-      @fs_tasks = FsTaskBoard.new(@wg, @signal) { |task, ping| Fs.execute(task, ping) }
-      @parser_tasks = ParserTaskBoard.new(@wg, @signal) { |task, ping| Parser.execute(task, ping) }
-      @rewriter_tasks = RewriterTaskBoard.new(@wg, @signal) { |task, ping| Rewriter.execute(task, ping) }
+      @fs_tasks = FsTaskBoard.new(@wg, signal) { |task, ping| Fs.execute(task, ping) }
+      @parser_tasks = ParserTaskBoard.new(@wg, signal) { |task, ping| Parser.execute(task, ping) }
+      @rewriter_tasks = RewriterTaskBoard.new(@wg, signal) { |task, ping| Rewriter.execute(task, ping) }
 
       @time_origin = Time.instant
       @time_checkpoint = Time::Span.zero
       @time_periods = Set(Time::Span).new
       @time_deadlines = Set(Time::Span).new
+
+      @worldboard = Worldboard.new(signal)
     end
 
     # Returns `true` if there are pending background or future tasks, or any
     # other sort of business. Quiescence cannot be reached while the context
     # is pending.
     def pending? : Bool
-      {@fs_tasks, @parser_tasks, @rewriter_tasks}.any?(&.pending?)
+      {@fs_tasks, @parser_tasks, @rewriter_tasks, @worldboard}.any?(&.pending?)
     end
 
     def deadline? : Time::Instant?
@@ -7025,8 +7254,9 @@ module ::Ww::Rack
     end
 
     # Blocks until all subordinate background tasks / workers and so on terminate.
-    def sync : Nil
+    def shutdown : Nil
       @wg.wait
+      @worldboard.shutdown
     end
 
     # :nodoc:
@@ -7037,11 +7267,13 @@ module ::Ww::Rack
             @time_periods.clear
             @time_deadlines.clear
 
-            time_now = Time.instant - @time_origin
-            begin
-              yield ContextEpoch.new(fs_rdv, parser_rdv, rewriter_rdv, @time_checkpoint, time_now, @time_periods, @time_deadlines)
-            ensure
-              @time_checkpoint = time_now
+            @worldboard.step do |worldboard|
+              time_now = Time.instant - @time_origin
+              begin
+                yield ContextEpoch.new(fs_rdv, parser_rdv, rewriter_rdv, @time_checkpoint, time_now, @time_periods, @time_deadlines, worldboard)
+              ensure
+                @time_checkpoint = time_now
+              end
             end
           end
         end
@@ -7056,7 +7288,8 @@ module ::Ww::Rack
     time_checkpoint : Time::Span,
     time_now : Time::Span,
     time_periods : Set(Time::Span),
-    time_deadlines : Set(Time::Span)
+    time_deadlines : Set(Time::Span),
+    worldboard : Worldboard::Access
 
   alias Advance = ContextEpoch, Hypergraph, Array(Txn) ->
 
@@ -7844,6 +8077,51 @@ module ::Ww::Rack
       next if query == reply # unchanged
 
       txns << EdgeTemplate.writeback(hg, situated, reply)
+    end
+
+    hg.each(Resource) do |resource|
+      entity = epoch.worldboard.single?(Worldboard::ResourceEntity, query: resource.node.query)
+      if entity.nil?
+        epoch.worldboard.spawn(Worldboard::ResourceEntity, resource.node.query)
+        next
+      end
+
+      # (resource _ ⏏)  (resource _ ⏏_⏏)
+      txns << txn(resource, {2, entity.response?})
+    end
+
+    hg.each(PathReading) do |path_reading|
+      entity = epoch.worldboard.single?(Worldboard::PathReadingEntity, path: path_reading.node.path)
+      if entity.nil?
+        epoch.worldboard.spawn(Worldboard::PathReadingEntity, path_reading.node.path)
+        next
+      end
+
+      # (path (_ reading) ⏏)  (path (_ reading) ⏏_⏏)
+      txns << txn(path_reading, {2, entity.reading?})
+    end
+
+    hg.each(PathReport) do |path_report|
+      entity = epoch.worldboard.single?(Worldboard::PathReportEntity, path: path_report.node.path)
+      if entity.nil?
+        epoch.worldboard.spawn(Worldboard::PathReportEntity, path_report.node.path)
+        next
+      end
+
+      # (path (_ report) ⏏)  (path (_ report) ⏏_⏏)
+      txns << txn(path_report, {2, entity.report?})
+    end
+
+    hg.each(CwdReport) do |path_report|
+      cwd = Term::Dict.build do |commit|
+        path = Ww.roots.cwd
+        path.each_part do |part|
+          commit << (part == "/" ? :/ : part)
+        end
+      end
+
+      # (path (. report) ⏏)  (path (. report) ⏏_⏏)
+      txns << txn(path_report, {2, cwd})
     end
   end
 
@@ -8887,8 +9165,8 @@ module ::Ww::Rack
 
     # Blocks until all subordinate background tasks / workers and so on terminate.
     # Part of a well-formed Simulator teardown routine.
-    def sync : Nil
-      @ctx.sync
+    def shutdown : Nil
+      @ctx.shutdown
     end
   end
 
@@ -9528,5 +9806,654 @@ module ::Ww::Rack
       _, gnd = gnds.find! { |key, _| key == addr }
       {gnd.original, gnd.merge_policy}
     end
+  end
+end
+
+# transcribe
+
+module ::Ww::Rack
+  def transcribe(report : PathService::DirListing) : Term
+    result = Term::Dict.build do |commit|
+      commit << :dir
+      commit.with(:timestamp, report.timestamp.to_s)
+      commit.concat(report.entries) { |entry| transcribe(entry) }
+    end
+
+    Term.of(result)
+  end
+
+  def transcribe(report : PathService::FileListing) : Term
+    Term.of(:file,
+      timestamp: report.timestamp.to_s,
+      size: transcribe(Bytesize.new(report.bytesize)),
+    )
+  end
+
+  def transcribe(report : PathService::Absent) : Term
+    Term.of(:absent, report.detail)
+  end
+
+  def transcribe(report : PathService::DirEntry) : Term
+    Term.of(:dir, report.path.basename)
+  end
+
+  def transcribe(report : PathService::FileEntry) : Term
+    Term.of(:file, report.path.basename)
+  end
+
+  # |@ rack.path.reading
+  #
+  # |@summary
+  # The result of attempting to read a file or a file system entry.
+
+  # |@ rack.path.reading
+  #
+  # |@pattern
+  # (absent detail_string)
+  #
+  # |@key detail
+  # Tells the reason why reading failed.
+  #
+  # |@block
+  # Appears if the file does not exist or any other OS error occurs while
+  # reading it. *detail* should tell the reason.
+
+  # |@ rack.path.reading
+  #
+  # |@pattern
+  # (present content_string)
+  #
+  # |@key content
+  # The content of the file as a string.
+  #
+  # |@block
+  # Appears if the file exists, is readable, and its *content* is valid UTF-8.
+
+  # |@ rack.path.reading
+  #
+  # |@pattern
+  # (present content_blob)
+  #
+  # |@key content
+  # The content of the file as a blob.
+  #
+  # |@block
+  # Appears if the file exists, is readable, but its content does not appear
+  # to be UTF-8. That is, the file *content* is treated as an opaque blob.
+
+  def transcribe(report : PathService::ContentReading) : Term
+    Term.of(:present, transcribe(report.blob))
+  end
+
+  # |@ rack.path.reading
+  #
+  # |@pattern
+  # (digest hash_string ⍊ size_)
+  #
+  # |@key hash
+  # The SHA-256 digest of the file content.
+  #
+  # |@key size rack.path.size
+  # The size of the file.
+  #
+  # |@block
+  # Appears if the file exists, is readable, but is too large to safely load
+  # into memory. The cutoff is currently 64 MiB.
+  def transcribe(report : PathService::DigestReading) : Term
+    Term.of(:digest, report.digest.hexstring, size: transcribe(Bytesize.new(report.bytesize)))
+  end
+
+  # FIXME: This isn't a good idea. We must let the user choose to interpret
+  # blobs this way if UTF-8.
+  def transcribe(blob : Term::Blob) : Term
+    if blob.utf8?
+      return Term.of(blob.to_string)
+    end
+
+    Term.of(blob)
+  end
+
+  defrecord Bytesize, value : Int64
+
+  # |@ rack.path.size
+  #
+  # |@pattern
+  # {¦ ±bytes human_string}
+  #
+  # |@key bytes
+  # The size in bytes.
+  #
+  # |@key human
+  # The size as a human-readable string, for example, `"32 MiB"`.
+  #
+  # |@summary
+  # Represents the size of a file or a file system entry.
+  def transcribe(bytesize : Bytesize) : Term
+    Term.of(bytes: bytesize.value, human: bytesize.value.humanize_bytes)
+  end
+
+  def transcribe(response : ResourceService::Present) : Term
+    Term.of(:present, transcribe(response.content))
+  end
+
+  def transcribe(response : ResourceService::Absent) : Term
+    Term.of(:absent, response.detail)
+  end
+end
+
+# observation
+
+class Worldboard
+  alias Observation = PathService::Notification | HTTPService::Notification |
+                      ResourceResponseChanged | ResourceLost | PathReadingChanged |
+                      PathReadingLost | PathReportChanged | PathReportLost
+
+  defrecord ResourceResponseChanged, id : ResourceId, response : Term
+  defrecord ResourceLost, id : ResourceId
+
+  defrecord PathReadingChanged, id : ResourceId, reading : Term
+  defrecord PathReadingLost, id : ResourceId
+
+  defrecord PathReportChanged, id : ResourceId, report : Term
+  defrecord PathReportLost, id : ResourceId
+end
+
+# entity
+
+class Worldboard
+  alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity
+
+  struct ResourceId
+    # :nodoc:
+    def initialize(@repr : UInt64)
+    end
+
+    @@seq = Atomic(UInt64).new(0u64)
+
+    def self.mint : ResourceId
+      new(@@seq.add(1, :relaxed))
+    end
+  end
+
+  # Entity type associated with the `rack.resource` node.
+  class ResourceEntity
+    alias ControlQueue = BlockingQueue(InvalidateMessage | CloseMessage)
+
+    getter query : ResourceService::Query
+    getter? response : Term?
+
+    # :nodoc:
+    def initialize(
+      @id : ResourceId,
+      @control : ControlQueue,
+      @closure : WaitGroup,
+      @query, @response,
+    )
+    end
+
+    private def self.mainloop(id : ResourceId, control : ControlQueue, query : ResourceService::Query, observations : AtomicQueue) : Nil
+      resolver = ResourceService.resolve(query)
+      watching0 : NormalPath? = nil
+
+      begin
+        loop do
+          resn = resolver.poll?.try(&.unwrap)
+          if resn.nil?
+            # Wait for invalidation or closure.
+            case control.shift
+            in CloseMessage      then return # Closed
+            in InvalidateMessage then next   # Retry
+            end
+          end
+
+          # Request a new promise since the previous one was resolved.
+          resolver = ResourceService.resolve(query)
+
+          pass do
+            watching1 = nil
+            if resn.is_a?(ResourceService::FileQuery)
+              next if watching0 == resn.path.parent
+              watching1 = resn.path.parent
+            end
+
+            # Unsubscribe from the previous path.
+            if watching0
+              PathMonitorService.delete(watching0)
+            end
+
+            # Subscribe to the new path.
+            if watching1
+              watching0 = watching1
+              PathMonitorService.add(watching1)
+            end
+          end
+
+          # It can fail to find the necessary stuff (e.g. missing font) even
+          # during resolution.
+          if resn.is_a?(ResourceService::Absent)
+            observations << ResourceResponseChanged.new(id, Rack.transcribe(resn))
+            next
+          end
+
+          responseP = ResourceService.get!(resn)
+
+          loop do
+            if response = responseP.poll?
+              observations << ResourceResponseChanged.new(id, Rack.transcribe(response.unwrap))
+              # Request a new promise since the previous one was resolved.
+              responseP = ResourceService.get!(resn)
+            end
+
+            case control.shift
+            in CloseMessage      then return # Closed
+            in InvalidateMessage then next   # Retry
+            end
+          end
+        end
+      ensure
+        # Make sure to unsubscribe if we're subscribed to a path.
+        if watching0
+          PathMonitorService.delete(watching0)
+        end
+
+        observations << ResourceLost.new(id)
+      end
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), query : ResourceService::Query) : ResourceEntity
+      id = ResourceId.mint
+      control = ControlQueue.new
+
+      closure = WaitGroup.new
+      closure.spawn(name: "ResourceEntity##{id} for #{query.class}") do
+        mainloop(id, control, query, observations)
+      end
+
+      new(id, control, closure, query, response: nil)
+    end
+
+    # NOTE: Closure is blocking.
+    def dismiss : WaitGroup
+      @control << CloseMessage.new
+      @closure
+    end
+
+    # NOTE: We have very coarse-grained knowledge about *query*, so we invalidate
+    # quite aggressively.
+    def rewrite(observation : PathService::Notification | HTTPService::Notification) : ResourceEntity?
+      @control << InvalidateMessage.new
+      self
+    end
+
+    def rewrite(observation : ResourceResponseChanged) : ResourceEntity?
+      unless @id == observation.id
+        return self
+      end
+
+      @response = observation.response
+      self
+    end
+
+    # NOTE: When we have ResourceLost, this means the underlying fiber is already dead,
+    # so we don't have to despawn().
+    def rewrite(observation : ResourceLost) : ResourceEntity?
+      unless @id == observation.id
+        return self
+      end
+
+      nil # delete entity
+    end
+
+    def rewrite(observation : Observation) : ResourceEntity?
+      self
+    end
+  end
+
+  # Entity type associated with the *reading* variant of the `rack.path` node.
+  class Worldboard::PathReadingEntity
+    alias ControlQueue = BlockingQueue(InvalidateMessage | CloseMessage)
+
+    getter path : NormalPath
+    getter? reading : Term?
+
+    # :nodoc:
+    def initialize(
+      @id : ResourceId,
+      @control : ControlQueue,
+      @closure : WaitGroup,
+      @path, @reading,
+    )
+    end
+
+    private def self.mainloop(id : ResourceId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
+      PathMonitorService.add(path.parent)
+
+      begin
+        promise = PathService.read(path)
+
+        loop do
+          if reading = promise.poll?.try(&.unwrap)
+            observations << PathReadingChanged.new(id, Rack.transcribe(reading))
+            # Request a new promise since the previous one was resolved.
+            promise = PathService.read(path)
+          end
+
+          # Wait for invalidation or closure.
+          case control.shift
+          in CloseMessage      then return # Closed
+          in InvalidateMessage then next   # Retry
+          end
+        end
+      ensure
+        # Make sure to unsubscribe if we're subscribed to a path.
+        PathMonitorService.delete(path.parent)
+
+        observations << PathReadingLost.new(id)
+      end
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), path : NormalPath) : PathReadingEntity
+      id = ResourceId.mint
+      control = ControlQueue.new
+
+      closure = WaitGroup.new
+      closure.spawn(name: "PathReadingEntity##{id} for #{path}") do
+        mainloop(id, control, path, observations)
+      end
+
+      new(id, control, closure, path, reading: nil)
+    end
+
+    # NOTE: Closure is blocking.
+    def dismiss : WaitGroup
+      @control << CloseMessage.new
+      @closure
+    end
+
+    def rewrite(observation : PathService::Notification) : PathReadingEntity?
+      unless @path.in?(observation.path, observation.path.parent)
+        return self
+      end
+
+      @control << InvalidateMessage.new
+      self
+    end
+
+    def rewrite(observation : PathReadingChanged) : PathReadingEntity?
+      unless @id == observation.id
+        return self
+      end
+
+      @reading = observation.reading
+      self
+    end
+
+    # NOTE: When we have PathReadingLost, this means the underlying fiber is already dead,
+    # so we don't have to despawn().
+    def rewrite(observation : PathReadingLost) : PathReadingEntity?
+      unless @id == observation.id
+        return self
+      end
+
+      nil # delete entity
+    end
+
+    def rewrite(observation : Observation) : PathReadingEntity?
+      self
+    end
+  end
+
+  # Entity type associated with the *report* variant of the `rack.path` node.
+  class PathReportEntity
+    alias ControlQueue = BlockingQueue(InvalidateMessage | CloseMessage)
+
+    getter path : NormalPath
+    getter? report : Term?
+
+    # :nodoc:
+    def initialize(
+      @id : ResourceId,
+      @control : ControlQueue,
+      @closure : WaitGroup,
+      @path, @report,
+    )
+    end
+
+    private def self.mainloop(id : ResourceId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
+      PathMonitorService.add(path)
+
+      begin
+        promise = PathService.report(path)
+
+        loop do
+          if report = promise.poll?.try(&.unwrap)
+            observations << PathReportChanged.new(id, Rack.transcribe(report))
+            # Request a new promise since the previous one was resolved.
+            promise = PathService.report(path)
+          end
+
+          # Wait for invalidation or closure.
+          case control.shift
+          in CloseMessage      then return # Closed
+          in InvalidateMessage then next   # Retry
+          end
+        end
+      ensure
+        # Make sure to unsubscribe if we're subscribed to a path.
+        PathMonitorService.delete(path)
+
+        observations << PathReportLost.new(id)
+      end
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), path : NormalPath) : PathReportEntity
+      id = ResourceId.mint
+      control = ControlQueue.new
+
+      closure = WaitGroup.new
+      closure.spawn(name: "PathReportEntity##{id} for #{path}") do
+        mainloop(id, control, path, observations)
+      end
+
+      new(id, control, closure, path, report: nil)
+    end
+
+    # NOTE: Closure is blocking.
+    def dismiss : WaitGroup
+      @control << CloseMessage.new
+      @closure
+    end
+
+    def rewrite(observation : PathService::Notification) : PathReportEntity?
+      unless @path == observation.path
+        return self
+      end
+
+      @control << InvalidateMessage.new
+      self
+    end
+
+    def rewrite(observation : PathReportChanged) : PathReportEntity?
+      unless @id == observation.id
+        return self
+      end
+
+      @report = observation.report
+      self
+    end
+
+    # NOTE: When we have PathReportLost, this means the underlying fiber is already dead,
+    # so we don't have to despawn().
+    def rewrite(observation : PathReportLost) : PathReportEntity?
+      unless @id == observation.id
+        return self
+      end
+
+      nil # delete entity
+    end
+
+    def rewrite(observation : Observation) : PathReportEntity?
+      self
+    end
+  end
+end
+
+class Worldboard
+  defrecord InvalidateMessage
+  defrecord CloseMessage
+
+  # :nodoc:
+  def initialize(@observations : AtomicQueue(Observation))
+    @live = [] of Entity
+    @survivors = [] of Entity
+    @relays = [] of ServiceBroadcast::QueueId
+  end
+
+  def self.new(signal : BlockingSignal) : Worldboard
+    observations = AtomicQueue(Observation).new(-> { signal.call })
+    new(observations)
+  end
+
+  def pending? : Bool
+    @live.present? || @survivors.present?
+  end
+
+  protected def spawn(cls : Class, *args, **kwargs) : Nil
+    @survivors << cls.spawn(@observations, *args, **kwargs)
+  end
+
+  protected def single?(cls : T.class, **filter : **Filter) : T? forall T, Filter
+    {% unless T < Entity %}
+      {% T.raise "expected an Entity class" %}
+    {% end %}
+
+    pool = Pf::Kit.stack_array({entity: T, index: UInt32}, 8)
+
+    {@live, @survivors}.zip({true, false}) do |entities, prolong|
+      entities.each_with_index do |entity, index|
+        next unless entity.is_a?(T)
+
+        {% begin %}
+          {% for key, _ in Filter %}
+            next unless entity.{{key}} == filter[{{key.symbolize}}]
+          {% end %}
+        {% end %}
+
+        if prolong
+          pool << {entity: entity, index: index.to_u32}
+        else
+          pool << {entity: entity, index: UInt32::MAX} # mark it's already in survivors
+        end
+      end
+    end
+
+    return unless row = pool.single?
+
+    if row[:index] == UInt32::MAX # already in survivors
+      return row[:entity]
+    end
+
+    @live.delete_at(row[:index])
+    @survivors << row[:entity]
+    row[:entity]
+  end
+
+  private def update(observation : Observation) : Nil
+    deletions = Pf::Kit.stack_array(Int32)
+
+    @live.each_with_index do |entity, index|
+      successor = entity.rewrite(observation)
+      next if successor.same?(entity)
+
+      if successor.nil?
+        deletions << index
+        next
+      end
+
+      @live[index] = successor
+    end
+
+    deletions.reverse_each do |index|
+      @live.delete_at(index)
+    end
+  end
+
+  struct Access
+    # :nodoc:
+    def initialize(@worldboard : Worldboard)
+    end
+
+    def spawn(cls : Class, *args, **kwargs) : Nil
+      @worldboard.spawn(cls, *args, **kwargs)
+    end
+
+    def single?(cls : T.class, **filter) : T? forall T
+      @worldboard.single?(cls, **filter)
+    end
+  end
+
+  def step(& : Access ->) : Nil
+    assert @survivors.empty?
+
+    if @relays.empty?
+      assert @live.empty?
+      boot
+    end
+
+    observations = @observations.swap
+    observations.each { |observation| update(observation) }
+
+    yield Access.new(self)
+
+    turnover
+  end
+
+  # Sweeps unreachable entities. Waits until all such entities terminate.
+  private def turnover : Nil
+    @live.map(&.dismiss).each(&.wait)
+    @live.clear
+    @live, @survivors = @survivors, @live
+  end
+
+  # Launches auxiliary fibers associated with Worldboard itself (not with any entity).
+  private def boot : Nil
+    assert @relays.empty?
+
+    queue_ids = BlockingQueue(ServiceBroadcast::QueueId).new
+
+    spawn(name: "(Worldboard) Path invalidation relay") do
+      PathService.listen(queue_ids) do |notification|
+        @observations << notification
+      end
+    end
+
+    spawn(name: "(Worldboard) HTTP invalidation relay") do
+      HTTPService.listen(queue_ids) do |notification|
+        @observations << notification
+      end
+    end
+
+    @relays << queue_ids.shift
+    @relays << queue_ids.shift
+  end
+
+  # Performs the shutdown routine. Reusing the same worldboard after shutdown
+  # is safe: the worldboard will "boot" again during `step`.
+  def shutdown : Nil
+    # Dismiss all live agents.
+    @live.map(&.dismiss).each(&.wait)
+    @live.clear
+    @survivors.map(&.dismiss).each(&.wait)
+    @survivors.clear
+
+    wg = WaitGroup.new(@relays.size)
+    @relays.each do |relay|
+      PathService.broadcast(StopListening.new(relay, wg))
+      HTTPService.broadcast(StopListening.new(relay, wg))
+    end
+    @relays.clear
+    wg.wait
+
+    @observations.clear
   end
 end
