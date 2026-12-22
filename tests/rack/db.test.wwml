@@ -3,7 +3,7 @@
   (frame
     (cell @fs-request (delete file if exists "/tmp/wirewright-db0-people.db"))
     (cell @fs-response)
-    (fs @fs-request @fs-response)
+    (fs (@fs-request -> @fs-response))
 
     (guard (@fs-response (ok _))
       (circuit @connection

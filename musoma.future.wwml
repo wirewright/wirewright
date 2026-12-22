@@ -2195,7 +2195,7 @@
 
     (cell @win)
     (cell @wout)
-    (fs @win @wout)
+    (fs (@win -> @wout))
     (discard @wout)
 
     (backsys

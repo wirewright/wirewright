@@ -447,6 +447,8 @@ module ::Ww::Rack
     SigPathReport
     SigPathReading
 
+    SigDatabase
+
     # Unfortunately, Crystal doesn't allow us to extend Flags enums from MxRack,
     # so we have to use this...
     {% if flag?(:neomxrack) %}
@@ -491,7 +493,6 @@ module ::Ww::Rack
     # NOTE: Please keep track of free slots by taking them away. This way,
     # it is easier to see how much spare space is available.
 
-    # <free>
     # <free>
     # <free>
     # <free>
@@ -2741,429 +2742,6 @@ module ::Ww::Rack
       yield query
       yield reply
     end
-
-    alias Request = CreateFile | CreateDir | CreateDirIfMissing | DeleteFile | DeleteFileIfExists |
-                    DeleteDir | DeleteDirIfExists | Move | CreateTmpFile | OverwriteFile | AppendFile |
-                    ReadTextFile | ReadBinaryFile
-
-    defrecord CreateFile, path : NormalPath
-    defrecord CreateDir, path : NormalPath
-    defrecord CreateDirIfMissing, path : NormalPath
-    defrecord DeleteFile, path : NormalPath
-    defrecord DeleteFileIfExists, path : NormalPath
-    defrecord DeleteDir, path : NormalPath, recursive : Bool
-    defrecord DeleteDirIfExists, path : NormalPath, recursive : Bool
-    defrecord Move, src : NormalPath, dst : NormalPath
-    defrecord CreateTmpFile, parent : NormalPath
-    defrecord OverwriteFile, path : NormalPath, content : Term::Str | Term::Blob
-    defrecord AppendFile, path : NormalPath, content : Term::Str | Term::Blob
-    defrecord ReadTextFile, path : NormalPath
-    defrecord ReadBinaryFile, path : NormalPath
-
-    def self.request?(term : Term) : Request?
-      # |@ rack.fs.request
-      #
-      # |@summary
-      # Requests that you can make to the file system.
-      Term.case(term) do
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [create file path_string]
-        #
-        # |@block
-        # Creates a file at *path* if missing. This works like the shell
-        # command `touch`.
-        matchpi %{[create file path_string]}, path: NormalPath do
-          CreateFile.new(path)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [create dir path_string]
-        #
-        # |@block
-        # Creates a directory at *path*. Fails if *path* exists. This works
-        # like the shell command `mkdir`.
-        matchpi %{[create dir path_string]}, path: NormalPath do
-          CreateDir.new(path)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [create dir if missing path_string]
-        #
-        # |@block
-        # Creates a directory at *path* if it is missing.
-        matchpi %{[create dir if missing path_string]}, path: NormalPath do
-          CreateDirIfMissing.new(path)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [delete file path_string]
-        #
-        # |@block
-        # Removes the file at *path*. Fails if *path* does not exist or is
-        # a directory.
-        matchpi %{[delete file path_string]}, path: NormalPath do
-          DeleteFile.new(path)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [delete file if exists path_string]
-        #
-        # |@block
-        # Removes the file at *path* if present. Fails if *path* is a directory.
-        matchpi %{[delete file if exists path_string]}, path: NormalPath do
-          DeleteFileIfExists.new(path)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # (delete dir path_string ⍊ recursive⋮ false)
-        #
-        # |@key recursive
-        # Whether to delete recursively (e.g. `rm` vs. `rm -r`). If `false`, fails
-        # if *path* is a nonempty directory.
-        #
-        # |@block
-        # Removes the directory at *path*. Fails if *path* does not exist or is a file.
-        matchpi %{(delete dir path_string ⍊ recursive⋮ false)}, path: NormalPath do
-          DeleteDir.new(path, recursive.true?)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # (delete dir if exists path_string ⍊ recursive⋮ false)
-        #
-        # |@key recursive
-        # Whether to delete recursively (e.g. `rm` vs. `rm -r`). If `false`, fails
-        # if *path* is a nonempty directory.
-        #
-        # |@block
-        # Removes the directory at *path* if present. Fails if *path* is a file.
-        matchpi %{(delete dir if exists path_string ⍊ recursive⋮ false)}, path: NormalPath do
-          DeleteDirIfExists.new(path, recursive.true?)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [move src_string to dst_string]
-        #
-        # |@block
-        # Moves a file system entry from a source path *src* to a destination path
-        # *dst*. If *dst* is on another device, *src* is copied to *dst* and removed.
-        matchpi %{[move src_string to dst_string]}, src: NormalPath, dst: NormalPath do
-          Move.new(src, dst)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [create temporary file in parent_string]
-        #
-        # |@key parent
-        # Path to the directory where the temporary file should be created.
-        #
-        # |@block
-        # Creates a temporary file in the given *parent* directory. Its name can
-        # be retrieved from the `rack.fs.response` (`present`). You are responsible
-        # for eventually removing it.
-        matchpi %{[create temporary file in parent_string]}, parent: NormalPath do
-          CreateTmpFile.new(parent)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [overwrite file path_string content_blob]
-        # [overwrite file path_string content_string]
-        #
-        # |@block
-        # Overwrites the contents of the file at *path* with *content*. The file
-        # will be created if missing.
-        matchpi %{[overwrite file path_string content_]}, path: NormalPath do |content|
-          continue unless content = content.as_s? || content.as_blob?
-
-          OverwriteFile.new(path, content)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [append to file path_string content_blob]
-        # [append to file path_string content_string]
-        #
-        # |@block
-        # Appends *content* to the file at *path*. The file will be created
-        # if missing.
-        matchpi %{[append to file path_string content_]}, path: NormalPath do |content|
-          continue unless content = content.as_s? || content.as_blob?
-
-          AppendFile.new(path, content)
-        end
-
-        # |@ rack.fs.request
-        #
-        # |@pattern
-        # [read text file path_string]
-        # [read binary file path_string]
-        #
-        # |@block
-        # Reads the content of the file at *path* if it exists. The result is a string
-        # for `text` files (encoded using UTF-8; an error otherwise), and a blob
-        # for `binary` files.
-
-        matchpi %{[read text file path_string]}, path: NormalPath do
-          ReadTextFile.new(path)
-        end
-
-        matchpi %{[read binary file path_string]}, path: NormalPath do
-          ReadBinaryFile.new(path)
-        end
-
-        otherwise { }
-      end
-    end
-
-    alias Response = Present | Absent | Moved | Read | Wrote | Err
-
-    defrecord Present, path : NormalPath
-    defrecord Absent, path : NormalPath
-    defrecord Moved, src : NormalPath, dst : NormalPath
-    defrecord Read, path : NormalPath, content : Term::Str | Term::Blob
-    defrecord Wrote, path : NormalPath
-    defrecord Err, detail : String
-
-    def self.transcribe(response : Response) : Term
-      # |@ rack.fs.response
-      #
-      # |@summary
-      # The possible responses to a request.
-      case response
-      in Present
-        # |@ rack.fs.response
-        #
-        # |@pattern
-        # (ok (present path_string))
-        #
-        # |@block
-        # Confirms that an action was carried out after which *path* was
-        # observed present.
-        Term.of(:ok, {:present, response.path})
-      in Absent
-        # |@ rack.fs.response
-        #
-        # |@pattern
-        # (ok (absent path_string))
-        #
-        # |@block
-        # Confirms that an action was carried out after which *path* was
-        # observed absent.
-        Term.of(:ok, {:absent, response.path})
-      in Read
-        # |@ rack.fs.response
-        #
-        # |@pattern
-        # (ok (read path_string content_string))
-        # (ok (read path_string content_blob))
-        #
-        # |@block
-        # Shows the content of the file at *path* at some indeterminate point
-        # in the past.
-        Term.of(:ok, {:read, response.path, response.content})
-      in Wrote
-        # |@ rack.fs.response
-        #
-        # |@pattern
-        # (ok (wrote path_string))
-        #
-        # |@block
-        # Confirms that an action was carried out after which the content
-        # of the file at *path* changed.
-        Term.of(:ok, {:wrote, response.path})
-      in Moved
-        # |@ rack.fs.response
-        #
-        # |@pattern
-        # (ok (moved src_string dst_string))
-        #
-        # |@block
-        # Confirms that the file system entry at *src* was moved to *dst*.
-        Term.of(:ok, {:moved, response.src, response.dst})
-      in Err
-        # |@ rack.fs.response
-        #
-        # |@pattern
-        # (err detail_string)
-        #
-        # |@block
-        # Signals that an error occurred while performing a request. *detail*
-        # explains the reason.
-        Term.of(:err, response.detail)
-      end
-    end
-
-    def self.execute(task : CreateFile, ping : TaskBoard::Ping) : Response
-      FileUtils.touch(task.path.unwrap)
-      Present.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : CreateDir, ping : TaskBoard::Ping) : Response
-      FileUtils.mkdir(task.path.unwrap)
-      Present.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : CreateDirIfMissing, ping : TaskBoard::Ping) : Response
-      FileUtils.mkdir(task.path.unwrap)
-      Present.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : DeleteFile, ping : TaskBoard::Ping) : Response
-      FileUtils.rm(task.path.unwrap)
-      Absent.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : DeleteFileIfExists, ping : TaskBoard::Ping) : Response
-      FileUtils.rm_f(task.path.unwrap)
-      Absent.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : DeleteDir, ping : TaskBoard::Ping) : Response
-      if task.recursive
-        FileUtils.rm_r(task.path.unwrap)
-      else
-        FileUtils.rmdir(task.path.unwrap)
-      end
-
-      Absent.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : DeleteDirIfExists, ping : TaskBoard::Ping) : Response
-      begin
-        if task.recursive
-          FileUtils.rm_r(task.path.unwrap)
-        else
-          FileUtils.rmdir(task.path.unwrap)
-        end
-      rescue File::NotFoundError
-      end
-
-      Absent.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : Move, ping : TaskBoard::Ping) : Response
-      FileUtils.mv(task.src.unwrap, task.dst.unwrap)
-      Moved.new(task.src, task.dst)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : CreateTmpFile, ping : TaskBoard::Ping) : Response
-      name = File.tempname(prefix: "ww", suffix: nil, dir: task.parent.unwrap.to_s)
-      File.touch(name)
-      Present.new(NormalPath[task.parent / name])
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : OverwriteFile, ping : TaskBoard::Ping) : Response
-      case content = task.content
-      in Term::Str # Assume UTF-8 / text
-        File.write(task.path.unwrap, content.to(String), mode: "w")
-      in Term::Blob # Assume binary data
-        File.open(task.path.unwrap, mode: "wb", &.write(content.to_slice))
-      end
-
-      Wrote.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : AppendFile, ping : TaskBoard::Ping) : Response
-      case content = task.content
-      in Term::Str # Assume UTF-8 / text
-        File.write(task.path.unwrap, content.to(String), mode: "a")
-      in Term::Blob # Assume binary data
-        File.open(task.path.unwrap, mode: "ab", &.write(content.to_slice))
-      end
-
-      Wrote.new(task.path)
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    # :nodoc:
-    READ_BLOCK_SIZE = 4096
-
-    def self.execute(task : ReadTextFile, ping : TaskBoard::Ping) : Response
-      File.open(task.path.unwrap, "r") do |src|
-        content = String.build do |dst|
-          # Read in blocks to have an opportunity to call ping.
-          loop do
-            ping.call
-
-            finished = false
-
-            READ_BLOCK_SIZE.times do
-              unless chr = src.read_char
-                finished = true
-                break
-              end
-
-              dst << chr
-            end
-
-            break if finished
-          end
-        end
-
-        Read.new(task.path, Term[content])
-      end
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
-
-    def self.execute(task : ReadBinaryFile, ping : TaskBoard::Ping) : Response
-      File.open(task.path.unwrap, "r") do |src|
-        content = Term::Blob.build do |dst|
-          # Read in blocks to have an opportunity to call ping.
-          loop do
-            ping.call
-
-            bytes_read = IO.copy(src, dst, limit: READ_BLOCK_SIZE)
-            break if bytes_read.zero?
-          end
-        end
-
-        Read.new(task.path, Term[content])
-      end
-    rescue e : File::Error | IO::Error
-      Err.new(e.message || "internal error")
-    end
   end
 
   module Timing
@@ -4002,6 +3580,31 @@ module ::Ww::Rack
     end
 
     def each_edge(& : Term ->) : Nil
+    end
+  end
+
+  class Database
+    include IGnd
+
+    getter original : Term
+    getter stmt : Term
+    getter uri : URI
+    getter response : Term
+
+    def initialize(@original, @stmt, @uri, @response)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigDatabase
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+      yield stmt
+      yield response
     end
   end
 
@@ -5608,7 +5211,11 @@ module ::Ww::Rack
         Rewriter::RegimeTemplate.new(original, template, templateQ, rewriter, cache, nop)
       end
 
-      matchpi %{[fs @query_ @reply_]} do
+      # status can be:
+      #   - starting
+      #   - executing
+      #   - ready
+      matchpi %{[fs (@query_ -> @reply_) _?]} do
         continue if recognizer.editing?(original)
 
         Fs.new(original, query, reply)
@@ -5877,82 +5484,125 @@ module ::Ww::Rack
       # ;; ...
       # ```
       matchpi %{[sensor (view tspace_ patternQ_) _?]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Sensor::View.new(original, tspace, pattern)
       end
 
       matchpi %{[sensor (view tspace_ patternQ_ @tgt_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         Sensor::ViewTemplate.new(original, tspace, pattern, tgt, template)
       end
 
       matchpi %{[sensor (batch tspace_ patternQ_)]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Sensor::Batch.new(original, tspace, pattern)
       end
 
       matchpi %{[sensor (batch tspace_ patternQ_ @tgt_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         Sensor::BatchTemplate.new(original, tspace, pattern, tgt, template)
       end
 
       matchpi %{[sensor (queue tspace_ patternQ_) _*]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Sensor::Queue.new(original, tspace, pattern)
       end
 
       matchpi %{[sensor (queue tspace_ patternQ_ @tgt_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         Sensor::QueueTemplate.new(original, tspace, pattern, tgt, template)
       end
 
       matchpi %{[sensor (journal tspace_ patternQ_) _*]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Sensor::Journal.new(original, tspace, pattern)
       end
 
       matchpi %{[sensor (tspace_ patternQ_)]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         Sensor::Single.new(original, tspace, pattern)
       end
 
       matchpi %{[sensor (tspace_ patternQ_ @tgt_) templateQ_]} do
+        continue if recognizer.editing?(original)
+
         pattern = M1.operator(patternQ)
         template = Alloy.compile(Alloy.recognize(templateQ))
         Sensor::SingleTemplate.new(original, tspace, pattern, tgt, template)
       end
 
       matchpi %{[appearance (tspace_ @src_)]} do
+        continue if recognizer.editing?(original)
+
         Appearance::Dependent.new(original, tspace, src)
       end
 
       matchpi %{[appearance tspace_ value_]} do
+        continue if recognizer.editing?(original)
+
         Appearance::Standalone.new(original, tspace, value)
       end
 
       matchpi %{[resource queryQ_ _?]} do
+        continue if recognizer.editing?(original)
         continue unless query = ResourceService.query?(queryQ)
 
         Resource.new(original, query)
       end
 
       matchpi %{[path (pathQ_ reading) _?]} do
+        continue if recognizer.editing?(original)
         continue unless path = Rack.path?(pathQ)
 
         PathReading.new(original, path)
       end
 
       matchpi %{[path (pathQ_ report) _?]} do
+        continue if recognizer.editing?(original)
         continue unless path = Rack.path?(pathQ)
 
         PathReport.new(original, path)
       end
 
       matchpi %{[path (. report) _?]} do
+        continue if recognizer.editing?(original)
+
         CwdReport.new(original)
+      end
+
+      # status can be:
+      #   - connecting
+      #   - up
+      #   - (dn _string)
+      #   - executing
+      matchpi %{[db (@stmt_ -> uriQ_string -> @response_) _?]}, uriQ: String do
+        continue if recognizer.editing?(original)
+        begin
+          continue unless uri = URI.parse(uriQ)
+        rescue URI::Error # No idea if it's raised by URI.parse . . .
+          continue
+        end
+
+        Database.new(original, stmt, uri, response)
       end
 
       otherwise do
@@ -7201,16 +6851,12 @@ module ::Ww::Rack
   alias RewriterTaskBoard = TaskBoard(BlockingSignal, Rewriter::Task, Rewriter::Result)
   alias RewriterRdv = TaskBoard::Rdv(BlockingSignal, Rewriter::Task, Rewriter::Result)
 
-  alias FsTaskBoard = TaskBoard(BlockingSignal, Fs::Request, Fs::Response)
-  alias FsRdv = TaskBoard::Rdv(BlockingSignal, Fs::Request, Fs::Response)
-
   class Context
     property? last_tstep_root : Root | Inert?
 
     def initialize(signal : BlockingSignal)
       @wg = WaitGroup.new
 
-      @fs_tasks = FsTaskBoard.new(@wg, signal) { |task, ping| Fs.execute(task, ping) }
       @parser_tasks = ParserTaskBoard.new(@wg, signal) { |task, ping| Parser.execute(task, ping) }
       @rewriter_tasks = RewriterTaskBoard.new(@wg, signal) { |task, ping| Rewriter.execute(task, ping) }
 
@@ -7226,7 +6872,7 @@ module ::Ww::Rack
     # other sort of business. Quiescence cannot be reached while the context
     # is pending.
     def pending? : Bool
-      {@fs_tasks, @parser_tasks, @rewriter_tasks, @worldboard}.any?(&.pending?)
+      {@parser_tasks, @rewriter_tasks, @worldboard}.any?(&.pending?)
     end
 
     def deadline? : Time::Instant?
@@ -7261,19 +6907,17 @@ module ::Ww::Rack
 
     # :nodoc:
     def epoch(&)
-      @fs_tasks.rdv do |fs_rdv|
-        @parser_tasks.rdv do |parser_rdv|
-          @rewriter_tasks.rdv do |rewriter_rdv|
-            @time_periods.clear
-            @time_deadlines.clear
+      @parser_tasks.rdv do |parser_rdv|
+        @rewriter_tasks.rdv do |rewriter_rdv|
+          @time_periods.clear
+          @time_deadlines.clear
 
-            @worldboard.step do |worldboard|
-              time_now = Time.instant - @time_origin
-              begin
-                yield ContextEpoch.new(fs_rdv, parser_rdv, rewriter_rdv, @time_checkpoint, time_now, @time_periods, @time_deadlines, worldboard)
-              ensure
-                @time_checkpoint = time_now
-              end
+          @worldboard.step do |worldboard|
+            time_now = Time.instant - @time_origin
+            begin
+              yield ContextEpoch.new(parser_rdv, rewriter_rdv, @time_checkpoint, time_now, @time_periods, @time_deadlines, worldboard)
+            ensure
+              @time_checkpoint = time_now
             end
           end
         end
@@ -7282,7 +6926,6 @@ module ::Ww::Rack
   end
 
   defrecord ContextEpoch,
-    fs_rdv : FsRdv,
     parser_rdv : ParserRdv,
     rewriter_rdv : RewriterRdv,
     time_checkpoint : Time::Span,
@@ -7867,19 +7510,54 @@ module ::Ww::Rack
     end
 
     hg.each(Fs) do |fs|
-      next unless query = hg.occupied_place?(fs.addr, fs.node.query)
-      next unless reply = hg.empty_place?(fs.addr, fs.node.reply)
-      next unless request = Fs.request?(query.value)
+      # We initialize the Fs regardless of whether there is a statement.
 
-      if response = epoch.fs_rdv.result?(request)
-        responseQ = Fs.transcribe(response)
-        txns << txn(query.write(Term.rep), reply.write(Term.rep(responseQ)))
+      unless fs_entity = epoch.worldboard.single?(Worldboard::FsEntity)
+        fs_entity = epoch.worldboard.spawn(Worldboard::FsEntity)
+      end
+
+      case state = fs_entity.state
+      in Worldboard::FsEntity::Starting
+        txns << txn(fs, {2, :starting})
+        next
+      in Worldboard::FsEntity::Up
+        query = hg.occupied_place?(fs.addr, fs.node.query)
+        reply = hg.empty_place?(fs.addr, fs.node.reply)
+
+        if query.nil? || reply.nil?
+          txns << txn(fs, {2, :ready})
+          next
+        end
+
+        txns << txn(fs, {2, :executing})
+      end
+
+      unless cmd_entity = epoch.worldboard.single?(Worldboard::FsCommandEntity, fs: fs_entity.id, query: query.value)
+        epoch.worldboard.spawn(Worldboard::FsCommandEntity, fs_entity.id, query.value)
         next
       end
 
-      # File system operations are always executed on a different fiber
-      # to avoid blocking evolution.
-      epoch.fs_rdv.publish(request)
+      next unless result = cmd_entity.reply?
+
+      txns << txn(
+        txn(fs, {2, :ready}),
+        query.write(Term.rep),
+        reply.write(Term.rep(result)),
+      )
+
+      # next unless query = hg.occupied_place?(fs.addr, fs.node.query)
+      # next unless reply = hg.empty_place?(fs.addr, fs.node.reply)
+      # next unless request = Fs.request?(query.value)
+
+      # if response = epoch.fs_rdv.result?(request)
+      #   responseQ = Fs.transcribe(response)
+      #   txns << txn(query.write(Term.rep), reply.write(Term.rep(responseQ)))
+      #   next
+      # end
+
+      # # File system operations are always executed on a different fiber
+      # # to avoid blocking evolution.
+      # epoch.fs_rdv.publish(request)
     end
 
     hg.each(Timing::Sequencer) do |sequencer|
@@ -8122,6 +7800,50 @@ module ::Ww::Rack
 
       # (path (. report) ⏏)  (path (. report) ⏏_⏏)
       txns << txn(path_report, {2, cwd})
+    end
+
+    hg.each(Database) do |db|
+      # We initialize the DatabaseEntity regardless of whether there is a statement.
+
+      unless db_entity = epoch.worldboard.single?(Worldboard::DatabaseEntity, uri: db.node.uri)
+        epoch.worldboard.spawn(Worldboard::DatabaseEntity, db.node.uri)
+        txns << txn(db, {2, :connecting})
+        next
+      end
+
+      case state = db_entity.state
+      in Worldboard::DatabaseEntity::Pending
+        txns << txn(db, {2, :connecting})
+        next
+      in Worldboard::DatabaseEntity::Dn
+        txns << txn(db, {2, {:dn, state.detail}})
+        next
+      in Worldboard::DatabaseEntity::Up
+        stmt = hg.occupied_place?(db.addr, db.node.stmt)
+        response = hg.empty_place?(db.addr, db.node.response)
+
+        if stmt.nil? || response.nil?
+          txns << txn(db, {2, :up})
+          next
+        end
+
+        # Distinguish between with-running/scheduled-statement kind of up and
+        # ready-for-next-statement kind of up.
+        txns << txn(db, {2, :executing})
+      end
+
+      unless stmt_entity = epoch.worldboard.single?(Worldboard::DatabaseStmtEntity, db: db_entity.id, stmt: stmt.value)
+        epoch.worldboard.spawn(Worldboard::DatabaseStmtEntity, db_entity.id, stmt.value)
+        next
+      end
+
+      next unless result = stmt_entity.result?
+
+      txns << txn(
+        txn(db, {2, :up}),
+        stmt.write(Term.rep),
+        response.write(Term.rep(result)),
+      )
     end
   end
 
@@ -9943,10 +9665,12 @@ end
 
 # observation
 
-class Worldboard
+class Ww::Worldboard
   alias Observation = PathService::Notification | HTTPService::Notification |
                       ResourceResponseChanged | ResourceLost | PathReadingChanged |
-                      PathReadingLost | PathReportChanged | PathReportLost
+                      PathReadingLost | PathReportChanged | PathReportLost | DatabaseUp |
+                      DatabaseDn | DatabaseLost | DatabaseStmtResult | Spawned | Dismissed |
+                      FsUp | FsLost | FsReply
 
   defrecord ResourceResponseChanged, id : ResourceId, response : Term
   defrecord ResourceLost, id : ResourceId
@@ -9956,12 +9680,25 @@ class Worldboard
 
   defrecord PathReportChanged, id : ResourceId, report : Term
   defrecord PathReportLost, id : ResourceId
+
+  defrecord DatabaseUp, id : ResourceId
+  defrecord DatabaseDn, id : ResourceId, detail : String
+  defrecord DatabaseLost, id : ResourceId
+  defrecord DatabaseStmtResult, id : ResourceId, stmt : Term, result : Term
+
+  defrecord FsUp, id : ResourceId
+  defrecord FsLost, id : ResourceId
+  defrecord FsReply, id : ResourceId, query : Term, reply : Term
+
+  defrecord Spawned, entity : Entity
+  defrecord Dismissed, entity : Entity
 end
 
 # entity
 
-class Worldboard
-  alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity
+class Ww::Worldboard
+  alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseEntity |
+                 DatabaseStmtEntity | FsEntity | FsCommandEntity
 
   struct ResourceId
     # :nodoc:
@@ -9970,14 +9707,14 @@ class Worldboard
 
     @@seq = Atomic(UInt64).new(0u64)
 
-    def self.mint : ResourceId
+    def self.new : ResourceId
       new(@@seq.add(1, :relaxed))
     end
   end
 
   # Entity type associated with the `rack.resource` node.
   class ResourceEntity
-    alias ControlQueue = BlockingQueue(InvalidateMessage | CloseMessage)
+    alias ControlQueue = BlockingQueue(InvalidateMessage | DismissMessage)
 
     getter query : ResourceService::Query
     getter? response : Term?
@@ -9986,7 +9723,7 @@ class Worldboard
     def initialize(
       @id : ResourceId,
       @control : ControlQueue,
-      @closure : WaitGroup,
+      @dismissal : WaitGroup,
       @query, @response,
     )
     end
@@ -9999,9 +9736,9 @@ class Worldboard
         loop do
           resn = resolver.poll?.try(&.unwrap)
           if resn.nil?
-            # Wait for invalidation or closure.
-            case control.shift
-            in CloseMessage      then return # Closed
+            # Wait for invalidation or dismissal.
+            case msg = control.shift
+            in DismissMessage    then return # Closed
             in InvalidateMessage then next   # Retry
             end
           end
@@ -10023,8 +9760,8 @@ class Worldboard
 
             # Subscribe to the new path.
             if watching1
-              watching0 = watching1
               PathMonitorService.add(watching1)
+              watching0 = watching1
             end
           end
 
@@ -10040,13 +9777,11 @@ class Worldboard
           loop do
             if response = responseP.poll?
               observations << ResourceResponseChanged.new(id, Rack.transcribe(response.unwrap))
-              # Request a new promise since the previous one was resolved.
-              responseP = ResourceService.get!(resn)
             end
 
-            case control.shift
-            in CloseMessage      then return # Closed
-            in InvalidateMessage then next   # Retry
+            case msg = control.shift
+            in DismissMessage    then return # Closed
+            in InvalidateMessage then break  # Retry starting from resolution
             end
           end
         end
@@ -10055,37 +9790,42 @@ class Worldboard
         if watching0
           PathMonitorService.delete(watching0)
         end
-
         observations << ResourceLost.new(id)
       end
     end
 
     def self.spawn(observations : AtomicQueue(Observation), query : ResourceService::Query) : ResourceEntity
-      id = ResourceId.mint
+      id = ResourceId.new
       control = ControlQueue.new
 
-      closure = WaitGroup.new
-      closure.spawn(name: "ResourceEntity##{id} for #{query.class}") do
+      dismissal = WaitGroup.new(1)
+      spawn(name: "(Worldboard) ResourceEntity##{id} for #{query.class}") do
         mainloop(id, control, query, observations)
+      ensure
+        dismissal.done
       end
 
-      new(id, control, closure, query, response: nil)
+      new(id, control, dismissal, query, response: nil)
     end
 
-    # NOTE: Closure is blocking.
+    def pending? : Bool
+      true # accommodate for exogenous changes
+    end
+
+    # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
-      @control << CloseMessage.new
-      @closure
+      @control << DismissMessage.new
+      @dismissal
     end
 
     # NOTE: We have very coarse-grained knowledge about *query*, so we invalidate
     # quite aggressively.
-    def rewrite(observation : PathService::Notification | HTTPService::Notification) : ResourceEntity?
+    def rewrite(observation : PathService::Notification | HTTPService::Notification) : Entity?
       @control << InvalidateMessage.new
       self
     end
 
-    def rewrite(observation : ResourceResponseChanged) : ResourceEntity?
+    def rewrite(observation : ResourceResponseChanged) : Entity?
       unless @id == observation.id
         return self
       end
@@ -10095,8 +9835,8 @@ class Worldboard
     end
 
     # NOTE: When we have ResourceLost, this means the underlying fiber is already dead,
-    # so we don't have to despawn().
-    def rewrite(observation : ResourceLost) : ResourceEntity?
+    # so we don't have to dismiss().
+    def rewrite(observation : ResourceLost) : Entity?
       unless @id == observation.id
         return self
       end
@@ -10104,14 +9844,14 @@ class Worldboard
       nil # delete entity
     end
 
-    def rewrite(observation : Observation) : ResourceEntity?
+    def rewrite(observation : Observation) : Entity?
       self
     end
   end
 
   # Entity type associated with the *reading* variant of the `rack.path` node.
-  class Worldboard::PathReadingEntity
-    alias ControlQueue = BlockingQueue(InvalidateMessage | CloseMessage)
+  class PathReadingEntity
+    alias ControlQueue = BlockingQueue(InvalidateMessage | DismissMessage)
 
     getter path : NormalPath
     getter? reading : Term?
@@ -10120,8 +9860,8 @@ class Worldboard
     def initialize(
       @id : ResourceId,
       @control : ControlQueue,
-      @closure : WaitGroup,
-      @path, @reading,
+      @dismissal : WaitGroup,
+      @path,
     )
     end
 
@@ -10138,40 +9878,44 @@ class Worldboard
             promise = PathService.read(path)
           end
 
-          # Wait for invalidation or closure.
-          case control.shift
-          in CloseMessage      then return # Closed
+          # Wait for invalidation or dismissal.
+          case msg = control.shift
+          in DismissMessage    then return # Closed
           in InvalidateMessage then next   # Retry
           end
         end
       ensure
-        # Make sure to unsubscribe if we're subscribed to a path.
         PathMonitorService.delete(path.parent)
-
         observations << PathReadingLost.new(id)
       end
     end
 
     def self.spawn(observations : AtomicQueue(Observation), path : NormalPath) : PathReadingEntity
-      id = ResourceId.mint
+      id = ResourceId.new
       control = ControlQueue.new
 
-      closure = WaitGroup.new
-      closure.spawn(name: "PathReadingEntity##{id} for #{path}") do
+      dismissal = WaitGroup.new(1)
+      spawn(name: "(Worldboard) PathReadingEntity##{id} for #{path}") do
         mainloop(id, control, path, observations)
+      ensure
+        dismissal.done
       end
 
-      new(id, control, closure, path, reading: nil)
+      new(id, control, dismissal, path)
     end
 
-    # NOTE: Closure is blocking.
+    def pending? : Bool
+      true # accommodate for exogenous changes
+    end
+
+    # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
-      @control << CloseMessage.new
-      @closure
+      @control << DismissMessage.new
+      @dismissal
     end
 
-    def rewrite(observation : PathService::Notification) : PathReadingEntity?
-      unless @path.in?(observation.path, observation.path.parent)
+    def rewrite(observation : PathService::Notification) : Entity?
+      unless observation.path.in?(@path, @path.parent)
         return self
       end
 
@@ -10179,7 +9923,7 @@ class Worldboard
       self
     end
 
-    def rewrite(observation : PathReadingChanged) : PathReadingEntity?
+    def rewrite(observation : PathReadingChanged) : Entity?
       unless @id == observation.id
         return self
       end
@@ -10189,8 +9933,8 @@ class Worldboard
     end
 
     # NOTE: When we have PathReadingLost, this means the underlying fiber is already dead,
-    # so we don't have to despawn().
-    def rewrite(observation : PathReadingLost) : PathReadingEntity?
+    # so we don't have to dismiss().
+    def rewrite(observation : PathReadingLost) : Entity?
       unless @id == observation.id
         return self
       end
@@ -10198,14 +9942,14 @@ class Worldboard
       nil # delete entity
     end
 
-    def rewrite(observation : Observation) : PathReadingEntity?
+    def rewrite(observation : Observation) : Entity?
       self
     end
   end
 
   # Entity type associated with the *report* variant of the `rack.path` node.
   class PathReportEntity
-    alias ControlQueue = BlockingQueue(InvalidateMessage | CloseMessage)
+    alias ControlQueue = BlockingQueue(InvalidateMessage | DismissMessage)
 
     getter path : NormalPath
     getter? report : Term?
@@ -10214,7 +9958,7 @@ class Worldboard
     def initialize(
       @id : ResourceId,
       @control : ControlQueue,
-      @closure : WaitGroup,
+      @dismissal : WaitGroup,
       @path, @report,
     )
     end
@@ -10232,39 +9976,43 @@ class Worldboard
             promise = PathService.report(path)
           end
 
-          # Wait for invalidation or closure.
-          case control.shift
-          in CloseMessage      then return # Closed
+          # Wait for invalidation or dismissal.
+          case msg = control.shift
+          in DismissMessage    then return # Closed
           in InvalidateMessage then next   # Retry
           end
         end
       ensure
-        # Make sure to unsubscribe if we're subscribed to a path.
         PathMonitorService.delete(path)
-
         observations << PathReportLost.new(id)
       end
     end
 
     def self.spawn(observations : AtomicQueue(Observation), path : NormalPath) : PathReportEntity
-      id = ResourceId.mint
+      id = ResourceId.new
       control = ControlQueue.new
 
-      closure = WaitGroup.new
-      closure.spawn(name: "PathReportEntity##{id} for #{path}") do
+      dismissal = WaitGroup.new(1)
+      spawn(name: "(Worldboard) PathReportEntity##{id} for #{path}") do
         mainloop(id, control, path, observations)
+      ensure
+        dismissal.done
       end
 
-      new(id, control, closure, path, report: nil)
+      new(id, control, dismissal, path, report: nil)
     end
 
-    # NOTE: Closure is blocking.
+    def pending? : Bool
+      true # accommodate for exogenous changes
+    end
+
+    # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
-      @control << CloseMessage.new
-      @closure
+      @control << DismissMessage.new
+      @dismissal
     end
 
-    def rewrite(observation : PathService::Notification) : PathReportEntity?
+    def rewrite(observation : PathService::Notification) : Entity?
       unless @path == observation.path
         return self
       end
@@ -10273,7 +10021,7 @@ class Worldboard
       self
     end
 
-    def rewrite(observation : PathReportChanged) : PathReportEntity?
+    def rewrite(observation : PathReportChanged) : Entity?
       unless @id == observation.id
         return self
       end
@@ -10283,8 +10031,8 @@ class Worldboard
     end
 
     # NOTE: When we have PathReportLost, this means the underlying fiber is already dead,
-    # so we don't have to despawn().
-    def rewrite(observation : PathReportLost) : PathReportEntity?
+    # so we don't have to dismiss().
+    def rewrite(observation : PathReportLost) : Entity?
       unless @id == observation.id
         return self
       end
@@ -10292,15 +10040,18 @@ class Worldboard
       nil # delete entity
     end
 
-    def rewrite(observation : Observation) : PathReportEntity?
+    def rewrite(observation : Observation) : Entity?
       self
     end
   end
 end
 
-class Worldboard
+class ::Ww::Worldboard
+  # A generic invalidation notification.
   defrecord InvalidateMessage
-  defrecord CloseMessage
+
+  # A generic dismissal notification.
+  defrecord DismissMessage
 
   # :nodoc:
   def initialize(@observations : AtomicQueue(Observation))
@@ -10315,14 +10066,26 @@ class Worldboard
   end
 
   def pending? : Bool
-    @live.present? || @survivors.present?
+    @live.any?(&.pending?) || @survivors.any?(&.pending?)
   end
 
-  protected def spawn(cls : Class, *args, **kwargs) : Nil
-    @survivors << cls.spawn(@observations, *args, **kwargs)
+  # :nodoc:
+  def spawn(cls : T.class, *args, **kwargs) : T forall T
+    entity = cls.spawn(@observations, *args, **kwargs)
+    @survivors << entity
+    @observations << Spawned.new(entity)
+    entity
   end
 
-  protected def single?(cls : T.class, **filter : **Filter) : T? forall T, Filter
+  # :nodoc:
+  def dismiss(entity : Entity) : WaitGroup
+    wg = entity.dismiss
+    @observations << Dismissed.new(entity)
+    wg
+  end
+
+  # :nodoc:
+  def single?(cls : T.class, **filter : **Filter) : T? forall T, Filter
     {% unless T < Entity %}
       {% T.raise "expected an Entity class" %}
     {% end %}
@@ -10383,7 +10146,7 @@ class Worldboard
     def initialize(@worldboard : Worldboard)
     end
 
-    def spawn(cls : Class, *args, **kwargs) : Nil
+    def spawn(cls : T.class, *args, **kwargs) : T forall T
       @worldboard.spawn(cls, *args, **kwargs)
     end
 
@@ -10410,7 +10173,7 @@ class Worldboard
 
   # Sweeps unreachable entities. Waits until all such entities terminate.
   private def turnover : Nil
-    @live.map(&.dismiss).each(&.wait)
+    @live.map { |entity| dismiss(entity) }.each(&.wait)
     @live.clear
     @live, @survivors = @survivors, @live
   end
@@ -10440,10 +10203,10 @@ class Worldboard
   # Performs the shutdown routine. Reusing the same worldboard after shutdown
   # is safe: the worldboard will "boot" again during `step`.
   def shutdown : Nil
-    # Dismiss all live agents.
-    @live.map(&.dismiss).each(&.wait)
+    @live.map { |entity| dismiss(entity) }.each(&.wait)
     @live.clear
-    @survivors.map(&.dismiss).each(&.wait)
+
+    @survivors.map { |entity| dismiss(entity) }.each(&.wait)
     @survivors.clear
 
     wg = WaitGroup.new(@relays.size)
@@ -10455,5 +10218,900 @@ class Worldboard
     wg.wait
 
     @observations.clear
+  end
+end
+
+lib LibSQLite3
+  fun column_decltype = sqlite3_column_decltype(stmt : Statement, iCol : Int32) : UInt8*
+end
+
+class SQLite3::ResultSet
+  def column_decltype?(index) : String?
+    result = LibSQLite3.column_decltype(sqlite3_statement, index)
+    result.null? ? nil : String.new(result)
+  end
+end
+
+class Ww::Worldboard
+  class DatabaseEntity
+    alias ControlQueue = BlockingQueue(StmtMessage | DismissMessage)
+
+    defrecord StmtMessage, stmt : Term
+
+    alias State = Up | Dn | Pending
+
+    defrecord Up, running : Set(Term)
+    defrecord Dn, detail : String
+    defrecord Pending
+
+    getter id : ResourceId
+    getter uri : URI
+    getter state : State
+
+    # :nodoc:
+    def initialize(@id : ResourceId, @uri, @control : ControlQueue, @dismissal : WaitGroup)
+      @state = Pending.new
+    end
+
+    private def self.mainloop(id : ResourceId, uri : URI, control : ControlQueue, observations : AtomicQueue) : Nil
+      begin
+        db = DB.open(uri)
+      rescue e : DB::Error | ArgumentError
+        observations << DatabaseDn.new(id, e.message || "internal error") # (keeps database, doesn't reconnect)
+        return
+      end
+
+      observations << DatabaseUp.new(id)
+
+      begin
+        loop do
+          case msg = control.shift
+          in StmtMessage
+            execute(id, db, msg.stmt, observations)
+          in DismissMessage
+            return # Closed
+          end
+        end
+      rescue e : DB::Error | ArgumentError
+        observations << DatabaseDn.new(id, e.message || "internal error") # (keeps database, doesn't reconnect)
+      else
+        observations << DatabaseLost.new(id) # (removes database, possibly reconnects)
+      ensure
+        db.close rescue nil
+      end
+    end
+
+    alias Stmt = Exec | Query
+
+    defrecord Exec, sql : String, args : Slice(DB::Any)
+    defrecord Query, sql : String, args : Slice(DB::Any)
+
+    # Attempts to recognize a database statement in *term*.
+    private def self.stmt?(term : Term) : Stmt?
+      Term.case(term) do
+        # |@ rack.db.stmt
+        #
+        # |@pattern
+        # (exec sql_string args_*)
+        #
+        # |@key sql
+        # The SQL string to execute.
+        #
+        # |@key args
+        # Values for each "blank" in the SQL string.
+        #
+        # |@block
+        # Executes an SQL statement.
+        #
+        # |@example
+        # ```wwml
+        # ;; SQLite
+        # (exec "insert into people values (?, ?)" "Jane Doe" 36)
+        # ```
+        matchpi %{(exec sql_string rest_*)}, sql: String do
+          Exec.new(sql, transcribe(rest.items))
+        end
+
+        # |@ rack.db.stmt
+        #
+        # |@pattern
+        # (query sql_string args_*)
+        #
+        # |@key sql
+        # The SQL string to execute.
+        #
+        # |@key args
+        # Values for each "blank" in the SQL string.
+        #
+        # |@block
+        # Executes an SQL query.
+        #
+        # |@example
+        # ```wwml
+        # ;; SQLite
+        # (query "select name, age from people where age > ?" 36)
+        # ```
+        matchpi %{(query sql_string rest_*)}, sql: String do
+          Query.new(sql, transcribe(rest.items))
+        end
+
+        otherwise { }
+      end
+    end
+
+    private def self.transcribe(terms : Enumerable(Term)) : Slice(DB::Any)
+      terms.to_readonly_slice { |term| transcribe(term) }
+    end
+
+    # Converts `Term` to `DB::Any`.
+    private def self.transcribe(term : Term) : DB::Any
+      result = Term.case(term) do
+        matchpi %{_string} { term.to(String) }
+        matchpi %{_boolean} { term.to(Bool) }
+        matchpi %{(%number i32)} { term.to(Int32) }
+        matchpi %{(%number i64)} { term.to(Int64) }
+
+        matchpi %{_number} do
+          n = term.as_n
+          continue unless n.approx?
+
+          # There's little point going through Float64 as well because we store
+          # approx as Float32 so there's no more "precision" or anything to gain.
+          n.to(Float32)
+        end
+
+        matchpi %{_blob} do
+          term.as_blob.to_slice
+        end
+
+        otherwise do
+          ML.compact(term) # Fallback
+        end
+      end
+
+      result.as(DB::Any)
+    end
+
+    # WARNING: mutates (advances through) *rs*.
+    private def self.transcribe(object rs : DB::ResultSet) : Term
+      result = Term::Dict.build do |commit|
+        (0...rs.column_count).each do |index|
+          # Column names in databases are predominantly symbolic in nature. Whitespace is
+          # rarely found and discouraged by all databases that I know. "Strange characters"
+          # are, too. So we use the symbol type here for key.
+          key = Term.of(Term::Sym.new(rs.column_name(index)))
+
+          raw_value = rs.read
+          # A hack to get booleans out of SQLite
+          if rs.responds_to?(:column_decltype?)
+            case rs.column_decltype?(index)
+            when "boolean"
+              if raw_value.is_a?(Int64)
+                raw_value = raw_value != 0 # Convert it to Bool
+              end
+            end
+          end
+
+          value = Term.of(raw_value)
+
+          commit.with(key, value)
+        end
+      end
+
+      Term.of(result)
+    end
+
+    private def self.transcribe?(object : DB::Any) : Term?
+      # Term.of handles all members of DB::Any.
+      Term.of(object)
+    end
+
+    private def self.execute(id : ResourceId, db : DB::Database, stmtQ : Term, observations : AtomicQueue) : Nil
+      if stmt = stmt?(stmtQ)
+        result = execute(db, stmt)
+      end
+      result ||= Term.of(:err, "unrecognized statement")
+
+      observations << DatabaseStmtResult.new(id, stmtQ, result)
+    end
+
+    # Runs *stmt* against *db*. Blocks until completion.
+    private def self.execute(db : DB::Database, stmt : Exec) : Term
+      result = db.exec(stmt.sql, args: stmt.args)
+
+      Term.of(:ok, result.rows_affected)
+    rescue e : DB::Error | SQLite3::Exception
+      Term.of(:err, e.message || "internal error")
+    end
+
+    # :ditto:
+    private def self.execute(db : DB::Database, stmt : Query) : Term
+      rows = Term::Dict.build do |commit|
+        commit << :ok
+
+        db.query(stmt.sql, args: stmt.args) do |rs|
+          rs.each do
+            commit << transcribe(rs)
+          end
+        end
+      end
+
+      Term.of(rows)
+    rescue e : DB::Error | SQLite3::Exception
+      Term.of(:err, e.message || "internal error")
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), uri : URI) : DatabaseEntity
+      id = ResourceId.new
+      control = ControlQueue.new
+      dismissal = WaitGroup.new(1)
+      spawn(name: "(Worldboard) DatabaseEntity(#{uri})") do
+        mainloop(id, uri, control, observations)
+      ensure
+        dismissal.done
+      end
+
+      new(id, uri, control, dismissal)
+    end
+
+    # `db` nodes don't generally prevent the circuit from terminating.
+    def pending? : Bool
+      return true if @state.is_a?(Pending)
+      return false unless up = @state.as?(Up)
+
+      up.running.present?
+    end
+
+    # NOTE: dismissal is blocking.
+    def dismiss : WaitGroup
+      @control << DismissMessage.new
+      @dismissal
+    end
+
+    def rewrite(observation : DatabaseUp) : Entity?
+      unless @id == observation.id
+        return self
+      end
+
+      @state = Up.new(running: Set(Term).new)
+      self
+    end
+
+    def rewrite(observation : DatabaseDn) : Entity?
+      unless @id == observation.id
+        return self
+      end
+
+      @state = Dn.new(observation.detail)
+      self
+    end
+
+    # NOTE: When we have DatabaseLost, this means the underlying fiber is already dead,
+    # so we don't have to dismiss().
+    def rewrite(observation : DatabaseLost) : Entity?
+      unless @id == observation.id
+        return self
+      end
+
+      nil # delete entity
+    end
+
+    def rewrite(observation : Spawned) : Entity?
+      return self unless entity = observation.entity.as?(DatabaseStmtEntity)
+      return self unless entity.db == @id
+
+      return self unless up = @state.as?(Up)
+      return self unless up.running.add?(entity.stmt)
+
+      @control << StmtMessage.new(entity.stmt)
+      self
+    end
+
+    # NOTE: When a DatabaseStmtEntity is dismissed, we simply wait for it to complete,
+    # and delete it through the following.
+
+    def rewrite(observation : DatabaseStmtResult) : Entity?
+      return self unless observation.id == @id
+
+      return self unless up = @state.as?(Up)
+      return self unless up.running.delete(observation.stmt)
+
+      self
+    end
+
+    def rewrite(observation : Observation) : Entity?
+      self
+    end
+  end
+
+  class DatabaseStmtEntity
+    getter db : ResourceId
+    getter stmt : Term
+    getter? result : Term?
+
+    # :nodoc:
+    def initialize(@db, @stmt)
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), db : ResourceId, stmt : Term)
+      new(db, stmt)
+    end
+
+    def pending? : Bool
+      true
+    end
+
+    def dismiss : WaitGroup
+      WaitGroup.new(0)
+    end
+
+    def rewrite(observation : DatabaseStmtResult) : Entity?
+      unless {@db, @stmt} == {observation.id, observation.stmt}
+        return self
+      end
+
+      @result = observation.result
+      self
+    end
+
+    def rewrite(observation : DatabaseUp) : Entity?
+      unless @db == observation.id
+        return self
+      end
+
+      # When the database spins up (and assuming that for some reason the statement
+      # was created before the database...), we take the easy way and just re-create
+      # the statement so the database sees it being spawned and sends it to
+      # the database fiber.
+      nil
+    end
+
+    def rewrite(observation : DatabaseDn | DatabaseLost) : Entity?
+      unless @db == observation.id
+        return self
+      end
+
+      nil # delete entity
+    end
+
+    def rewrite(observation : Observation) : Entity?
+      self
+    end
+  end
+end
+
+class ::Ww::Worldboard
+  class FsEntity
+    alias ControlQueue = BlockingQueue(RequestMessage | DismissMessage)
+
+    defrecord RequestMessage, request : Term
+
+    alias State = Up | Starting
+
+    defrecord Starting
+    defrecord Up
+
+    getter id : ResourceId
+    getter state : State
+
+    # :nodoc:
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup)
+      @state = Starting.new
+    end
+
+    private def self.mainloop(id : ResourceId, control : ControlQueue, observations : AtomicQueue) : Nil
+      observations << FsUp.new(id)
+
+      begin
+        loop do
+          case msg = control.shift
+          in DismissMessage
+            return # Closed
+          in RequestMessage
+            reply = Err.new("invalid request")
+            if request = request?(msg.request)
+              reply = execute(request)
+            end
+
+            observations << FsReply.new(id, msg.request, transcribe(reply))
+          end
+        end
+      ensure
+        observations << FsLost.new(id)
+      end
+    end
+
+    alias Request = CreateFile | CreateDir | CreateDirIfMissing | DeleteFile | DeleteFileIfExists |
+                    DeleteDir | DeleteDirIfExists | Move | CreateTmpFile | OverwriteFile | AppendFile |
+                    ReadTextFile | ReadBinaryFile
+
+    defrecord CreateFile, path : NormalPath
+    defrecord CreateDir, path : NormalPath
+    defrecord CreateDirIfMissing, path : NormalPath
+    defrecord DeleteFile, path : NormalPath
+    defrecord DeleteFileIfExists, path : NormalPath
+    defrecord DeleteDir, path : NormalPath, recursive : Bool
+    defrecord DeleteDirIfExists, path : NormalPath, recursive : Bool
+    defrecord Move, src : NormalPath, dst : NormalPath
+    defrecord CreateTmpFile, parent : NormalPath
+    defrecord OverwriteFile, path : NormalPath, content : Term::Str | Term::Blob
+    defrecord AppendFile, path : NormalPath, content : Term::Str | Term::Blob
+    defrecord ReadTextFile, path : NormalPath
+    defrecord ReadBinaryFile, path : NormalPath
+
+    def self.request?(term : Term) : Request?
+      # |@ rack.fs.request
+      #
+      # |@summary
+      # Requests that you can make to the file system.
+      Term.case(term) do
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [create file path_string]
+        #
+        # |@block
+        # Creates a file at *path* if missing. This works like the shell
+        # command `touch`.
+        matchpi %{[create file path_string]}, path: NormalPath do
+          CreateFile.new(path)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [create dir path_string]
+        #
+        # |@block
+        # Creates a directory at *path*. Fails if *path* exists. This works
+        # like the shell command `mkdir`.
+        matchpi %{[create dir path_string]}, path: NormalPath do
+          CreateDir.new(path)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [create dir if missing path_string]
+        #
+        # |@block
+        # Creates a directory at *path* if it is missing.
+        matchpi %{[create dir if missing path_string]}, path: NormalPath do
+          CreateDirIfMissing.new(path)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [delete file path_string]
+        #
+        # |@block
+        # Removes the file at *path*. Fails if *path* does not exist or is
+        # a directory.
+        matchpi %{[delete file path_string]}, path: NormalPath do
+          DeleteFile.new(path)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [delete file if exists path_string]
+        #
+        # |@block
+        # Removes the file at *path* if present. Fails if *path* is a directory.
+        matchpi %{[delete file if exists path_string]}, path: NormalPath do
+          DeleteFileIfExists.new(path)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # (delete dir path_string ⍊ recursive⋮ false)
+        #
+        # |@key recursive
+        # Whether to delete recursively (e.g. `rm` vs. `rm -r`). If `false`, fails
+        # if *path* is a nonempty directory.
+        #
+        # |@block
+        # Removes the directory at *path*. Fails if *path* does not exist or is a file.
+        matchpi %{(delete dir path_string ⍊ recursive⋮ false)}, path: NormalPath do
+          DeleteDir.new(path, recursive.true?)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # (delete dir if exists path_string ⍊ recursive⋮ false)
+        #
+        # |@key recursive
+        # Whether to delete recursively (e.g. `rm` vs. `rm -r`). If `false`, fails
+        # if *path* is a nonempty directory.
+        #
+        # |@block
+        # Removes the directory at *path* if present. Fails if *path* is a file.
+        matchpi %{(delete dir if exists path_string ⍊ recursive⋮ false)}, path: NormalPath do
+          DeleteDirIfExists.new(path, recursive.true?)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [move src_string to dst_string]
+        #
+        # |@block
+        # Moves a file system entry from a source path *src* to a destination path
+        # *dst*. If *dst* is on another device, *src* is copied to *dst* and removed.
+        matchpi %{[move src_string to dst_string]}, src: NormalPath, dst: NormalPath do
+          Move.new(src, dst)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [create temporary file in parent_string]
+        #
+        # |@key parent
+        # Path to the directory where the temporary file should be created.
+        #
+        # |@block
+        # Creates a temporary file in the given *parent* directory. Its name can
+        # be retrieved from the `rack.fs.response` (`present`). You are responsible
+        # for eventually removing it.
+        matchpi %{[create temporary file in parent_string]}, parent: NormalPath do
+          CreateTmpFile.new(parent)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [overwrite file path_string content_blob]
+        # [overwrite file path_string content_string]
+        #
+        # |@block
+        # Overwrites the contents of the file at *path* with *content*. The file
+        # will be created if missing.
+        matchpi %{[overwrite file path_string content_]}, path: NormalPath do |content|
+          continue unless content = content.as_s? || content.as_blob?
+
+          OverwriteFile.new(path, content)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [append to file path_string content_blob]
+        # [append to file path_string content_string]
+        #
+        # |@block
+        # Appends *content* to the file at *path*. The file will be created
+        # if missing.
+        matchpi %{[append to file path_string content_]}, path: NormalPath do |content|
+          continue unless content = content.as_s? || content.as_blob?
+
+          AppendFile.new(path, content)
+        end
+
+        # |@ rack.fs.request
+        #
+        # |@pattern
+        # [read text file path_string]
+        # [read binary file path_string]
+        #
+        # |@block
+        # Reads the content of the file at *path* if it exists. The result is a string
+        # for `text` files (encoded using UTF-8; an error otherwise), and a blob
+        # for `binary` files.
+
+        matchpi %{[read text file path_string]}, path: NormalPath do
+          ReadTextFile.new(path)
+        end
+
+        matchpi %{[read binary file path_string]}, path: NormalPath do
+          ReadBinaryFile.new(path)
+        end
+
+        otherwise { }
+      end
+    end
+
+    alias Response = Present | Absent | Moved | Read | Wrote | Err
+
+    defrecord Present, path : NormalPath
+    defrecord Absent, path : NormalPath
+    defrecord Moved, src : NormalPath, dst : NormalPath
+    defrecord Read, path : NormalPath, content : Term::Str | Term::Blob
+    defrecord Wrote, path : NormalPath
+    defrecord Err, detail : String
+
+    def self.transcribe(response : Response) : Term
+      # |@ rack.fs.response
+      #
+      # |@summary
+      # The possible responses to a request.
+      case response
+      in Present
+        # |@ rack.fs.response
+        #
+        # |@pattern
+        # (ok (present path_string))
+        #
+        # |@block
+        # Confirms that an action was carried out after which *path* was
+        # observed present.
+        Term.of(:ok, {:present, response.path})
+      in Absent
+        # |@ rack.fs.response
+        #
+        # |@pattern
+        # (ok (absent path_string))
+        #
+        # |@block
+        # Confirms that an action was carried out after which *path* was
+        # observed absent.
+        Term.of(:ok, {:absent, response.path})
+      in Read
+        # |@ rack.fs.response
+        #
+        # |@pattern
+        # (ok (read path_string content_string))
+        # (ok (read path_string content_blob))
+        #
+        # |@block
+        # Shows the content of the file at *path* at some indeterminate point
+        # in the past.
+        Term.of(:ok, {:read, response.path, response.content})
+      in Wrote
+        # |@ rack.fs.response
+        #
+        # |@pattern
+        # (ok (wrote path_string))
+        #
+        # |@block
+        # Confirms that an action was carried out after which the content
+        # of the file at *path* changed.
+        Term.of(:ok, {:wrote, response.path})
+      in Moved
+        # |@ rack.fs.response
+        #
+        # |@pattern
+        # (ok (moved src_string dst_string))
+        #
+        # |@block
+        # Confirms that the file system entry at *src* was moved to *dst*.
+        Term.of(:ok, {:moved, response.src, response.dst})
+      in Err
+        # |@ rack.fs.response
+        #
+        # |@pattern
+        # (err detail_string)
+        #
+        # |@block
+        # Signals that an error occurred while performing a request. *detail*
+        # explains the reason.
+        Term.of(:err, response.detail)
+      end
+    end
+
+    def self.execute(task : CreateFile) : Response
+      FileUtils.touch(task.path.unwrap)
+      Present.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : CreateDir) : Response
+      FileUtils.mkdir(task.path.unwrap)
+      Present.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : CreateDirIfMissing) : Response
+      FileUtils.mkdir(task.path.unwrap)
+      Present.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : DeleteFile) : Response
+      FileUtils.rm(task.path.unwrap)
+      Absent.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : DeleteFileIfExists) : Response
+      FileUtils.rm_f(task.path.unwrap)
+      Absent.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : DeleteDir) : Response
+      if task.recursive
+        FileUtils.rm_r(task.path.unwrap)
+      else
+        FileUtils.rmdir(task.path.unwrap)
+      end
+
+      Absent.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : DeleteDirIfExists) : Response
+      begin
+        if task.recursive
+          FileUtils.rm_r(task.path.unwrap)
+        else
+          FileUtils.rmdir(task.path.unwrap)
+        end
+      rescue File::NotFoundError
+      end
+
+      Absent.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : Move) : Response
+      FileUtils.mv(task.src.unwrap, task.dst.unwrap)
+      Moved.new(task.src, task.dst)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : CreateTmpFile) : Response
+      name = File.tempname(prefix: "ww", suffix: nil, dir: task.parent.unwrap.to_s)
+      File.touch(name)
+      Present.new(NormalPath[task.parent / name])
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : OverwriteFile) : Response
+      case content = task.content
+      in Term::Str # Assume UTF-8 / text
+        File.write(task.path.unwrap, content.to(String), mode: "w")
+      in Term::Blob # Assume binary data
+        File.open(task.path.unwrap, mode: "wb", &.write(content.to_slice))
+      end
+
+      Wrote.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : AppendFile) : Response
+      case content = task.content
+      in Term::Str # Assume UTF-8 / text
+        File.write(task.path.unwrap, content.to(String), mode: "a")
+      in Term::Blob # Assume binary data
+        File.open(task.path.unwrap, mode: "ab", &.write(content.to_slice))
+      end
+
+      Wrote.new(task.path)
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : ReadTextFile) : Response
+      File.open(task.path.unwrap, "r") do |src|
+        Read.new(task.path, Term[src.gets_to_end])
+      end
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.execute(task : ReadBinaryFile) : Response
+      File.open(task.path.unwrap, "r") do |src|
+        content = Term::Blob.build do |dst|
+          IO.copy(src, dst)
+        end
+
+        Read.new(task.path, Term[content])
+      end
+    rescue e : File::Error | IO::Error
+      Err.new(e.message || "internal error")
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation)) : FsEntity
+      id = ResourceId.new
+
+      control = ControlQueue.new
+      dismissal = WaitGroup.new(1)
+      spawn(name: "(Worldboard) FsEntity##{id}") do
+        mainloop(id, control, observations)
+      ensure
+        dismissal.done
+      end
+
+      new(id, control, dismissal)
+    end
+
+    def pending? : Bool
+      @state.is_a?(Starting)
+    end
+
+    # NOTE: dismissal is blocking.
+    def dismiss : WaitGroup
+      @control << DismissMessage.new
+      @dismissal
+    end
+
+    def rewrite(observation : FsUp) : Entity?
+      unless @id == observation.id
+        return self
+      end
+
+      @state = Up.new
+      self
+    end
+
+    def rewrite(observation : Spawned) : Entity?
+      return self unless entity = observation.entity.as?(FsCommandEntity)
+      return self unless entity.fs == @id
+      return self unless @state.is_a?(Up)
+
+      @control << RequestMessage.new(entity.query)
+      self
+    end
+
+    # NOTE: When we have FsLost, this means the underlying fiber is already dead,
+    # so we don't have to dismiss().
+    def rewrite(observation : FsLost) : Entity?
+      unless @id == observation.id
+        return self
+      end
+
+      nil # delete entity
+    end
+
+    def rewrite(observation : Observation) : Entity?
+      self
+    end
+  end
+
+  class FsCommandEntity
+    getter fs : ResourceId
+    getter query : Term
+    getter? reply : Term?
+
+    # :nodoc:
+    def initialize(@fs, @query)
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), fs : ResourceId, query : Term)
+      new(fs, query)
+    end
+
+    def pending? : Bool
+      true
+    end
+
+    def dismiss : WaitGroup
+      WaitGroup.new(0)
+    end
+
+    def rewrite(observation : FsReply) : Entity?
+      unless {@fs, @query} == {observation.id, observation.query}
+        return self
+      end
+
+      @reply = observation.reply
+      self
+    end
+
+    def rewrite(observation : FsUp | FsLost) : Entity?
+      unless @fs == observation.id
+        return self
+      end
+
+      nil # delete or reinsert
+    end
+
+    def rewrite(observation : Observation) : Entity?
+      self
+    end
   end
 end
