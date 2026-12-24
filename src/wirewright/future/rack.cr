@@ -306,8 +306,8 @@ module ::Ww::Rack
       end
     end
 
-    # Represents a rendezvous with a task board. See `TaskBoard#rdv`.
-    struct Rdv(Alert, Task, Result)
+    # Represents a rendezvous with a task board.
+    struct Access(Alert, Task, Result)
       protected def initialize(@board : TaskBoard(Alert, Task, Result), @map : Pf::Map(Task, Result))
       end
 
@@ -342,16 +342,16 @@ module ::Ww::Rack
       end
     end
 
-    # Performs *rendezvous* of the block with this task board: wraps a step
+    # Performs rendezvous of the block with this task board: wraps a step
     # of a reactive reconciliation loop (the block).
     #
-    # Harvests the results of all completed tasks, and yields a `Rdv` object
+    # Harvests the results of all completed tasks, and yields a `Access` object
     # so that the block can read results of completed tasks, schedule tasks, or
     # keep pending tasks alive. After the block returns, collects canceled tasks
     # (i.e., tasks that the block did not at least "ping" to keep them alive).
-    def rdv(&)
+    def step(&)
       begin
-        yield Rdv.new(self, reap)
+        yield Access.new(self, reap)
       ensure
         collect
       end
@@ -449,6 +449,9 @@ module ::Ww::Rack
 
     SigDatabase
 
+    SigNetClient
+    SigNetServer
+
     # Unfortunately, Crystal doesn't allow us to extend Flags enums from MxRack,
     # so we have to use this...
     {% if flag?(:neomxrack) %}
@@ -493,8 +496,6 @@ module ::Ww::Rack
     # NOTE: Please keep track of free slots by taking them away. This way,
     # it is easier to see how much spare space is available.
 
-    # <free>
-    # <free>
     # <free>
     # <free>
     # <free>
@@ -5605,6 +5606,45 @@ module ::Ww::Rack
         Database.new(original, stmt, uri, response)
       end
 
+      # Allow the circuit to use an errorless `dn` to disable the socket. Also
+      # ignore clients that are currently down for other reasons.
+      matchpi(
+        %{[client (_ -> _ -> _) dn]},
+        %{[client (_ -> _ -> _) (dn _string)]},
+      ) do
+        Inert.new(original)
+      end
+
+      matchpi %{[client (encoderQ_ -> transportQ_ -> decoderQ_) _?]} do
+        continue unless transport = Net::Client.transport?(transportQ)
+        continue unless encoder = Net::Format.encoder?(encoderQ)
+        continue unless decoder = Net::Format.decoder?(decoderQ)
+
+        sending = Term.matchpiT?(original, %{[_ _ (sending digest_string)]}) do
+          digest
+        end
+
+        Net::Client.new(original, encoder, transport, decoder, sending)
+      end
+
+      matchpi(
+        %{[server (@_ _ dn) _*]},
+        %{[server (@_ _ (dn _string)) _*]},
+      ) do
+        Inert.new(original)
+      end
+
+      matchpi %{[server (@pool_ specQ_ _?) template_*]} do
+        continue unless spec = Net::Server.spec?(specQ)
+
+        Net::Server.new(original, pool,
+          spec.decoder,
+          spec.transport,
+          spec.encoder,
+          template.as_d,
+        )
+      end
+
       otherwise do
         Inert.new(original)
       end
@@ -6846,10 +6886,10 @@ module ::Ww::Rack
   end
 
   alias ParserTaskBoard = TaskBoard(BlockingSignal, Parser::Task, Parser::Result)
-  alias ParserRdv = TaskBoard::Rdv(BlockingSignal, Parser::Task, Parser::Result)
+  alias ParserAccess = TaskBoard::Access(BlockingSignal, Parser::Task, Parser::Result)
 
   alias RewriterTaskBoard = TaskBoard(BlockingSignal, Rewriter::Task, Rewriter::Result)
-  alias RewriterRdv = TaskBoard::Rdv(BlockingSignal, Rewriter::Task, Rewriter::Result)
+  alias RewriterAccess = TaskBoard::Access(BlockingSignal, Rewriter::Task, Rewriter::Result)
 
   class Context
     property? last_tstep_root : Root | Inert?
@@ -6876,10 +6916,12 @@ module ::Ww::Rack
     end
 
     def deadline? : Time::Instant?
+      deadlines = Pf::Kit.stack_array(Time::Instant)
+
       now = Time.instant
       elapsed = now - @time_origin
 
-      period_t = @time_periods.min_of? do |period|
+      period_deadline = @time_periods.min_of? do |period|
         if period.zero?
           now
         else
@@ -6887,16 +6929,17 @@ module ::Ww::Rack
           @time_origin + period * n
         end
       end
+      deadlines << period_deadline if period_deadline
 
-      deadline_t = @time_deadlines.min_of? do |deadline|
+      t_deadline = @time_deadlines.min_of? do |deadline|
         @time_origin + deadline
       end
+      deadlines << t_deadline if t_deadline
 
-      if period_t && deadline_t
-        {period_t, deadline_t}.min
-      else
-        period_t || deadline_t
-      end
+      wb_deadline = @worldboard.deadline?
+      deadlines << wb_deadline if wb_deadline
+
+      deadlines.min?
     end
 
     # Blocks until all subordinate background tasks / workers and so on terminate.
@@ -6907,15 +6950,15 @@ module ::Ww::Rack
 
     # :nodoc:
     def epoch(&)
-      @parser_tasks.rdv do |parser_rdv|
-        @rewriter_tasks.rdv do |rewriter_rdv|
+      @parser_tasks.step do |parser_access|
+        @rewriter_tasks.step do |rewriter_access|
           @time_periods.clear
           @time_deadlines.clear
 
           @worldboard.step do |worldboard|
             time_now = Time.instant - @time_origin
             begin
-              yield ContextEpoch.new(parser_rdv, rewriter_rdv, @time_checkpoint, time_now, @time_periods, @time_deadlines, worldboard)
+              yield ContextEpoch.new(parser_access, rewriter_access, @time_checkpoint, time_now, @time_periods, @time_deadlines, worldboard)
             ensure
               @time_checkpoint = time_now
             end
@@ -6926,8 +6969,8 @@ module ::Ww::Rack
   end
 
   defrecord ContextEpoch,
-    parser_rdv : ParserRdv,
-    rewriter_rdv : RewriterRdv,
+    parser_access : ParserAccess,
+    rewriter_access : RewriterAccess,
     time_checkpoint : Time::Span,
     time_now : Time::Span,
     time_periods : Set(Time::Span),
@@ -7285,9 +7328,9 @@ module ::Ww::Rack
       unless result = parser.node.cache.get?(text)
         task = Parser::Task.new(text, parser.node.grammar, parser.node.grammar_digest, parser.node.top)
 
-        result = epoch.parser_rdv.result?(task)
+        result = epoch.parser_access.result?(task)
         # Try computing inline (returns Result) or schedule (returns Nil).
-        result ||= epoch.parser_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+        result ||= epoch.parser_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
 
         if result
           parser.node.cache.put(text, result)
@@ -7329,8 +7372,8 @@ module ::Ww::Rack
         unless result = parser.node.cache.get?(text)
           task = Parser::Task.new(text, parser.node.grammar, parser.node.grammar_digest, parser.node.top)
 
-          result = epoch.parser_rdv.result?(task)
-          result ||= epoch.parser_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+          result = epoch.parser_access.result?(task)
+          result ||= epoch.parser_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
 
           if result
             parser.node.cache.put(text, result)
@@ -7361,8 +7404,8 @@ module ::Ww::Rack
 
       task = Rewriter::Task.new(rewriter.node.rho, rewriter.node.cache, src.value)
 
-      result = epoch.rewriter_rdv.result?(task)
-      result ||= epoch.rewriter_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+      result = epoch.rewriter_access.result?(task)
+      result ||= epoch.rewriter_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
       next unless result # Result not available yet.
 
       txns << txn(src.write(Term.rep), dst.write(Term.rep(result)))
@@ -7379,8 +7422,8 @@ module ::Ww::Rack
 
       task = Rewriter::Task.new(rewriter.node.rho, rewriter.node.cache, src.value)
 
-      result = epoch.rewriter_rdv.result?(task)
-      result ||= epoch.rewriter_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+      result = epoch.rewriter_access.result?(task)
+      result ||= epoch.rewriter_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
       next unless result # Result not available yet.
 
       # If the current value at output is an extension of the output we've
@@ -7424,8 +7467,8 @@ module ::Ww::Rack
 
       task = Rewriter::Task.new(rewriter.node.rho, rewriter.node.cache, src.value)
 
-      result = epoch.rewriter_rdv.result?(task)
-      result ||= epoch.rewriter_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+      result = epoch.rewriter_access.result?(task)
+      result ||= epoch.rewriter_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
       next unless result # Result not available yet.
 
       txns << txn(version.write(Term.rep_of(digest)), dst.write(Term.rep(result)))
@@ -7455,8 +7498,8 @@ module ::Ww::Rack
 
       task = Rewriter::Task.new(rewriter.node.rho, rewriter.node.cache, src.value)
 
-      result = epoch.rewriter_rdv.result?(task)
-      result ||= epoch.rewriter_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+      result = epoch.rewriter_access.result?(task)
+      result ||= epoch.rewriter_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
       next unless result # Result not available yet.
 
       txns << txn(
@@ -7474,8 +7517,8 @@ module ::Ww::Rack
 
       task = Rewriter::Task.new(rewriter.node.rho, rewriter.node.cache, target.value)
 
-      result = epoch.rewriter_rdv.result?(task)
-      result ||= epoch.rewriter_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+      result = epoch.rewriter_access.result?(task)
+      result ||= epoch.rewriter_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
       next unless result # Result not available yet.
 
       if target == result # damaged or unchanged
@@ -7496,8 +7539,8 @@ module ::Ww::Rack
 
       task = Rewriter::Task.new(rewriter.node.rho, rewriter.node.cache, Term.of(query))
 
-      reply = epoch.rewriter_rdv.result?(task)
-      reply ||= epoch.rewriter_rdv.publish?(task, throttle: 64u64, deadline: 100.microseconds)
+      reply = epoch.rewriter_access.result?(task)
+      reply ||= epoch.rewriter_access.publish?(task, throttle: 64u64, deadline: 100.microseconds)
       next unless reply # Result not available yet.
 
       reply = reply.as_d?
@@ -7544,20 +7587,6 @@ module ::Ww::Rack
         query.write(Term.rep),
         reply.write(Term.rep(result)),
       )
-
-      # next unless query = hg.occupied_place?(fs.addr, fs.node.query)
-      # next unless reply = hg.empty_place?(fs.addr, fs.node.reply)
-      # next unless request = Fs.request?(query.value)
-
-      # if response = epoch.fs_rdv.result?(request)
-      #   responseQ = Fs.transcribe(response)
-      #   txns << txn(query.write(Term.rep), reply.write(Term.rep(responseQ)))
-      #   next
-      # end
-
-      # # File system operations are always executed on a different fiber
-      # # to avoid blocking evolution.
-      # epoch.fs_rdv.publish(request)
     end
 
     hg.each(Timing::Sequencer) do |sequencer|
@@ -7844,6 +7873,123 @@ module ::Ww::Rack
         stmt.write(Term.rep),
         response.write(Term.rep(result)),
       )
+    end
+
+    hg.each(Net::Client) do |client|
+      node = client.node
+
+      case transport = node.transport
+      in Net::Client::HttpTransport
+        raise "http client"
+      in Net::Client::HttpsTransport
+        raise "https client"
+      in Net::Client::TcpTransport
+        conn = Worldboard::TcpConn.new(transport.host, transport.port)
+      in Net::Client::UnixTransport
+        conn = Worldboard::UnixConn.new(transport.path)
+      in Net::Client::WsTransport
+        conn = Worldboard::WsConn.new(transport.host, transport.port, transport.path)
+      in Net::Client::WssTransport
+        conn = Worldboard::WssConn.new(transport.host, transport.port, transport.path)
+      end
+
+      case key = transport.key
+      in Term
+      in Net::EdgeKey
+        next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
+      end
+
+      spec = Worldboard::SocketSpec.new(conn, key, transport.renew, node.encoder, node.decoder)
+
+      case transport.link
+      in Net::CallLink
+        raise "call client"
+      in Net::HandoffLink
+        raise "handoff client"
+      in Net::StreamLink
+        entity = epoch.worldboard.single?(Worldboard::StreamClientEntity, spec: spec)
+        entity ||= epoch.worldboard.spawn(Worldboard::StreamClientEntity, spec)
+      end
+
+      case state = entity.state
+      in Worldboard::StreamClientEntity::Connecting,
+         Worldboard::StreamClientEntity::Backoff
+        txns << txn(client, {2, :connecting})
+        next
+      in Worldboard::StreamClientEntity::Dn
+        txns << txn(client, {2, {:dn, state.detail}})
+        next
+      in Worldboard::StreamClientEntity::Up
+      end
+
+      src = hg.occupied_place?(client.addr, node.encoder.src)
+      dst = hg.empty_place?(client.addr, node.decoder.dst)
+
+      # NOTE: If they replace M0 in @src with M1, in-place, the M0 will still
+      # likely be delivered, though we would rather not give any public
+      # guarantees.
+      if src && src.value != client.node.sending?
+        entity.send(src.value)
+        txns << txn(client, {2, {:sending, src.value}})
+        next
+      end
+
+      mod = [] of Txn
+
+      # Handle source-side observations.
+      pass do
+        if src.nil?
+          mod << txn(client, {2, :up})
+          next
+        end
+
+        srcO = epoch.worldboard.observation?(
+          Worldboard::ClientOutboundAccepted,
+          Worldboard::ClientOutboundRejected,
+          id: entity.id,
+          message: src.value,
+        )
+
+        case srcO
+        in Nil
+        in Worldboard::ClientOutboundAccepted
+          mod << src.write(Term.rep)
+          mod << txn(client, {2, :up})
+        in Worldboard::ClientOutboundRejected
+          case node.encoder.policy
+          in .clog?
+          in .discard?
+            mod << src.write(Term.rep)
+            mod << txn(client, {2, :up})
+          end
+        end
+      end
+
+      # Handle destination-side observations.
+      pass do
+        next unless dst
+
+        dstO = entity.inbound?
+
+        case dstO
+        in Nil
+        in Worldboard::ClientInboundAccepted
+          case node.decoder.policy
+          in .discard?
+            mod << dst.write(Term.rep(dstO.message))
+          in .wrap?
+            mod << dst.write(Term.rep(Term.of(:ok, dstO.message)))
+          end
+        in Worldboard::ClientInboundRejected
+          case node.decoder.policy
+          in .discard?
+          in .wrap?
+            mod << dst.write(Term.rep(Term.of(:err, dstO.cause.message || "inbound message rejected")))
+          end
+        end
+      end
+
+      txns << txn(mod)
     end
   end
 
@@ -9665,50 +9811,67 @@ end
 
 # observation
 
-class Ww::Worldboard
+class Ww::Rack::Worldboard
   alias Observation = PathService::Notification | HTTPService::Notification |
                       ResourceResponseChanged | ResourceLost | PathReadingChanged |
                       PathReadingLost | PathReportChanged | PathReportLost | DatabaseUp |
                       DatabaseDn | DatabaseLost | DatabaseStmtResult | Spawned | Dismissed |
-                      FsUp | FsLost | FsReply
+                      FsUp | FsLost | FsReply | ClientUp | ClientDn | ClientUnavailable |
+                      ClientOutboundAccepted | ClientOutboundRejected | ClientInboundAccepted |
+                      ClientInboundRejected
 
-  defrecord ResourceResponseChanged, id : ResourceId, response : Term
-  defrecord ResourceLost, id : ResourceId
+  defrecord ResourceResponseChanged, id : EntityId, response : Term
+  defrecord ResourceLost, id : EntityId
 
-  defrecord PathReadingChanged, id : ResourceId, reading : Term
-  defrecord PathReadingLost, id : ResourceId
+  defrecord PathReadingChanged, id : EntityId, reading : Term
+  defrecord PathReadingLost, id : EntityId
 
-  defrecord PathReportChanged, id : ResourceId, report : Term
-  defrecord PathReportLost, id : ResourceId
+  defrecord PathReportChanged, id : EntityId, report : Term
+  defrecord PathReportLost, id : EntityId
 
-  defrecord DatabaseUp, id : ResourceId
-  defrecord DatabaseDn, id : ResourceId, detail : String
-  defrecord DatabaseLost, id : ResourceId
-  defrecord DatabaseStmtResult, id : ResourceId, stmt : Term, result : Term
+  defrecord DatabaseUp, id : EntityId
+  defrecord DatabaseDn, id : EntityId, detail : String
+  defrecord DatabaseLost, id : EntityId
+  defrecord DatabaseStmtResult, id : EntityId, stmt : Term, result : Term
 
-  defrecord FsUp, id : ResourceId
-  defrecord FsLost, id : ResourceId
-  defrecord FsReply, id : ResourceId, query : Term, reply : Term
+  defrecord FsUp, id : EntityId
+  defrecord FsLost, id : EntityId
+  defrecord FsReply, id : EntityId, query : Term, reply : Term
 
   defrecord Spawned, entity : Entity
   defrecord Dismissed, entity : Entity
+
+  defrecord ClientUp, id : EntityId
+  defrecord ClientDn, id : EntityId, detail : String
+  defrecord ClientUnavailable, id : EntityId
+
+  defrecord ClientOutboundAccepted, id : EntityId, message : Term
+  defrecord ClientOutboundRejected, id : EntityId, message : Term, cause : Net::Format::EncodeError
+
+  defrecord ClientInboundAccepted, id : EntityId, message : Term
+  defrecord ClientInboundRejected, id : EntityId, cause : Net::Format::DecodeError
 end
 
 # entity
 
-class Ww::Worldboard
+class Ww::Rack::Worldboard
+  # FIXME: module?
   alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseEntity |
-                 DatabaseStmtEntity | FsEntity | FsCommandEntity
+                 DatabaseStmtEntity | FsEntity | FsCommandEntity | StreamClientEntity
 
-  struct ResourceId
+  struct EntityId
     # :nodoc:
     def initialize(@repr : UInt64)
     end
 
     @@seq = Atomic(UInt64).new(0u64)
 
-    def self.new : ResourceId
+    def self.new : EntityId
       new(@@seq.add(1, :relaxed))
+    end
+
+    def inspect(io)
+      io << "#" << @repr
     end
   end
 
@@ -9721,14 +9884,14 @@ class Ww::Worldboard
 
     # :nodoc:
     def initialize(
-      @id : ResourceId,
+      @id : EntityId,
       @control : ControlQueue,
       @dismissal : WaitGroup,
       @query, @response,
     )
     end
 
-    private def self.mainloop(id : ResourceId, control : ControlQueue, query : ResourceService::Query, observations : AtomicQueue) : Nil
+    private def self.msgloop(id : EntityId, control : ControlQueue, query : ResourceService::Query, observations : AtomicQueue) : Nil
       resolver = ResourceService.resolve(query)
       watching0 : NormalPath? = nil
 
@@ -9795,14 +9958,12 @@ class Ww::Worldboard
     end
 
     def self.spawn(observations : AtomicQueue(Observation), query : ResourceService::Query) : ResourceEntity
-      id = ResourceId.new
+      id = EntityId.new
       control = ControlQueue.new
 
-      dismissal = WaitGroup.new(1)
-      spawn(name: "(Worldboard) ResourceEntity##{id} for #{query.class}") do
-        mainloop(id, control, query, observations)
-      ensure
-        dismissal.done
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) ResourceEntity##{id} for #{query.class}") do
+        msgloop(id, control, query, observations)
       end
 
       new(id, control, dismissal, query, response: nil)
@@ -9812,10 +9973,17 @@ class Ww::Worldboard
       true # accommodate for exogenous changes
     end
 
+    def deadline? : Time::Instant?
+    end
+
     # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
       @control << DismissMessage.new
       @dismissal
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     # NOTE: We have very coarse-grained knowledge about *query*, so we invalidate
@@ -9858,14 +10026,14 @@ class Ww::Worldboard
 
     # :nodoc:
     def initialize(
-      @id : ResourceId,
+      @id : EntityId,
       @control : ControlQueue,
       @dismissal : WaitGroup,
       @path,
     )
     end
 
-    private def self.mainloop(id : ResourceId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
+    private def self.msgloop(id : EntityId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
       PathMonitorService.add(path.parent)
 
       begin
@@ -9891,14 +10059,12 @@ class Ww::Worldboard
     end
 
     def self.spawn(observations : AtomicQueue(Observation), path : NormalPath) : PathReadingEntity
-      id = ResourceId.new
+      id = EntityId.new
       control = ControlQueue.new
 
-      dismissal = WaitGroup.new(1)
-      spawn(name: "(Worldboard) PathReadingEntity##{id} for #{path}") do
-        mainloop(id, control, path, observations)
-      ensure
-        dismissal.done
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) PathReadingEntity##{id} for #{path}") do
+        msgloop(id, control, path, observations)
       end
 
       new(id, control, dismissal, path)
@@ -9908,10 +10074,17 @@ class Ww::Worldboard
       true # accommodate for exogenous changes
     end
 
+    def deadline? : Time::Instant?
+    end
+
     # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
       @control << DismissMessage.new
       @dismissal
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     def rewrite(observation : PathService::Notification) : Entity?
@@ -9956,14 +10129,14 @@ class Ww::Worldboard
 
     # :nodoc:
     def initialize(
-      @id : ResourceId,
+      @id : EntityId,
       @control : ControlQueue,
       @dismissal : WaitGroup,
       @path, @report,
     )
     end
 
-    private def self.mainloop(id : ResourceId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
+    private def self.msgloop(id : EntityId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
       PathMonitorService.add(path)
 
       begin
@@ -9989,14 +10162,12 @@ class Ww::Worldboard
     end
 
     def self.spawn(observations : AtomicQueue(Observation), path : NormalPath) : PathReportEntity
-      id = ResourceId.new
+      id = EntityId.new
       control = ControlQueue.new
 
-      dismissal = WaitGroup.new(1)
-      spawn(name: "(Worldboard) PathReportEntity##{id} for #{path}") do
-        mainloop(id, control, path, observations)
-      ensure
-        dismissal.done
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) PathReportEntity##{id} for #{path}") do
+        msgloop(id, control, path, observations)
       end
 
       new(id, control, dismissal, path, report: nil)
@@ -10006,10 +10177,17 @@ class Ww::Worldboard
       true # accommodate for exogenous changes
     end
 
+    def deadline? : Time::Instant?
+    end
+
     # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
       @control << DismissMessage.new
       @dismissal
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     def rewrite(observation : PathService::Notification) : Entity?
@@ -10046,7 +10224,7 @@ class Ww::Worldboard
   end
 end
 
-class ::Ww::Worldboard
+class ::Ww::Rack::Worldboard
   # A generic invalidation notification.
   defrecord InvalidateMessage
 
@@ -10067,6 +10245,19 @@ class ::Ww::Worldboard
 
   def pending? : Bool
     @live.any?(&.pending?) || @survivors.any?(&.pending?)
+  end
+
+  def deadline? : Time::Instant?
+    deadline = nil
+
+    {@live, @survivors}.each do |entities|
+      entities.each do |entity|
+        next unless instant = entity.deadline?
+        deadline = deadline ? Math.min(deadline, instant) : instant
+      end
+    end
+
+    deadline
   end
 
   # :nodoc:
@@ -10097,8 +10288,8 @@ class ::Ww::Worldboard
         next unless entity.is_a?(T)
 
         {% begin %}
-          {% for key, _ in Filter %}
-            next unless entity.{{key}} == filter[{{key.symbolize}}]
+          {% for field, _ in Filter %}
+            next unless entity.{{field}} == filter[{{field.symbolize}}]
           {% end %}
         {% end %}
 
@@ -10143,7 +10334,25 @@ class ::Ww::Worldboard
 
   struct Access
     # :nodoc:
-    def initialize(@worldboard : Worldboard)
+    def initialize(@worldboard : Worldboard, @observations : Deque(Worldboard::Observation))
+    end
+
+    # Returns the first matching observation of any of the given types with
+    # fields matching *filter*.
+    def observation?(*cls : *Ts, **filter : **Filter) forall Ts, Filter
+      @observations.each do |observation|
+        {% begin %}
+          {% for type in Ts %}
+            pass do
+              next unless observation.is_a?({{type.instance}}) # Ts is a tuple of .classes
+              {% for field, _ in Filter %}
+                next unless observation.{{field}} == filter[{{field.symbolize}}]
+              {% end %}
+              return observation
+            end
+          {% end %}
+        {% end %}
+      end
     end
 
     def spawn(cls : T.class, *args, **kwargs) : T forall T
@@ -10166,7 +10375,7 @@ class ::Ww::Worldboard
     observations = @observations.swap
     observations.each { |observation| update(observation) }
 
-    yield Access.new(self)
+    yield Access.new(self, observations)
 
     turnover
   end
@@ -10176,6 +10385,7 @@ class ::Ww::Worldboard
     @live.map { |entity| dismiss(entity) }.each(&.wait)
     @live.clear
     @live, @survivors = @survivors, @live
+    @live.map!(&.turnover(@observations))
   end
 
   # Launches auxiliary fibers associated with Worldboard itself (not with any entity).
@@ -10232,7 +10442,7 @@ class SQLite3::ResultSet
   end
 end
 
-class Ww::Worldboard
+class Ww::Rack::Worldboard
   class DatabaseEntity
     alias ControlQueue = BlockingQueue(StmtMessage | DismissMessage)
 
@@ -10244,16 +10454,16 @@ class Ww::Worldboard
     defrecord Dn, detail : String
     defrecord Pending
 
-    getter id : ResourceId
+    getter id : EntityId
     getter uri : URI
     getter state : State
 
     # :nodoc:
-    def initialize(@id : ResourceId, @uri, @control : ControlQueue, @dismissal : WaitGroup)
+    def initialize(@id : EntityId, @uri, @control : ControlQueue, @dismissal : WaitGroup)
       @state = Pending.new
     end
 
-    private def self.mainloop(id : ResourceId, uri : URI, control : ControlQueue, observations : AtomicQueue) : Nil
+    private def self.msgloop(id : EntityId, uri : URI, control : ControlQueue, observations : AtomicQueue) : Nil
       begin
         db = DB.open(uri)
       rescue e : DB::Error | ArgumentError
@@ -10406,7 +10616,7 @@ class Ww::Worldboard
       Term.of(object)
     end
 
-    private def self.execute(id : ResourceId, db : DB::Database, stmtQ : Term, observations : AtomicQueue) : Nil
+    private def self.execute(id : EntityId, db : DB::Database, stmtQ : Term, observations : AtomicQueue) : Nil
       if stmt = stmt?(stmtQ)
         result = execute(db, stmt)
       end
@@ -10442,13 +10652,12 @@ class Ww::Worldboard
     end
 
     def self.spawn(observations : AtomicQueue(Observation), uri : URI) : DatabaseEntity
-      id = ResourceId.new
+      id = EntityId.new
       control = ControlQueue.new
-      dismissal = WaitGroup.new(1)
-      spawn(name: "(Worldboard) DatabaseEntity(#{uri})") do
-        mainloop(id, uri, control, observations)
-      ensure
-        dismissal.done
+
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) DatabaseEntity(#{uri})") do
+        msgloop(id, uri, control, observations)
       end
 
       new(id, uri, control, dismissal)
@@ -10462,10 +10671,17 @@ class Ww::Worldboard
       up.running.present?
     end
 
+    def deadline? : Time::Instant?
+    end
+
     # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
       @control << DismissMessage.new
       @dismissal
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     def rewrite(observation : DatabaseUp) : Entity?
@@ -10525,7 +10741,7 @@ class Ww::Worldboard
   end
 
   class DatabaseStmtEntity
-    getter db : ResourceId
+    getter db : EntityId
     getter stmt : Term
     getter? result : Term?
 
@@ -10533,7 +10749,7 @@ class Ww::Worldboard
     def initialize(@db, @stmt)
     end
 
-    def self.spawn(observations : AtomicQueue(Observation), db : ResourceId, stmt : Term)
+    def self.spawn(observations : AtomicQueue(Observation), db : EntityId, stmt : Term)
       new(db, stmt)
     end
 
@@ -10541,8 +10757,15 @@ class Ww::Worldboard
       true
     end
 
+    def deadline? : Time::Instant?
+    end
+
     def dismiss : WaitGroup
       WaitGroup.new(0)
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     def rewrite(observation : DatabaseStmtResult) : Entity?
@@ -10580,7 +10803,7 @@ class Ww::Worldboard
   end
 end
 
-class ::Ww::Worldboard
+class ::Ww::Rack::Worldboard
   class FsEntity
     alias ControlQueue = BlockingQueue(RequestMessage | DismissMessage)
 
@@ -10591,7 +10814,7 @@ class ::Ww::Worldboard
     defrecord Starting
     defrecord Up
 
-    getter id : ResourceId
+    getter id : EntityId
     getter state : State
 
     # :nodoc:
@@ -10599,7 +10822,7 @@ class ::Ww::Worldboard
       @state = Starting.new
     end
 
-    private def self.mainloop(id : ResourceId, control : ControlQueue, observations : AtomicQueue) : Nil
+    private def self.msgloop(id : EntityId, control : ControlQueue, observations : AtomicQueue) : Nil
       observations << FsUp.new(id)
 
       begin
@@ -11016,14 +11239,12 @@ class ::Ww::Worldboard
     end
 
     def self.spawn(observations : AtomicQueue(Observation)) : FsEntity
-      id = ResourceId.new
-
+      id = EntityId.new
       control = ControlQueue.new
-      dismissal = WaitGroup.new(1)
-      spawn(name: "(Worldboard) FsEntity##{id}") do
-        mainloop(id, control, observations)
-      ensure
-        dismissal.done
+
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) FsEntity##{id}") do
+        msgloop(id, control, observations)
       end
 
       new(id, control, dismissal)
@@ -11033,10 +11254,17 @@ class ::Ww::Worldboard
       @state.is_a?(Starting)
     end
 
+    def deadline? : Time::Instant?
+    end
+
     # NOTE: dismissal is blocking.
     def dismiss : WaitGroup
       @control << DismissMessage.new
       @dismissal
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     def rewrite(observation : FsUp) : Entity?
@@ -11073,7 +11301,7 @@ class ::Ww::Worldboard
   end
 
   class FsCommandEntity
-    getter fs : ResourceId
+    getter fs : EntityId
     getter query : Term
     getter? reply : Term?
 
@@ -11081,7 +11309,7 @@ class ::Ww::Worldboard
     def initialize(@fs, @query)
     end
 
-    def self.spawn(observations : AtomicQueue(Observation), fs : ResourceId, query : Term)
+    def self.spawn(observations : AtomicQueue(Observation), fs : EntityId, query : Term)
       new(fs, query)
     end
 
@@ -11089,8 +11317,15 @@ class ::Ww::Worldboard
       true
     end
 
+    def deadline? : Time::Instant?
+    end
+
     def dismiss : WaitGroup
       WaitGroup.new(0)
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      self
     end
 
     def rewrite(observation : FsReply) : Entity?
@@ -11112,6 +11347,1009 @@ class ::Ww::Worldboard
 
     def rewrite(observation : Observation) : Entity?
       self
+    end
+  end
+end
+
+# net
+
+module ::Ww::Rack::Net
+  extend self
+
+  # Recognizes a network host *term*.
+  def host?(term : Term) : String?
+    # |@ rack.[network].host
+    #
+    # |@summary
+    # Description of a server or client host.
+    Term.case(term) do
+      # |@ rack.[network].host
+      #
+      # |@pattern
+      # local
+      #
+      # |@block
+      # Shorthand for `"127.0.0.1"`.
+      matchpi %{local} do
+        "127.0.0.1"
+      end
+
+      # |@ rack.[network].host
+      #
+      # |@pattern
+      # public
+      #
+      # |@block
+      # Shorthand for `"0.0.0.0"`.
+      matchpi %{public} do
+        "0.0.0.0"
+      end
+
+      # |@ rack.[network].host
+      #
+      # |@pattern
+      # _string
+      #
+      # |@block
+      # A generic host string, e.g., `"1.2.3.4"` or `"example.org"`.
+      matchpi %{_string} do
+        term.to(String)
+      end
+
+      otherwise { }
+    end
+  end
+
+  alias Link = CallLink | HandoffLink | StreamLink
+
+  defrecord CallLink
+  defrecord HandoffLink
+  defrecord StreamLink
+
+  # Recognizes a network link *term*.
+  def link?(term : Term) : Link?
+    # |@ rack.[network].link
+    #
+    # |@summary
+    # The available modes of link.
+    #
+    # |@block
+    # *link* determines how individual payloads are transmitted over
+    # the selected transport (WebSockets, TCP, etc.)
+    Term.case(term) do
+      # |@ rack.[network].link
+      #
+      # |@pattern
+      # call
+      #
+      # |@block
+      # Uses the *call protocol* to transmit the payload.
+      matchpi %{call} do
+        CallLink.new
+      end
+
+      # |@ rack.[network].link
+      #
+      # |@pattern
+      # handoff
+      #
+      # |@block
+      # Uses the *handoff protocol* to transmit the payload.
+      #
+      # `link: handoff` is more reliable than `stream`, and interacts well with
+      # the semantics of Rack. You can imagine `stream` as a "firehose" for
+      # messages, and `handoff` as a careful message exchange procedure where
+      # each party makes sure the message arrived intact (on the application side,
+      # not on TCP side!) before destroying it on its end.
+      #
+      # That is, for instance, a client's outbox is not emptied until the message
+      # crosses over to the other side *with the other side confirming that*. This
+      # provides a natural kind of backpressure, *on the level of Rack*. Nor are
+      # messages *sent* until the other side tells us its ingoing message cell
+      # is empty.
+      #
+      # The main drawback of `link: handoff` is that it includes control overhead,
+      # may involve round-trips and may even send (part of) the payload just for
+      # it to be declined by the other side (although the last point should be
+      # rare in practice).
+      #
+      # ### The handoff protocol
+      #
+      # TODO: Documentation
+      matchpi %{handoff} do
+        HandoffLink.new
+      end
+
+      # |@ rack.[network].link
+      #
+      # |@pattern
+      # stream
+      #
+      # |@block
+      # Direct passthrough of the payload to the underlying transport.
+      #
+      # - No application-level backpressure (senders do not care about receivers).
+      # - Message sends are confirmed locally (senders do not care about acknowledgement
+      #   or feedback about the message they sent from receivers).
+      #
+      # More importantly, with `link: stream`, there is a window of time when the message
+      # is neither on the sender's side nor on the receiver's side -- it is "in the wire". If
+      # anything happens to the connection while a message is travelling in the wire, the message
+      # is lost. So you wouldn't want to e.g. transfer money between peers with `link: stream`.
+      matchpi %{stream} do
+        StreamLink.new
+      end
+
+      otherwise { }
+    end
+  end
+
+  alias Key = Term | EdgeKey
+
+  defrecord EdgeKey, edge : Term
+
+  # Recognizes a network entity key *term*.
+  def key?(term : Term) : Key?
+    # |@ rack.[network].key
+    #
+    # |@summary
+    # The `key` accepted by all client and server transports.
+    #
+    # |@block
+    # By default, all clients and servers with the same transport (same by
+    # value; equal) will share the same underlying connection, or the same
+    # underlying HTTP/socket server, regardless of where they are in the circuit
+    # or how many of them there are.
+    #
+    # This may come as a strange design choice. But the opposite choice -- to make
+    # all nodes be separate connections or servers -- is also not a very good one,
+    # in particular because nodes have no identity beyond content identity,
+    # i.e., transport.
+    #
+    # This is particularly relevant for clients. If you have, say, a hundred
+    # components, and each for some reason wants access to an HTTP client,
+    # instead of doing complex routing to a single HTTP client, you can just
+    # give each component its own HTTP client node. If they share the same key
+    # (and they do share the same default `master` key if you don't change
+    # it explicitly) -- if they share the same key, then the same connection
+    # will be used for all of them.
+    #
+    # What is said above applies to servers, too; a server's transport can also
+    # have a `key: _`. But this is more of a rarity; it's not often that you put
+    # a server inside each button, say (whereas it would make sense to put a client in
+    # each button, if e.g. the buttons are responsible for sending requests).
+    #
+    # |@example
+    # Consider this circuit:
+    #
+    # ```wwml
+    # (module {}
+    #   (cell @in)
+    #   (cell @out)
+    #   (client (@in -> (ws local 5000) -> @out)))
+    #
+    # (module {}
+    #   (cell @in)
+    #   (cell @out)
+    #   (client (@in -> (ws local 5000) -> @out)))
+    # ```
+    #
+    # It can be rewritten more explicitly as:
+    #
+    # ```wwml
+    # (module {}
+    #   (cell @in)
+    #   (cell @out)
+    #   (client (@in -> (ws local 5000 key: master) -> @out)))
+    #
+    # (module {}
+    #   (cell @in)
+    #   (cell @out)
+    #   (client (@in -> (ws local 5000 key: master) -> @out)))
+    # ```
+    #
+    # Notice how both clients share the same key, `master`. Therefore, they are
+    # currently "views" of the same underlying WebSocket. Whenever the WebSocket
+    # receives anything, all `@out` cells of its "views" are going to be populated.
+    #
+    # In order to create a different connection for each client node, you should
+    # set the *key* pair to a suitable key (e.g. a random number or a UUID).
+    #
+    # ```wwml
+    # (module {}
+    #   (cell @in)
+    #   (cell @out)
+    #   (client (@in -> (ws local 5000 key: "Alice's connection") -> @out)))
+    #
+    # (module {}
+    #   (cell @in)
+    #   (cell @out)
+    #   (client (@in -> (ws local 5000 key: "Bob's connection") -> @out)))
+    # ```
+    #
+    # The key can be a `rack.[edge]`:
+    #
+    # ```wwml
+    # (cell @id "Alice's connection")
+    # (cell @in)
+    # (cell @out)
+    # (client (@in -> (ws local 5000 key: @id) -> @out))
+    # ```
+    #
+    # This is particularly useful when you already have an id in a cell (such as in
+    # client devices of a `rack.server`), or when you can extract one from a cell
+    # (e.g. using the `rack.part` node).
+    #
+    # If there are zero or more than one cells at the edge, or if the cell is empty,
+    # the entire transport is invalidated. The client (and the underlying connection)
+    # are not started until the key is known.
+
+    Term.edge?(term) ? EdgeKey.new(term) : term
+  end
+end
+
+# net/client
+
+module ::Ww::Rack::Net
+  # Representation of the `rack.client` (network client) node.
+  class Client
+    include IGnd
+
+    getter original : Term
+    getter encoder : Format::Encoder
+    getter transport : Transport
+    getter decoder : Format::Decoder
+    getter? sending : Term::Str? # FIXME: Term::Digest
+
+    def initialize(@original, @encoder, @transport, @decoder, @sending)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigNetClient
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+      yield @encoder.src
+      yield @decoder.dst
+
+      case key = @transport.key
+      in Term
+      in EdgeKey then yield key.edge
+      end
+    end
+  end
+
+  class Client
+    alias Transport = HttpTransport | HttpsTransport | WsTransport | WssTransport |
+                      TcpTransport | UnixTransport
+
+    defrecord HttpTransport,
+      host : String,
+      port : UInt16,
+      key : Key
+
+    defrecord HttpsTransport,
+      host : String,
+      port : UInt16,
+      key : Key
+
+    defrecord WsTransport,
+      host : String,
+      port : UInt16,
+      path : String,
+      key : Key,
+      link : Link,
+      renew : Bool
+
+    defrecord WssTransport,
+      host : String,
+      port : UInt16,
+      path : String,
+      key : Key,
+      link : Link,
+      renew : Bool
+
+    defrecord TcpTransport,
+      host : String,
+      port : UInt16,
+      key : Key,
+      link : Link,
+      renew : Bool
+
+    defrecord UnixTransport,
+      path : NormalPath,
+      key : Key,
+      link : Link,
+      renew : Bool
+
+    # Recognizes a client transport *term*.
+    def self.transport?(term : Term) : Transport?
+      # |@ rack.client.transport
+      #
+      # |@summary
+      # Transports supported by the client node.
+      Term.case(term) do
+        # |@ rack.client.transport.renew
+        #
+        # |@summary
+        # The `renew` pair which all client transports accept.
+        #
+        # |@block
+        # If `renew: true`, uses `(pending _string)` instead of `(dn _string)` when
+        # a previously established connection breaks or closes.
+        #
+        # `renew: false` by default.
+        #
+        # Rack clients attempt to *connect* repeatedly, with backoff. However, they do
+        # not attempt automatic *re*connects after (or in case) an *established* connection
+        # breaks. You can enable reconnects in such cases by setting `renew: true`.
+        #
+        # We do not enable reconnects by default because doing so could create state sync bugs and
+        # the like -- when the client reconnects faster than you can detect the connection was dropped,
+        # a distant cousin of the ABA problem. It would be your problem, of course, not `client`'s --
+        # it gives you exactly one frame where the `dn` is there, so you can detect it and suspend
+        # everything quickly. But if you do not do that, we would rather give you a reliable way
+        # to detect closure at your own pace and repair things, than consume `dn` silently and
+        # leave you confused. A new connection is a new connection, after all, and we'd like
+        # the boundary in between to be clearly recongizable.
+        #
+        # If your protocol or the way you use `client` allows you to, you may actually want
+        # automatic reconnects. That's why `renew: true` exists, to relieve you of the need
+        # to manually reset the client.
+        #
+        # You can still reconnect a broken client by clearing its status, either manually
+        # (by literally deleting the status) or through rules.
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (http host_ (%optional 8080 port_) ⍊ key_⋮ master)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        #
+        # |@block
+        # Connects to an HTTP server at *host*:*port*.
+        #
+        # HTTP requests use the HTTP request language (see `http.request`). HTTP responses
+        # use the HTTP response language (see `http.response`).
+        #
+        # |@example
+        # Sending a request to a local server:
+        #
+        # ```wwml
+        # (cell @request (get "/"))
+        # (cell @response)
+        # (client (@request -> (http local 5000) -> @response))
+        # ```
+        #
+        # Sending a request to a remote server:
+        #
+        # ```wwml
+        # (cell @request (get "/"))
+        # (cell @response)
+        # (client (@request -> (http "example.org") -> @response))
+        # ```
+        #
+        # Notice how you can omit the port `8080`.
+        #
+        # You can use `rack.queue` instead of `cell` to queue requests, responses,
+        # or both:
+        #
+        # ```wwml
+        # (queue (@request @requests)
+        #   ((get "/")
+        #    (get "/posts")
+        #    (get "/employees")))
+        #
+        # (queue (@response @responses) ())
+        #
+        # ;; Take a request from the front of the requests queue -- `@request`.
+        # ;; Put the resulting response at the back of the responses queue -- `@responses`.
+        # (client (@request -> (http "example.org" 8080) -> @responses))
+        # ```
+        matchpiT %{(http hostQ_ (%optional 8080 port←(%number u16)) ⍊ key: (%optional master keyQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless key = Net.key?(keyQ)
+
+          HttpTransport.new(host, port, key)
+        end
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (https host_ (%optional 443 port_) ⍊ key_⋮ master)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        #
+        # |@block
+        # Connects to an HTTPS server at *host*:*port*.
+        matchpiT %{(https hostQ_ (%optional 443 port←(%number u16)) ⍊ key: (%optional master keyQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless key = Net.key?(keyQ)
+
+          HttpsTransport.new(host, port, key)
+        end
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (ws host_ port←(%number u16) (%optional path_string)
+        #   ⍊ key_⋮ master
+        #     link_⋮ stream
+        #     renew⋮ false)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        # |@key renew rack.client.transport.renew
+        #
+        # |@block
+        # A plain WebSocket client at *host*:*port* on *path*.
+        #
+        # |@example
+        # Here is how you can connect to a WebSocket server running at `127.0.0.1:5000`,
+        # and send it the message `"Kaixo mundua"`.
+        #
+        # ```wwml
+        # (cell @in "Kaixo mundua")
+        # (cell @out)
+        # (client (@in -> (ws local 5000) -> @out))
+        # ```
+        #
+        # If the server is a simple echo server, the above will evolve as follows:
+        #
+        # ```wwml
+        # ;; Frame 1 (assuming the client connected successfully)
+        # ;; The message is travelling over the wire.
+        #
+        # (cell @in)
+        # (cell @out)
+        # (client (@in -> (ws local 5000) -> @out) up)
+        #
+        # ;; Frame 2
+        # ;; The echo has arrived.
+        #
+        # (cell @in)
+        # (cell @out "Kaixo mundua")
+        # (client (@in -> (ws local 5000) -> @out) up)
+        # ```
+        matchpiT(<<-'WWML', path: String) do
+        (ws hostQ_ port←(%number u16) (%optional "" path_string)
+          ⍊ key: (%optional master keyQ_)
+            link: (%optional stream linkQ_)
+            renew⋮ false)
+        WWML
+          return unless host = Net.host?(hostQ)
+          return unless link = Net.link?(linkQ)
+          return unless key = Net.key?(keyQ)
+
+          WsTransport.new(host, port, path, key, link, renew.true?)
+        end
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (wss host_ port←(%number u16) (%optional path_string)
+        #   ⍊ key_⋮ master
+        #     link_⋮ stream
+        #     renew⋮ false)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        # |@key renew rack.client.transport.renew
+        #
+        # |@block
+        # A secure WebSocket client at *host*:*port* on *path*.
+        matchpiT(<<-'WWML', path: String) do
+        (wss hostQ_ port←(%number u16) (%optional "" path_string)
+          ⍊ key: (%optional master keyQ_)
+            link: (%optional stream linkQ_)
+            renew⋮ false)
+        WWML
+          return unless host = Net.host?(hostQ)
+          return unless link = Net.link?(linkQ)
+          return unless key = Net.key?(keyQ)
+
+          WssTransport.new(host, port, path, key, link, renew.true?)
+        end
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (tcp host_ port←(%number u16) ⍊ key_⋮ master link_⋮ stream renew⋮ false)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        # |@key renew rack.client.transport.renew
+        #
+        # |@block
+        # [NetStrings](https://cr.yp.to/proto/netstrings.txt) over TCP at *host*:*port*.
+        #
+        # |@example
+        # ```wwml
+        # (cell @in "Kaixo mundua")
+        # (cell @out)
+        # (client (@in -> (tcp local 5000) -> @out))
+        # ```
+        matchpiT(<<-'WWML') do
+        (tcp hostQ_ port←(%number u16)
+          ⍊ key: (%optional master keyQ_)
+            link: (%optional stream linkQ_)
+            renew⋮ false)
+        WWML
+          return unless host = Net.host?(hostQ)
+          return unless link = Net.link?(linkQ)
+          return unless key = Net.key?(keyQ)
+
+          TcpTransport.new(host, port, key, link, renew.true?)
+        end
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (unix path_string ⍊ key_⋮ master link_⋮ stream renew⋮ false)
+        #
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        # |@key renew rack.client.transport.renew
+        #
+        # |@block
+        # [NetStrings](https://cr.yp.to/proto/netstrings.txt) over a Unix socket at *path*.
+        #
+        # |@example
+        # ```wwml
+        # (cell @in "Kaixo mundua")
+        # (cell @out)
+        # (client (@in -> (unix "/tmp/example.sock") -> @out))
+        # ```
+        matchpi(<<-'WWML', path: NormalPath) do
+        (unix path_string
+          ⍊ key: (%optional master keyQ_)
+            link: (%optional stream linkQ_)
+            renew⋮ false)
+        WWML
+          return unless link = Net.link?(linkQ)
+          return unless key = Net.key?(keyQ)
+
+          UnixTransport.new(path, key, link, renew.true?)
+        end
+
+        otherwise { }
+      end
+    end
+  end
+
+  class Server
+    alias Port = ExclusivePort | SharedPort | AutoPort
+
+    defrecord ExclusivePort, port : UInt16
+    defrecord SharedPort, port : UInt16
+    defrecord AutoPort
+
+    # Recognizes a server port *term*.
+    def self.port?(term : Term) : Port?
+      # |@ rack.server.port
+      #
+      # |@summary
+      # Description of a server port.
+      Term.case(term) do
+        # |@ rack.server.port
+        #
+        # |@pattern
+        # (%number u16)
+        #
+        # |@block
+        # A constant port.
+        #
+        # |@example
+        # ```wwml
+        # 5000
+        # ```
+        matchpi %{(%number u16)} do
+          ExclusivePort.new(term.to(UInt16))
+        end
+
+        # |@ rack.server.port
+        #
+        # |@pattern
+        # (shared port←(%number u16))
+        #
+        # |@block
+        # A shared constant port (`SO_REUSEPORT`).
+        #
+        # |@example
+        # ```wwml
+        # (shared 5000)
+        # ```
+        matchpiT %{(shared port←(%number u16))} do
+          SharedPort.new(port)
+        end
+
+        # |@ rack.server.port
+        #
+        # |@pattern
+        # auto
+        #
+        # |@block
+        # Asks the operating system for an unused port. The assigned port can be
+        # learned from the server's `up` status. The `up` status is different for
+        # servers with an `auto` port, in that it also tells the port:
+        # `(up port: (%number u16))`.
+        matchpi %{auto} do
+          AutoPort.new
+        end
+
+        otherwise { }
+      end
+    end
+
+    alias Transport = HttpTransport | WsTransport | TcpTransport | UnixTransport
+
+    defrecord HttpTransport, host : String, port : Port, key : Key
+    defrecord WsTransport, host : String, port : Port, key : Key, link : Link
+    defrecord TcpTransport, host : String, port : Port, key : Key, link : Link
+    defrecord UnixTransport, path : NormalPath, key : Key, link : Link
+
+    # Recognizes a server transport specification *term*.
+    def self.transport?(term : Term) : Transport?
+      # |@ rack.server.transport
+      #
+      # |@summary
+      # Transports supported by the server node.
+
+      Term.case(term) do
+        # |@ rack.server.transport
+        #
+        # |@pattern
+        # (tcp host_ port_ ⍊ key_⋮ master link_⋮ stream)
+        #
+        # |@key host rack.[network].host
+        # |@key port rack.[network].port
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        #
+        # |@block
+        # [NetStrings](https://cr.yp.to/proto/netstrings.txt) over TCP at *host*:*port*.
+        #
+        # |@example
+        # Here is how you can create a simple TCP echo server.
+        #
+        # ```wwml
+        # (server (@pool (tcp local 5000))
+        #   (feed (@in front) (@out back)))
+        # (circuit @pool)
+        # ```
+        matchpiT %{(tcp hostQ_ portQ_ ⍊ key: (%optional master keyQ_) link: (%optional stream linkQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless port = port?(portQ)
+          return unless key = Net.key?(keyQ)
+          return unless link = Net.link?(linkQ)
+
+          TcpTransport.new(host, port, key, link)
+        end
+
+        # |@ rack.server.transport
+        #
+        # |@pattern
+        # (unix path_string ⍊ key_⋮ master link_⋮ stream)
+        #
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        #
+        # |@block
+        # [NetStrings](https://cr.yp.to/proto/netstrings.txt) over a Unix socket at *path*.
+        #
+        # |@example
+        # Here is how you can create a simple UNIX echo server. Please note that
+        # the file at *path* must not exist. Otherwise, the server will refuse
+        # to start until *path* is absent -- at which point it will start just fine.
+        #
+        # ```wwml
+        # (server (@pool (unix "/tmp/example.sock"))
+        #   (feed (@in front) (@out back)))
+        # (circuit @pool)
+        # ```
+        matchpiT %{(unix path_string ⍊ key: (%optional master keyQ_) link: (%optional stream linkQ_))}, path: NormalPath do
+          return unless key = Net.key?(keyQ)
+          return unless link = Net.link?(linkQ)
+
+          UnixTransport.new(path, key, link)
+        end
+
+        # |@ rack.server.transport
+        #
+        # |@pattern
+        # (http host_ port_ ⍊ key_⋮ master)
+        #
+        # |@key host rack.[network].host
+        # |@key port rack.[network].port
+        # |@key key rack.[network].key
+        #
+        # |@block
+        # An HTTP server at *host*:*port*.
+        #
+        # HTTP requests use the HTTP request language (see `http.request`).
+        # HTTP responses use the HTTP response language (see `http.response`).
+        #
+        # |@example
+        # Here's a simple HTTP server that displays `Hello World` on the home page,
+        # and `Not found` on all other pages. It'll refuse all other requests with
+        # status code 400.
+        #
+        #
+        # ```wwml
+        # (server (@pool (http local 5000))
+        #   (backsys
+        #     {¦ -response_}
+        #       <> {response: (bad-request)}
+        #     {¦ request: [get _] -response_}
+        #       <> {response: (not-found ⟬‸<h1 style="color: red">Not found</h1>‸⟭)}
+        #     {¦ request: [get ["/"]] -response_}
+        #       <> {response: (ok ⟬‸<h1>Hello World</h1>‸ ⁑ text/html⟭)}))
+        #
+        # (circuit @pool)
+        # ```
+        #
+        # If we send an unsupported request:
+        #
+        # ```wwml
+        # (cell @in (post "/" "hi"))
+        # (cell @out)
+        # (client (@in -> (http local 5000) -> @out))
+        # ```
+        #
+        # We get the correct response:
+        #
+        # ```wwml
+        # (cell @in)
+        # (cell @out (bad-request))
+        # (client (@in -> (http local 5000) -> @out) up)
+        # ```
+        matchpiT %{(http hostQ_ portQ_ ⍊ key: (%optional master keyQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless port = Server.port?(portQ)
+          return unless key = Net.key?(keyQ)
+
+          HttpTransport.new(host, port, key)
+        end
+
+        # |@ rack.server.transport
+        #
+        # |@pattern
+        # (ws host_ port_ ⍊ key_⋮ master link_⋮ stream)
+        #
+        # |@key host rack.[network].host
+        # |@key port rack.[network].port
+        # |@key key rack.[network].key
+        # |@key link rack.[network].link
+        #
+        # |@block
+        # A plain WebSocket server at *host*:*port*. If there is an existing HTTP server
+        # at *port* (within the same circuit!), extends it with WebSocket support.
+        #
+        # |@example
+        # Here's how you can create a simple WebSocket echo server.
+        #
+        # ```wwml
+        # (server (@pool (ws local 5000))
+        #   (feed (@in front) (@out back)))
+        # (circuit @pool)
+        # ```
+        matchpiT %{(ws hostQ_ portQ_ ⍊ key: (%optional master keyQ_) link: (%optional stream linkQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless port = Server.port?(portQ)
+          return unless key = Net.key?(keyQ)
+          return unless link = Net.link?(linkQ)
+
+          WsTransport.new(host, port, key, link)
+        end
+
+        otherwise { }
+      end
+    end
+
+    defrecord ServerSpec,
+      decoder : Format::Decoder,
+      transport : Transport,
+      encoder : Format::Encoder
+
+    def self.spec?(term : Term) : ServerSpec?
+      # |@ rack.server.spec
+      #
+      # |@summary
+      # Specification of a server.
+      Term.case(term) do
+        # |@ rack.server.spec
+        #
+        # |@pattern
+        # (decoder_ -> transport_ -> encoder_)
+        #
+        # |@key decoder rack.[network].decoder
+        # The decoder that all client devices will use to parse ingoing bytes
+        # into terms.
+        #
+        # |@key transport rack.[network].transport
+        # The transport to use.
+        #
+        # |@key encoder rack.[network].encoder
+        # The encoder that all client devices will use to convert terms to
+        # outgoing bytes.
+        #
+        # |@block
+        # The full form of the spec.
+        #
+        # ### Socket servers
+        #
+        # For socket servers, the full form of the *encoder* `(_ @_)`, *decoder*, or both
+        # can be extended with the `capacity` pair: `capacity: (%number u32)`.
+        #
+        # `capacity` caps the number of messages in the ingoing queue, the outgoing queue,
+        # or both. If a capped queue contains *capacity* or more messages, the client
+        # device will refuse to accept new messages.
+        #
+        # `capacity` only works with transports whose `link` implements backpressure
+        # (such as `link: handoff`; see `rack.[network].link`).
+        #
+        # |@example
+        # ```wwml
+        # (server (@pool ((text @request) -> (http local 5000) -> (text @response)))
+        #   (cell @response (ok "Hello World")))
+        # (circuit @pool)
+        # ```
+        #
+        # Limiting the capacity of the ingoing message queue means the client device will
+        # refuse to accept more messages until the ingoing message queue is exhausted:
+        #
+        # ```wwml
+        # ;; Frame 0 (seed)
+        #
+        # (server (@pool ((text @in capacity: 1) -> (ws local 5000 link: handoff) -> (text @out)))
+        #   (feed (@in front) (@out back)))
+        # (circuit @pool)
+        #
+        # (queue (@name @names) ("Alice" "Bob" "Charlie"))
+        # (client (@name -> (ws local 5000 link: handoff) -> @replies))
+        # ```
+        #
+        # The client above is broken: it doesn't have anywhere to put replies. Thanks to
+        # the combination of `link: handoff` and `capacity: 1`, the client will only send
+        # `"Alice"` to the client device; which is promptly moved into the outgoing queue,
+        # and stalls there since it has nowhere to go. To illustrate:
+        #
+        # ```wwml
+        # ;; Frame N (omitting server)
+        #
+        # (circuit @pool
+        #   (device
+        #     (cell @id "unique client device id")
+        #     (cell @in ())
+        #     (cell @out ())
+        #     (feed (@in front) (@out back))))
+        #
+        # (queue (@name @names) ("Alice" "Bob" "Charlie"))
+        # (client (@name -> (ws local 5000 link: handoff) -> @replies)
+        #   up)
+        #
+        # ;; Frame N+1
+        #
+        # (circuit @pool
+        #   (device
+        #     (cell @id "unique client device id")
+        #     (cell @in ("Alice"))
+        #     (cell @out ())
+        #     (feed (@in front) (@out back))))
+        #
+        # (queue (@name @names) ("Bob" "Charlie"))
+        # (client (@name -> (ws local 5000 link: handoff) -> @replies)
+        #   up)
+        #
+        # ;; Frame N+2
+        #
+        # (circuit @pool
+        #   (device
+        #     (cell @id "unique client device id")
+        #     (cell @in ())
+        #     (cell @out ("Alice"))
+        #     (feed (@in front) (@out back))))
+        #
+        # (queue (@name @names) ("Bob" "Charlie"))
+        # (client (@name -> (ws local 5000 link: handoff) -> @replies)
+        #   up)
+        # ```
+        #
+        # `"Alice"` will sit in the client device's out queue until the connection is
+        # dropped or until `client` finally fixes itself and adds a replies cell or queue:
+        #
+        # ```wwml
+        # ;; Frame N+M
+        #
+        # (circuit @pool
+        #   (device
+        #     (cell @id "unique client device id")
+        #     (cell @in ())
+        #     (cell @out ("Alice"))
+        #     (feed (@in front) (@out back))))
+        #
+        # (queue (@name @names) ("Bob" "Charlie"))
+        # (queue (@reply @replies) ())
+        # (client (@name -> (ws local 5000 link: handoff) -> @replies)
+        #   up)
+        #
+        # ;; Frame N+M+1
+        #
+        # (circuit @pool
+        #   (device
+        #     (cell @id "unique client device id")
+        #     (cell @in ())
+        #     (cell @out ())
+        #     (feed (@in front) (@out back))))
+        #
+        # (queue (@name @names) ("Bob" "Charlie"))
+        # (queue (@reply @replies) ("Alice"))
+        # (client (@name -> (ws local 5000 link: handoff) -> @replies)
+        #   up)
+        # ```
+        #
+        # After this, *names* proceed to be sent properly.
+        #
+        # You can similarly limit the out queue:
+        #
+        # ```wwml
+        # (server (@pool ((text @in capacity: 1) -> (ws local 5000 link: handoff) -> (text @out capacity: 1)))
+        #   (feed (@in front) (@back out)))
+        # (circuit @pool)
+        # ```
+        #
+        # In the above, I limited *both* of them. This means only one message gets to enter
+        # the client device's in queue. Then if it is moved away for processing, more messages
+        # can enter the client device. When a reply is put in the client device's out queue,
+        # no more messages are accepted until the other side confirms it received it.
+        matchpi %{(decoderQ_dict -> transportQ_ -> encoderQ_dict)} do
+          return unless decoder = Format.decoder?(decoderQ)
+          return unless transport = transport?(transportQ)
+          return unless encoder = Format.encoder?(encoderQ)
+
+          ServerSpec.new(decoder, transport, encoder)
+        end
+
+        # |@ rack.server.spec
+        #
+        # |@pattern
+        # transport_
+        #
+        # |@key transport rack.[network].transport
+        # The transport to use.
+        #
+        # |@block
+        # The short form of the spec. It is a shorthand for `(text @in) -> <your transport> -> (text @out)`.
+        #
+        # |@example
+        # ```wwml
+        # (server (@pool (ws local 5000))
+        #   (feed (@in front) (@out back)))
+        # (circuit @pool)
+        # ```
+        otherwise do
+          return unless transport = transport?(term)
+
+          decoder = Format::Decoder.new(Term.of(:edge, :in), Format::Plaintext.new, policy: :discard)
+          encoder = Format::Encoder.new(Term.of(:edge, :out), Format::Plaintext.new, policy: :clog)
+          ServerSpec.new(decoder, transport, encoder)
+        end
+      end
     end
   end
 end
