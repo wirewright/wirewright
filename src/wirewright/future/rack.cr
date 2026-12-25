@@ -5616,7 +5616,10 @@ module ::Ww::Rack
       end
 
       matchpi %{[client (encoderQ_ -> transportQ_ -> decoderQ_) _?]} do
-        continue unless transport = Net::Client.transport?(transportQ)
+        transport = Net::SocketClient.transport?(transportQ) ||
+                    Net::HttpClient.transport?(transportQ)
+
+        continue if transport.nil?
         continue unless encoder = Net::Format.encoder?(encoderQ)
         continue unless decoder = Net::Format.decoder?(decoderQ)
 
@@ -5624,7 +5627,12 @@ module ::Ww::Rack
           digest
         end
 
-        Net::Client.new(original, encoder, transport, decoder, sending)
+        case transport
+        in Net::SocketClient::Transport
+          Net::SocketClient.new(original, encoder, transport, decoder, sending)
+        in Net::HttpClient::Transport
+          Net::HttpClient.new(original, encoder, transport, decoder, sending)
+        end
       end
 
       matchpi(
@@ -7875,21 +7883,20 @@ module ::Ww::Rack
       )
     end
 
-    hg.each(Net::Client) do |client|
+    hg.each(Net::SocketClient) do |client|
       node = client.node
 
+      next unless dst = hg.occupied_place?(client.addr, node.decoder.dst)
+      next unless dstq = dst.value.as_d?
+
       case transport = node.transport
-      in Net::Client::HttpTransport
-        raise "http client"
-      in Net::Client::HttpsTransport
-        raise "https client"
-      in Net::Client::TcpTransport
+      in Net::SocketClient::TcpTransport
         conn = Worldboard::TcpConn.new(transport.host, transport.port)
-      in Net::Client::UnixTransport
+      in Net::SocketClient::UnixTransport
         conn = Worldboard::UnixConn.new(transport.path)
-      in Net::Client::WsTransport
+      in Net::SocketClient::WsTransport
         conn = Worldboard::WsConn.new(transport.host, transport.port, transport.path)
-      in Net::Client::WssTransport
+      in Net::SocketClient::WssTransport
         conn = Worldboard::WssConn.new(transport.host, transport.port, transport.path)
       end
 
@@ -7911,9 +7918,11 @@ module ::Ww::Rack
         entity ||= epoch.worldboard.spawn(Worldboard::StreamClientEntity, spec)
       end
 
+      # FIXME: we should not use `next`s here, since that would lead to
+      # loss of messages!!!
       case state = entity.state
       in Worldboard::StreamClientEntity::Connecting,
-         Worldboard::StreamClientEntity::Backoff
+         Worldboard::ClientCooldown
         txns << txn(client, {2, :connecting})
         next
       in Worldboard::StreamClientEntity::Dn
@@ -7923,14 +7932,21 @@ module ::Ww::Rack
       end
 
       src = hg.occupied_place?(client.addr, node.encoder.src)
-      dst = hg.empty_place?(client.addr, node.decoder.dst)
 
-      # NOTE: If they replace M0 in @src with M1, in-place, the M0 will still
+      # Initiate a message send, if possible.
+      #
+      # NOTE: If they replace M0 in @src with M1 in-place, the M0 will still
       # likely be delivered, though we would rather not give any public
       # guarantees.
-      if src && src.value != client.node.sending?
+      pass do
+        next if src.nil?
+
+        digest = Term.digest(src.value)
+        next if digest == client.node.sending?
+
         entity.send(src.value)
-        txns << txn(client, {2, {:sending, src.value}})
+
+        txns << txn(client, {2, {:sending, digest}})
         next
       end
 
@@ -7944,18 +7960,18 @@ module ::Ww::Rack
         end
 
         srcO = epoch.worldboard.observation?(
-          Worldboard::ClientOutboundAccepted,
-          Worldboard::ClientOutboundRejected,
+          Worldboard::OutboundMessageAccepted,
+          Worldboard::OutboundMessageRejected,
           id: entity.id,
           message: src.value,
         )
 
         case srcO
         in Nil
-        in Worldboard::ClientOutboundAccepted
+        in Worldboard::OutboundMessageAccepted
           mod << src.write(Term.rep)
           mod << txn(client, {2, :up})
-        in Worldboard::ClientOutboundRejected
+        in Worldboard::OutboundMessageRejected
           case node.encoder.policy
           in .clog?
           in .discard?
@@ -7969,27 +7985,87 @@ module ::Ww::Rack
       pass do
         next unless dst
 
-        dstO = entity.inbound?
+        dstOs = epoch.worldboard.observations(
+          Worldboard::ClientInboundAccepted,
+          Worldboard::ClientInboundRejected,
+          id: entity.id,
+        )
 
-        case dstO
-        in Nil
-        in Worldboard::ClientInboundAccepted
-          case node.decoder.policy
-          in .discard?
-            mod << dst.write(Term.rep(dstO.message))
-          in .wrap?
-            mod << dst.write(Term.rep(Term.of(:ok, dstO.message)))
-          end
-        in Worldboard::ClientInboundRejected
-          case node.decoder.policy
-          in .discard?
-          in .wrap?
-            mod << dst.write(Term.rep(Term.of(:err, dstO.cause.message || "inbound message rejected")))
+        next if dstOs.empty?
+
+        dstOs.each do |dstO|
+          case dstO
+          in Worldboard::ClientInboundAccepted
+            case node.decoder.policy
+            in .discard?
+              term = dstO.message
+            in .wrap?
+              term = Term.of(:ok, dstO.message)
+            end
+            dstq = dstq.append(term)
+          in Worldboard::ClientInboundRejected
+            case node.decoder.policy
+            in .discard?
+            in .wrap?
+              term = Term.of(:err, dstO.cause.message || "inbound message rejected")
+              dstq = dstq.append(term)
+            end
           end
         end
+
+        mod << dst.write(Term.rep_of(dstq))
       end
 
       txns << txn(mod)
+    end
+
+    hg.each(Net::HttpClient) do |client|
+      node = client.node
+
+      case transport = node.transport
+      in Net::HttpClient::HttpTransport
+        conn = Worldboard::HttpConn.new(transport.host, transport.port)
+      in Net::HttpClient::HttpsTransport
+        conn = Worldboard::HttpsConn.new(transport.host, transport.port)
+      end
+
+      case key = transport.key
+      in Term
+      in Net::EdgeKey
+        next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
+      end
+
+      spec = Worldboard::HttpSpec.new(conn, key, node.encoder, node.decoder)
+
+      entity = epoch.worldboard.single?(Worldboard::HttpClientEntity, spec: spec)
+      entity ||= epoch.worldboard.spawn(Worldboard::HttpClientEntity, spec)
+
+      # FIXME: we should not use `next`s here, since that would lead to
+      # loss of responses!!!
+      case state = entity.state
+      in Worldboard::HttpClientEntity::Connecting,
+         Worldboard::ClientCooldown
+        txns << txn(client, {2, :connecting})
+        next
+      in Worldboard::HttpClientEntity::Dn
+        txns << txn(client, {2, {:dn, state.detail}})
+        next
+      in Worldboard::HttpClientEntity::Up
+      end
+
+      src = hg.occupied_place?(client.addr, node.encoder.src)
+
+      # Initiate a request, if possible.
+      pass do
+        next if src.nil?
+
+        digest = Term.digest(src.value)
+        next if digest == node.sending?
+
+        entity.send(src.value)
+
+        txns << txn(client, {2, {:sending, digest}})
+      end
     end
   end
 
@@ -9817,8 +9893,8 @@ class Ww::Rack::Worldboard
                       PathReadingLost | PathReportChanged | PathReportLost | DatabaseUp |
                       DatabaseDn | DatabaseLost | DatabaseStmtResult | Spawned | Dismissed |
                       FsUp | FsLost | FsReply | ClientUp | ClientDn | ClientUnavailable |
-                      ClientOutboundAccepted | ClientOutboundRejected | ClientInboundAccepted |
-                      ClientInboundRejected
+                      OutboundMessageAccepted | OutboundMessageRejected | ClientInboundAccepted |
+                      ClientInboundRejected | OutboundRequestRejected | OutboundRequestAccepted
 
   defrecord ResourceResponseChanged, id : EntityId, response : Term
   defrecord ResourceLost, id : EntityId
@@ -9845,8 +9921,11 @@ class Ww::Rack::Worldboard
   defrecord ClientDn, id : EntityId, detail : String
   defrecord ClientUnavailable, id : EntityId
 
-  defrecord ClientOutboundAccepted, id : EntityId, message : Term
-  defrecord ClientOutboundRejected, id : EntityId, message : Term, cause : Net::Format::EncodeError
+  defrecord OutboundMessageAccepted, id : EntityId, message : Term
+  defrecord OutboundMessageRejected, id : EntityId, message : Term, cause : Net::Format::EncodeError
+
+  defrecord OutboundRequestAccepted, id : EntityId, request : Term, response : Term
+  defrecord OutboundRequestRejected, id : EntityId, request : Term, detail : String
 
   defrecord ClientInboundAccepted, id : EntityId, message : Term
   defrecord ClientInboundRejected, id : EntityId, cause : Net::Format::DecodeError
@@ -9857,7 +9936,8 @@ end
 class Ww::Rack::Worldboard
   # FIXME: module?
   alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseEntity |
-                 DatabaseStmtEntity | FsEntity | FsCommandEntity | StreamClientEntity
+                 DatabaseStmtEntity | FsEntity | FsCommandEntity | StreamClientEntity |
+                 HttpClientEntity
 
   struct EntityId
     # :nodoc:
@@ -10337,22 +10417,36 @@ class ::Ww::Rack::Worldboard
     def initialize(@worldboard : Worldboard, @observations : Deque(Worldboard::Observation))
     end
 
-    # Returns the first matching observation of any of the given types with
-    # fields matching *filter*.
-    def observation?(*cls : *Ts, **filter : **Filter) forall Ts, Filter
-      @observations.each do |observation|
-        {% begin %}
+    # Returns pending observations of any of the given types with fields
+    # matching *filter*.
+    def observations(*cls : *Ts, **filter : **Filter) forall Ts, Filter
+      {% begin %}
+        matches = Pf::Kit.stack_array(Union({{(0...Ts.size).map { |i| Ts[i].instance }.splat}}), 8)
+
+        @observations.each do |observation|
+          matched = false
+
           {% for type in Ts %}
             pass do
               next unless observation.is_a?({{type.instance}}) # Ts is a tuple of .classes
               {% for field, _ in Filter %}
                 next unless observation.{{field}} == filter[{{field.symbolize}}]
               {% end %}
-              return observation
+
+              matches << observation
+              matched = true
             end
+
+            next if matched
           {% end %}
-        {% end %}
-      end
+        end
+
+        matches.to_unsafe_readonly_slice!
+      {% end %}
+    end
+
+    def observation?(*cls, **filter)
+      observations(*cls, **filter).single?
     end
 
     def spawn(cls : T.class, *args, **kwargs) : T forall T
@@ -11591,8 +11685,8 @@ end
 # net/client
 
 module ::Ww::Rack::Net
-  # Representation of the `rack.client` (network client) node.
-  class Client
+  # Representation of the `rack.client` (network client) node, with a socket transport.
+  class SocketClient
     include IGnd
 
     getter original : Term
@@ -11623,19 +11717,76 @@ module ::Ww::Rack::Net
     end
   end
 
-  class Client
-    alias Transport = HttpTransport | HttpsTransport | WsTransport | WssTransport |
-                      TcpTransport | UnixTransport
+  # Representation of the `rack.client` (network client) node, with an HTTP transport.
+  class HttpClient
+    include IGnd
 
-    defrecord HttpTransport,
-      host : String,
-      port : UInt16,
-      key : Key
+    getter original : Term
+    getter encoder : Format::Encoder
+    getter transport : Transport
+    getter decoder : Format::Decoder
+    getter? sending : Term::Str? # FIXME: Term::Digest
 
-    defrecord HttpsTransport,
-      host : String,
-      port : UInt16,
-      key : Key
+    def initialize(@original, @encoder, @transport, @decoder, @sending)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigNetClient
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+      yield @encoder.src
+      yield @decoder.dst
+
+      case key = @transport.key
+      in Term
+      in EdgeKey then yield key.edge
+      end
+    end
+  end
+
+  # |@ rack.client.transport
+  #
+  # |@summary
+  # Transports supported by the client node.
+
+  # |@ rack.client.transport.renew
+  #
+  # |@summary
+  # The `renew` pair which all client transports accept.
+  #
+  # |@block
+  # If `renew: true`, uses `(pending _string)` instead of `(dn _string)` when
+  # a previously established connection breaks or closes.
+  #
+  # `renew: false` by default.
+  #
+  # Rack clients attempt to *connect* repeatedly, with backoff. However, they do
+  # not attempt automatic *re*connects after (or in case) an *established* connection
+  # breaks. You can enable reconnects in such cases by setting `renew: true`.
+  #
+  # We do not enable reconnects by default because doing so could create state sync bugs and
+  # the like -- when the client reconnects faster than you can detect the connection was dropped,
+  # a distant cousin of the ABA problem. It would be your problem, of course, not `client`'s --
+  # it gives you exactly one frame where the `dn` is there, so you can detect it and suspend
+  # everything quickly. But if you do not do that, we would rather give you a reliable way
+  # to detect closure at your own pace and repair things, than consume `dn` silently and
+  # leave you confused. A new connection is a new connection, after all, and we'd like
+  # the boundary in between to be clearly recongizable.
+  #
+  # If your protocol or the way you use `client` allows you to, you may actually want
+  # automatic reconnects. That's why `renew: true` exists, to relieve you of the need
+  # to manually reset the client.
+  #
+  # You can still reconnect a broken client by clearing its status, either manually
+  # (by literally deleting the status) or through rules.
+
+  class SocketClient
+    alias Transport = WsTransport | WssTransport | TcpTransport | UnixTransport
 
     defrecord WsTransport,
       host : String,
@@ -11666,118 +11817,9 @@ module ::Ww::Rack::Net
       link : Link,
       renew : Bool
 
-    # Recognizes a client transport *term*.
+    # Recognizes a socket transport *term*.
     def self.transport?(term : Term) : Transport?
-      # |@ rack.client.transport
-      #
-      # |@summary
-      # Transports supported by the client node.
       Term.case(term) do
-        # |@ rack.client.transport.renew
-        #
-        # |@summary
-        # The `renew` pair which all client transports accept.
-        #
-        # |@block
-        # If `renew: true`, uses `(pending _string)` instead of `(dn _string)` when
-        # a previously established connection breaks or closes.
-        #
-        # `renew: false` by default.
-        #
-        # Rack clients attempt to *connect* repeatedly, with backoff. However, they do
-        # not attempt automatic *re*connects after (or in case) an *established* connection
-        # breaks. You can enable reconnects in such cases by setting `renew: true`.
-        #
-        # We do not enable reconnects by default because doing so could create state sync bugs and
-        # the like -- when the client reconnects faster than you can detect the connection was dropped,
-        # a distant cousin of the ABA problem. It would be your problem, of course, not `client`'s --
-        # it gives you exactly one frame where the `dn` is there, so you can detect it and suspend
-        # everything quickly. But if you do not do that, we would rather give you a reliable way
-        # to detect closure at your own pace and repair things, than consume `dn` silently and
-        # leave you confused. A new connection is a new connection, after all, and we'd like
-        # the boundary in between to be clearly recongizable.
-        #
-        # If your protocol or the way you use `client` allows you to, you may actually want
-        # automatic reconnects. That's why `renew: true` exists, to relieve you of the need
-        # to manually reset the client.
-        #
-        # You can still reconnect a broken client by clearing its status, either manually
-        # (by literally deleting the status) or through rules.
-
-        # |@ rack.client.transport
-        #
-        # |@pattern
-        # (http host_ (%optional 8080 port_) ⍊ key_⋮ master)
-        #
-        # |@key host rack.[network].host
-        # |@key port
-        # |@key key rack.[network].key
-        #
-        # |@block
-        # Connects to an HTTP server at *host*:*port*.
-        #
-        # HTTP requests use the HTTP request language (see `http.request`). HTTP responses
-        # use the HTTP response language (see `http.response`).
-        #
-        # |@example
-        # Sending a request to a local server:
-        #
-        # ```wwml
-        # (cell @request (get "/"))
-        # (cell @response)
-        # (client (@request -> (http local 5000) -> @response))
-        # ```
-        #
-        # Sending a request to a remote server:
-        #
-        # ```wwml
-        # (cell @request (get "/"))
-        # (cell @response)
-        # (client (@request -> (http "example.org") -> @response))
-        # ```
-        #
-        # Notice how you can omit the port `8080`.
-        #
-        # You can use `rack.queue` instead of `cell` to queue requests, responses,
-        # or both:
-        #
-        # ```wwml
-        # (queue (@request @requests)
-        #   ((get "/")
-        #    (get "/posts")
-        #    (get "/employees")))
-        #
-        # (queue (@response @responses) ())
-        #
-        # ;; Take a request from the front of the requests queue -- `@request`.
-        # ;; Put the resulting response at the back of the responses queue -- `@responses`.
-        # (client (@request -> (http "example.org" 8080) -> @responses))
-        # ```
-        matchpiT %{(http hostQ_ (%optional 8080 port←(%number u16)) ⍊ key: (%optional master keyQ_))} do
-          return unless host = Net.host?(hostQ)
-          return unless key = Net.key?(keyQ)
-
-          HttpTransport.new(host, port, key)
-        end
-
-        # |@ rack.client.transport
-        #
-        # |@pattern
-        # (https host_ (%optional 443 port_) ⍊ key_⋮ master)
-        #
-        # |@key host rack.[network].host
-        # |@key port
-        # |@key key rack.[network].key
-        #
-        # |@block
-        # Connects to an HTTPS server at *host*:*port*.
-        matchpiT %{(https hostQ_ (%optional 443 port←(%number u16)) ⍊ key: (%optional master keyQ_))} do
-          return unless host = Net.host?(hostQ)
-          return unless key = Net.key?(keyQ)
-
-          HttpsTransport.new(host, port, key)
-        end
-
         # |@ rack.client.transport
         #
         # |@pattern
@@ -11925,6 +11967,101 @@ module ::Ww::Rack::Net
           return unless key = Net.key?(keyQ)
 
           UnixTransport.new(path, key, link, renew.true?)
+        end
+
+        otherwise { }
+      end
+    end
+  end
+
+  class HttpClient
+    alias Transport = HttpTransport | HttpsTransport
+
+    defrecord HttpTransport,
+      host : String,
+      port : UInt16,
+      key : Key
+
+    defrecord HttpsTransport,
+      host : String,
+      port : UInt16,
+      key : Key
+
+    # Recognizes an HTTP transport *term*.
+    def self.transport?(term : Term) : Transport?
+      Term.case(term) do
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (http host_ (%optional 8080 port_) ⍊ key_⋮ master)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        #
+        # |@block
+        # Connects to an HTTP server at *host*:*port*.
+        #
+        # HTTP requests use the HTTP request language (see `http.request`). HTTP responses
+        # use the HTTP response language (see `http.response`).
+        #
+        # |@example
+        # Sending a request to a local server:
+        #
+        # ```wwml
+        # (cell @request (get "/"))
+        # (cell @response)
+        # (client (@request -> (http local 5000) -> @response))
+        # ```
+        #
+        # Sending a request to a remote server:
+        #
+        # ```wwml
+        # (cell @request (get "/"))
+        # (cell @response)
+        # (client (@request -> (http "example.org") -> @response))
+        # ```
+        #
+        # Notice how you can omit the port `8080`.
+        #
+        # You can use `rack.queue` instead of `cell` to queue requests, responses,
+        # or both:
+        #
+        # ```wwml
+        # (queue (@request @requests)
+        #   ((get "/")
+        #    (get "/posts")
+        #    (get "/employees")))
+        #
+        # (queue (@response @responses) ())
+        #
+        # ;; Take a request from the front of the requests queue -- `@request`.
+        # ;; Put the resulting response at the back of the responses queue -- `@responses`.
+        # (client (@request -> (http "example.org" 8080) -> @responses))
+        # ```
+        matchpiT %{(http hostQ_ (%optional 8080 port←(%number u16)) ⍊ key: (%optional master keyQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless key = Net.key?(keyQ)
+
+          HttpTransport.new(host, port, key)
+        end
+
+        # |@ rack.client.transport
+        #
+        # |@pattern
+        # (https host_ (%optional 443 port_) ⍊ key_⋮ master)
+        #
+        # |@key host rack.[network].host
+        # |@key port
+        # |@key key rack.[network].key
+        #
+        # |@block
+        # Connects to an HTTPS server at *host*:*port*.
+        matchpiT %{(https hostQ_ (%optional 443 port←(%number u16)) ⍊ key: (%optional master keyQ_))} do
+          return unless host = Net.host?(hostQ)
+          return unless key = Net.key?(keyQ)
+
+          HttpsTransport.new(host, port, key)
         end
 
         otherwise { }
@@ -12350,6 +12487,781 @@ module ::Ww::Rack::Net
           ServerSpec.new(decoder, transport, encoder)
         end
       end
+    end
+  end
+end
+
+# format
+
+# Implementations of formats supported by Rack network encoders and decoders.
+module ::Ww::Rack::Net::Format
+  extend self
+
+  class EncodeError < Exception
+  end
+
+  class DecodeError < Exception
+  end
+
+  alias Any = Binary | Plaintext | RawJSON | TermJSON | TermML | TermPrettyML
+
+  def recognize?(term : Term) : Any?
+    # |@ rack.[network].format
+    #
+    # |@summary
+    # Description of how to (de)serialize terms.
+    Term.case(term) do
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # binary
+      #
+      # |@block
+      # Arbitrary binary payloads (blob terms), e.g. `⟬de ad be ef⟭`.
+      #
+      # It is possible to *send* (but not receive) strings with `format: binary`. In
+      # that case, the string's UTF-8 byte representation is sent. If you want to send
+      # *and* receive strings, consider using `text`.
+      #
+      # NOTE: For transports that do not support content-type (TCP, UNIX, WebSockets etc.),
+      # the blob's media type will be stripped before the blob is sent.
+      matchpi %{binary} do
+        Binary.new
+      end
+
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # text
+      #
+      # |@block
+      # Send and receive string terms, transmitted over the wire as UTF-8.
+      # E.g. `"hello world"`.
+      matchpi %{text} do
+        Plaintext.new
+      end
+
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # json
+      #
+      # |@block
+      # (De)serializes terms into raw JSON. Note that not all term map to JSON exactly.
+      # So some serialization is only one-way.
+      #
+      # For example, the term `(+ 1 2 x: 100 y: 200)` is serialized by `format: json`
+      # to `{"0": "+", "1": 1, "2": 2, "x": 100, "y": 200}`, which in turn deserializes
+      # to the term `{"0": "+", "1": 1, "2": 2, "x": 100, "y": 200}`.
+      #
+      # So use `format: json `only as a last resort or in highly controlled circumstances.
+      # As an example of the latter, consider the term `{"x": 100, "y": 200}`. It (de)serializes
+      # nicely. If you can restrict yourself to using such kinds of well-serializable terms at
+      # the boundaries of your programs, feel free to use raw `format: json`. Otherwise,
+      # prefer `format: termjson`, in which we serialize terms into JSON objects properly
+      # tagged with types etc.
+      matchpi %{json} do
+        RawJSON.new
+      end
+
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # termjson
+      #
+      # |@block
+      # (De)serializes terms into S-expression-like JSON. Basically, represents terms
+      # with an "AST" of sorts.
+      matchpi %{termjson} do
+        TermJSON.new(indent: 0u32)
+      end
+
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # (termjson
+      #   ⍊ indent_: (%optional 0 (%number 0 <= (whole _) <= 16))
+      #     max-nesting_: (%optional 64 (%number u32)))
+      #
+      # |@key indent
+      # Specifies the indentation to use. `0` disables all whitespace, not
+      # just indentation.
+      #
+      # |@key max-nesting
+      # Specifies the maximum allowed nesting. Deeper objects cause an encode
+      # or decode error.
+      matchpi(<<-'WWML') do
+        (termjson
+          ⍊ indent_: (%optional 0 (%number 0 <= (whole _) <= 16))
+            max-nesting_: (%optional 64 (%number u32)))
+        WWML
+        TermJSON.new(
+          indent: indent.to(UInt32),
+          max_nesting: max_nesting.to(UInt32),
+        )
+      end
+
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # ml
+      #
+      # |@block
+      # Uses a compact, restricted subset of WwML to (de)serialize terms
+      # transparently for you.
+      #
+      # Compact ML includes the following parts of the WwML grammar:
+      # - Number literals such as `100`, `1.23`, `≈100`, `1/2`.
+      # - String literals such as `"hello"`.
+      # - Symbol literals such as `xyz`, `⸍qux⸝`.
+      # - Boolean literals `true` and `false`.
+      # - Dictionary terms of the general form:  `()`, `(+ 1 2)`, `(+ 1 2 x: 100 y: 200)`,
+      #   etc. Even pairsonly dictionaries are represented this way: `(x: 100 y: 200)`.
+      #
+      # NOTE: Right now, this still uses the full-blown WwML parser; which means
+      # `ml` is vulnerable to all sorts of things; in the future, we plan to use
+      # a smaller, faster, better fortified parser for this, since we expect `format: ml`
+      # to be Internet-facing in some scenarios.
+      matchpi %{ml} do
+        TermML.new
+      end
+
+      # |@ rack.[network].format
+      #
+      # |@pattern
+      # prettyml
+      #
+      # |@block
+      # Uses WwML to encode (pretty print) the term, with all the shorthands and
+      # associated slowness. May produce multiline output. For example, `±x`
+      # is serialized as `(%let x _number)` when using `ml`, but with `prettyml`,
+      # it is serialized as `±x`.
+      #
+      # Use this for debugging / visualization only. `prettyml` is not guaranteed
+      # to be fast -- not to parse, nor to pretty print.
+      matchpi %{prettyml} do
+        TermPrettyML.new
+      end
+
+      otherwise { }
+    end
+  end
+end
+
+# format/termjson
+
+module ::Ww::Rack::Net::Format
+  # Implementation of the TermJSON format.
+  struct TermJSON
+    # Setting *indent* to `0` disables all whitespace, not just indents.
+    def initialize(
+      @indent : UInt32 = 4u32,
+      @max_nesting : UInt32 = 64u32,
+    )
+    end
+
+    # Encodes *term* using the TermJSON format, writes it to *io*.
+    def encode(io : IO, term : Term) : Nil
+      JSON.build(io, indent: @indent.zero? ? nil : @indent) do |json|
+        json.max_nesting = @max_nesting.to_i
+        encode(json, term)
+      end
+    rescue e : JSON::Error
+      raise EncodeError.new(e.message || "termjson encode error")
+    end
+
+    # Decodes a TermJSON term representation arriving on *io*.
+    def decode(io : IO) : Term
+      parser = JSON::PullParser.new(io)
+      parser.max_nesting = @max_nesting.to_i
+      decode(parser)
+    rescue e : JSON::ParseException
+      raise DecodeError.new(e.message || "termjson decode error")
+    end
+
+    private def encode(json : JSON::Builder, term : Term) : Nil
+      encode(json, Term[term])
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Num) : Nil
+      case repr = term.repr
+      in Int64
+        json.array do
+          json.string("int64")
+          json.number(repr)
+        end
+      in Float32
+        json.array do
+          json.string("float32")
+          json.number(repr)
+        end
+      in BigRational
+        json.array do
+          json.string("rational")
+          json.string(repr.numerator)
+          json.string(repr.denominator)
+        end
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Str) : Nil
+      json.array do
+        json.string("string")
+        json.string(term.to(String))
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Sym) : Nil
+      json.array do
+        json.string("symbol")
+        json.string(term.to(String))
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Boolean) : Nil
+      json.array do
+        json.string("boolean")
+        json.bool(term.true?)
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Dict) : Nil
+      json.array do
+        json.string("dict")
+
+        json.array do
+          term.items.each do |item|
+            encode(json, item)
+          end
+        end
+
+        next if term.itemsonly?
+
+        json.array do
+          term.pairspart.each_entry(in: Term::Dict.entries_ord) do |key, value|
+            json.array do
+              encode(json, key)
+              encode(json, value)
+            end
+          end
+        end
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Blob) : Nil
+      json.array do
+        json.string("blob")
+        if classif = term.classif?
+          json.string(classif)
+        else
+          json.null
+        end
+        json.string { |sink| Base64.strict_encode(term, sink) }
+      end
+    end
+
+    private def decode(parser : JSON::PullParser) : Term
+      parser.read_begin_array
+
+      type = parser.read_string
+
+      case type
+      when "symbol"
+        # ["symbol", value_string]
+        id = parser.read?(String) || parser.raise("expected a string")
+        result = Term.of(Term::Sym.new(id))
+      when "int64"
+        # ["int64", value_number]
+        result = Term.of(parser.read?(Int64) || parser.raise("expected a number"))
+      when "float32"
+        # ["float32", value_number]
+        result = Term.of(parser.read?(Float32) || parser.raise("expected a number"))
+      when "rational"
+        # ["rational", numerator_string, denominator_string]
+        numQ = parser.read?(String) || parser.raise("expected a string numerator")
+        denQ = parser.read?(String) || parser.raise("expected a string denominator")
+        begin
+          num = BigInt.new(numQ, base: 10)
+          den = BigInt.new(denQ, base: 10)
+        rescue ArgumentError
+          parser.raise("malformed numerator or denominator")
+        end
+
+        result = Term.of(BigRational.new(num, den))
+      when "string"
+        # ["string", value_string]
+        result = Term.of(parser.read?(String) || parser.raise("expected a string"))
+      when "boolean"
+        # ["boolean", value_boolean]
+        result = Term.of(parser.read?(Bool) || parser.raise("expected a boolean"))
+      when "dict"
+        # ["dict", [...items]]
+        # ["dict", [...items], [...pairs]]
+        dict = Term::Dict.build do |commit|
+          # ["dict", ⏏[...items]⏏ ···
+          parser.read_array do
+            commit << decode(parser)
+          end
+
+          # ["dict", [...items]]
+          next if parser.kind.end_array?
+
+          # ["dict", [...items], ⏏[...pairs]⏏]
+          parser.read_array do
+            # [key, value]
+            parser.read_begin_array
+            key = decode(parser)
+            value = decode(parser)
+            parser.read_end_array
+
+            commit.with(key, value)
+          end
+        end
+
+        result = Term.of(dict)
+      when "blob"
+        # ["blob", mime_string, value_string]
+        # value is base64-encoded binary payload
+
+        if mime = parser.read_string_or_null
+          begin
+            media_type = MIME::MediaType.parse(mime)
+          rescue e : MIME::Error
+            parser.raise("invalid MIME type: #{e.message}")
+          end
+
+          classif = Term::Blob::Classif.of(media_type)
+        end
+
+        value = parser.read_string
+
+        # TODO: Sadly there's no way I'm aware of to stream the string into
+        # Base64.decode() and then into blob() right away. We have to do
+        # the intermediate allocation of *value* because JSON::PullParser
+        # is eager...
+        blob = Term::Blob.build(classif: classif) do |io|
+          Base64.decode(value, io)
+        end
+
+        result = Term.of(blob)
+      else
+        parser.raise("unrecognized term type `#{type}`")
+      end
+
+      parser.read_end_array
+
+      result
+    end
+  end
+end
+
+# format/rawjson
+
+module ::Ww::Rack::Net::Format
+  # Implementation of the RawJSON format.
+  struct RawJSON
+    # Encodes *term* using the RawJSON format, writes it to *io*.
+    def encode(io : IO, term : Term) : Nil
+      JSON.build(io) do |json|
+        encode(json, term)
+      end
+    rescue e : JSON::Error
+      raise EncodeError.new(e.message || "rawjson encode error")
+    end
+
+    # Decodes a RawJSON term representation arriving on *io*.
+    def decode(io : IO) : Term
+      parser = JSON::PullParser.new(io)
+      decode?(parser) || raise DecodeError.new("no representation for toplevel `null`")
+    rescue e : JSON::ParseException
+      raise DecodeError.new(e.message || "rawjson decode error")
+    end
+
+    private def encode(json : JSON::Builder, term : Term) : Nil
+      encode(json, Term[term])
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Num) : Nil
+      case repr = term.repr
+      in Int64, Float32
+        json.number(repr)
+      in BigRational
+        json.number(repr.to_f64)
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Str | Term::Sym) : Nil
+      json.string(term.to(String))
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Boolean) : Nil
+      json.bool(term.true?)
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Dict) : Nil
+      if term.itemsonly?
+        json.array do
+          term.items.each do |item|
+            encode(json, item)
+          end
+        end
+        return
+      end
+
+      json.object do
+        # Generic dictionary.
+        term.each_entry(in: Term::Dict.entries_ord) do |key, value|
+          if key.type.string?
+            json.string(key.to(String))
+          else
+            # x: 100 becomes "x": 100
+            # {x: 100, y: 200}: 300 becomes "{x: 100, y: 200}": 300
+            #
+            # When we decode, we can only recover the key if the user explicitly tells
+            # us to (e.g. through a schema).
+            json.string(ML.compact(key))
+          end
+
+          encode(json, value)
+        end
+      end
+    end
+
+    private def encode(json : JSON::Builder, term : Term::Blob) : Nil
+      json.string do |io|
+        Base64.strict_encode(term, io)
+      end
+    end
+
+    private def decode?(parser : ::JSON::PullParser) : Term?
+      case parser.kind
+      in .null?
+        parser.read_null
+      in .bool?
+        Term.of(parser.read_bool)
+      in .int?
+        Term.of(parser.read_int)
+      in .float?
+        Term.of(parser.read_float)
+      in .string?
+        Term.of(parser.read_string)
+      in .begin_array?
+        result = Term::Dict.build do |commit|
+          parser.read_array do
+            commit << decode?(parser)
+          end
+        end
+
+        Term.of(result)
+      in .begin_object?
+        result = Term::Dict.build do |commit|
+          parser.read_object do |key, _|
+            commit.with(Term.of(key), decode?(parser))
+          end
+        end
+
+        Term.of(result)
+      in .end_array?, .end_object?, .eof?
+        parser.raise("unexpected input")
+      end
+    end
+  end
+end
+
+# format/binary
+
+module ::Ww::Rack::Net::Format
+  # Implementation of the Binary format.
+  struct Binary
+    # Encodes *term* using the Binary format, writes it to *io*.
+    def encode(io : IO, term : Term) : Nil
+      unless payload = term.as_blob? || term.as_s?
+        raise EncodeError.new("encoder: `binary` format expects a blob or string payload")
+      end
+
+      io.write(payload.to_slice) # Raw bytes or UTF-8 bytes.
+    end
+
+    # Decodes a Binary term representation arriving on *io*.
+    def decode(io src : IO) : Term
+      Term.of(Term::Blob.build { |dst| IO.copy(src, dst) })
+    end
+  end
+end
+
+# format/plaintext
+
+module ::Ww::Rack::Net::Format
+  # Implementation of the Plaintext format.
+  struct Plaintext
+    # Encodes *term* using the Plaintext format, writes it to *io*.
+    def encode(io : IO, term : Term) : Nil
+      unless payload = term.as_s?
+        raise EncodeError.new("encoder: `plaintext` format expects a string payload")
+      end
+
+      io.write(payload.to_slice) # UTF-8 bytes.
+    end
+
+    # Decodes a Plaintext term representation arriving on *io*.
+    def decode(io : IO) : Term
+      string = io.gets_to_end
+      Term.of(string.scrub)
+    end
+  end
+end
+
+# format/ml
+
+module ::Ww::Rack::Net::Format
+  # Implementation of the TermML format.
+  struct TermML
+    # Encodes *term* using the TermML format, writes it to *io*.
+    def encode(io : IO, term : Term) : Nil
+      ML.compact(io, term)
+    end
+
+    # Decodes a TermML term representation arriving on *io*.
+    def decode(io : IO) : Term
+      string = io.gets_to_end
+
+      begin
+        # TODO: Use a simplified parser / subset of ML.
+        #
+        # NOTE: ML checks whether it's UTF-8 itself. We don't have to do
+        # that here.
+        ML.term(string)
+      rescue e : ML::SyntaxError
+        raise DecodeError.new(e.message)
+      end
+    end
+  end
+end
+
+# format/prettyml
+
+module ::Ww::Rack::Net::Format
+  # Implementation of the PrettyML format.
+  struct TermPrettyML
+    # Encodes *term* using the PrettyML format, writes it to *io*.
+    def encode(io : IO, term : Term) : Nil
+      ML.display(io, term, maxwidth: 80)
+    end
+
+    # Decodes a PrettyML term representation arriving on *io*.
+    def decode(io : IO) : Term
+      string = io.gets_to_end
+
+      begin
+        # NOTE: ML checks whether it's UTF-8 itself. We don't have to do
+        # that here.
+        ML.term(string)
+      rescue e : ML::SyntaxError
+        raise DecodeError.new(e.message)
+      end
+    end
+  end
+end
+
+# format/encoder
+
+module ::Ww::Rack::Net::Format
+  struct Encoder
+    getter src : Term
+    getter format : Format::Any
+    getter policy : Policy
+
+    def initialize(@src, @format, @policy)
+    end
+
+    enum Policy
+      Clog
+      Discard
+    end
+
+    # Recognizes an encoder policy *term*.
+    def self.policy?(term : Term) : Policy?
+      # |@ rack.[network].encoder.policy
+      #
+      # |@summary
+      # The ways in which to manifest encoding failure.
+      Term.case(term) do
+        # |@ rack.[network].encoder.policy
+        #
+        # |@pattern
+        # clog
+        #
+        # |@block
+        # Messages that were encoded successfully proceed to the remote endpoint.
+        # Messages that failed to encode stay in place without further progress.
+        matchpi %{clog} do
+          Policy::Clog
+        end
+
+        # |@ rack.[network].encoder.policy
+        #
+        # |@pattern
+        # discard
+        #
+        # |@block
+        # Messages that were encoded successfully proceed to the remote endpoint.
+        # Messages that were not are dropped.
+        matchpi %{discard} do
+          Policy::Discard
+        end
+
+        otherwise { }
+      end
+    end
+  end
+
+  # Recognizes an encoder specification *term*.
+  def encoder?(term : Term) : Encoder?
+    # |@ rack.[network].encoder
+    #
+    # |@summary
+    # Description of an encoder.
+    #
+    # |@block
+    # An encoder uses a *format* to convert a Wirewright term to an arbitrary byte
+    # payload (blob).
+    Term.case(term) do
+      # |@ rack.[network].encoder
+      #
+      # |@pattern
+      # @src_
+      #
+      # |@block
+      # Shorthand for `(@src_ text)`. E.g., instead of writing `(@x text)`, you
+      # can simply write `@x`.
+      matchpi %{@_} do
+        format = Plaintext.new
+        Encoder.new(term, format, policy: :clog)
+      end
+
+      # |@ rack.[network].encoder
+      #
+      # |@pattern
+      # (format_ @src_ ⍊ policy_⋮ clog)
+      #
+      # |@key format rack.[network].format
+      # The format to use. E.g., `ml`, `text`.
+      #
+      # |@key policy rack.[network].encoder.policy
+      # How encode failure should mainifest.
+      #
+      # |@block
+      # Constructs an *encoder* given its format and its failure mode.
+      matchpi %{(formatQ_ @src_ ⍊ policy: (%optional clog policyQ_))} do
+        return unless format = Format.recognize?(formatQ)
+        return unless policy = Encoder.policy?(policyQ)
+
+        Encoder.new(src, format, policy)
+      end
+
+      otherwise { }
+    end
+  end
+end
+
+# format/decoder
+
+module ::Ww::Rack::Net::Format
+  struct Decoder
+    getter dst : Term
+    getter format : Format::Any
+    getter policy : Policy
+
+    def initialize(@dst, @format, @policy)
+    end
+
+    enum Policy
+      Discard
+      Wrap
+    end
+
+    # Recognizes a decoder policy *term*.
+    def self.policy?(term : Term) : Policy?
+      # |@ rack.[network].decoder.policy
+      #
+      # |@summary
+      # The ways decoding can fail.
+      Term.case(term) do
+        # |@ rack.[network].decoder.policy
+        #
+        # |@pattern
+        # discard
+        #
+        # |@block
+        # Messages that were decoded successfully are passed through. Messages
+        # that were not are dropped.
+        matchpi %{discard} do
+          Policy::Discard
+        end
+
+        # |@ rack.[network].decoder.policy
+        #
+        # |@pattern
+        # wrap
+        #
+        # |@block
+        # Messages are wrapped in a result type: `(ok msg_)` if decoded successfully,
+        # where *msg* is the decoded message; or `(err detail_string)`, where *detail*
+        # should explain why decoding failed.
+        matchpi %{wrap} do
+          Policy::Wrap
+        end
+
+        otherwise { }
+      end
+    end
+  end
+
+  # Recognizes a decoder specification *term*.
+  def decoder?(term : Term) : Decoder?
+    # |@ rack.[network].decoder
+    #
+    # |@summary
+    # Description of a decoder.
+    #
+    # |@block
+    # A decoder uses a *format* to convert an arbitrary byte payload (blob) to
+    # a Wirewright term.
+    Term.case(term) do
+      # |@ rack.[network].decoder
+      #
+      # |@pattern
+      # @dst_
+      #
+      # |@block
+      # Shorthand for `(@dst_ text)`. E.g., instead of writing `(@x text)`, you
+      # can simply write `@x`.
+      matchpi %{@_} do
+        format = Plaintext.new
+        Decoder.new(term, format, policy: :discard)
+      end
+
+      # |@ rack.[network].decoder
+      #
+      # |@pattern
+      # (format_ @dst_ ⍊ policy_⋮ discard)
+      #
+      # |@key format rack.[network].format
+      # The format to use. E.g., `ml`, `text`.
+      #
+      # |@key policy rack.[network].decoder.policy
+      # How decode failure should mainifest.
+      #
+      # |@block
+      # Constructs a *decoder* given the desired format and its failure mode.
+      matchpi %{(formatQ_ @dst_ ⍊ policy: (%optional discard policyQ_))} do
+        return unless format = Format.recognize?(formatQ)
+        return unless policy = Decoder.policy?(policyQ)
+
+        Decoder.new(dst, format, policy)
+      end
+
+      otherwise { }
     end
   end
 end

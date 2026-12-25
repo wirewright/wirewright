@@ -2,10 +2,13 @@ require "benchmark"
 require "./src/wirewright"
 
 # - (very hard) client
-#   - (easy) implement the rest of formats
-#   - (med) how to prevent inbound message queue drops on reconnect?
+#   - (hard) http, https client
 #   - (hard) handoff link
+#     Rack-level backpressure on message delivery
+#     how to reuse most stuff?
 #   - (hard) call link
+#     Rack-level backpressure on message delivery + blocking request-response
+#     how to reuse most stuff?
 #
 # - (very hard) server
 #
@@ -64,6 +67,41 @@ require "./src/wirewright"
 
 # {% skip_file %}
 
+module ::Ww::Rack::Net
+  # Implementation of the `rack.server` (network server) node.
+  class Server
+    include IGnd
+
+    getter original : Term
+    getter pool : Term
+    getter decoder : Format::Decoder
+    getter transport : Transport
+    getter encoder : Format::Encoder
+    getter template : Term::Dict
+
+    def initialize(@original, @pool, @decoder, @transport, @encoder, @template)
+    end
+
+    def self.signature : NodeSignature
+      NodeSignature::SigNetServer
+    end
+
+    def merge_policy : MergePolicy
+      MergeDiff.new(0u32)
+    end
+
+    def each_edge(& : Term ->) : Nil
+      yield @encoder.src
+      yield @decoder.dst
+
+      case key = @transport.key
+      in Term
+      in EdgeKey then yield key.edge
+      end
+    end
+  end
+end
+
 class ::Ww::Rack::Worldboard
   alias SocketConn = TcpConn | UnixConn | WsConn | WssConn
 
@@ -79,68 +117,110 @@ class ::Ww::Rack::Worldboard
     encoder : Net::Format::Encoder,
     decoder : Net::Format::Decoder
 
+  struct ClientCooldown
+    MIN_DURATION = 300.milliseconds
+    MAX_DURATION = 30.seconds
+
+    getter attempt : UInt32
+    getter deadline : Time::Instant
+
+    # :nodoc:
+    def initialize(@attempt, @deadline)
+    end
+
+    def self.new(attempt : UInt32, rng : Random) : ClientCooldown
+      exp = Math.min(MIN_DURATION*2**attempt, MAX_DURATION)
+      now = Time.instant
+      delay = exp * (0.5..1.0).sample(rng) # Jitter
+      new(attempt + 1, now + delay)
+    end
+
+    def finished? : Bool
+      now = Time.instant
+      now < @deadline
+    end
+  end
+
   class StreamClientEntity
     Log = ::Log.for(self)
-
-    alias InboundQueue = Deque(ClientInboundAccepted | ClientInboundRejected)
 
     alias ControlQueue = BlockingQueue(OutboundMessage | DismissMessage | RxMessage)
 
     defrecord OutboundMessage, term : Term
 
-    alias RxMessage = RxStarted | RxStopped | RxCrashed | RxReceived
+    alias RxMessage = RxStarted | RxStopped | RxCrashed | RxInboundAccepted | RxInboundRejected
 
     defrecord RxStarted
-    defrecord RxReceived, payload : Term::Blob
+    defrecord RxInboundAccepted, term : Term
+    defrecord RxInboundRejected, cause : Net::Format::DecodeError
     defrecord RxStopped, detail : String
-    defrecord RxCrashed, detail : String
+    defrecord RxCrashed, cause : Exception
 
     getter id : EntityId
     getter spec : SocketSpec
     getter state : State
 
-    alias State = Connecting | Backoff | Up | Dn
+    alias State = Connecting | ClientCooldown | Up | Dn
 
     defrecord Connecting, attempt : UInt32
-    defrecord Backoff, attempt : UInt32, deadline : Time::Instant
     defrecord Up
     defrecord Dn, detail : String
 
-    MIN_RECONNECT_DELAY = 300.milliseconds
-    MAX_RECONNECT_DELAY = 30.seconds
-
-    @inbound : ClientInboundAccepted | ClientInboundRejected?
-    @inbounds : InboundQueue
-
     # :nodoc:
-    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @spec, attempt : UInt32, @inbounds)
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @spec, attempt : UInt32)
       @rng = Random::PCG32.new # for backoff jitter
-      now = Time.instant
       @state = Connecting.new(attempt)
     end
 
-    private def self.rxloop(queue : ControlQueue, socket : Socket) : Nil
+    private def self.rxloop(queue : ControlQueue, format : Net::Format::Any, socket : Socket) : Nil
+      Log.trace { "rxloop: started" }
       queue << RxStarted.new
 
-      while payload = NetString.decode?(socket, Term::Blob, timeout: 3.seconds)
-        queue << RxReceived.new(payload)
+      loop do
+        begin
+          eoi = NetFramer.decode?(socket, timeout: 3.seconds) do |src|
+            begin
+              term = format.decode(src)
+              queue << RxInboundAccepted.new(term)
+            rescue e : Net::Format::DecodeError
+              queue << RxInboundRejected.new(e)
+            end
+          end
+        rescue e : IO::TimeoutError
+          Log.debug(exception: e) { "rxloop: decode timed out" }
+        end
+
+        break if eoi
       end
 
       queue << RxStopped.new("connection closed by the other side")
     rescue e : Exception
-      Log.error(exception: e) { "uncaught exception" }
-      queue << RxCrashed.new(e.message || "internal error")
+      Log.error(exception: e) { "rxloop: uncaught exception" }
+      queue << RxCrashed.new(e)
     end
 
-    private def self.rxloop(queue : ControlQueue, socket : HTTP::WebSocket) : Nil
+    private def self.rxloop(queue : ControlQueue, format : Net::Format::Any, socket : HTTP::WebSocket) : Nil
+      Log.trace { "rxloop: started" }
       queue << RxStarted.new
 
       socket.on_message do |string|
-        queue << RxReceived.new(Term::Blob.new(string))
+        io = IO::Memory.new(string)
+        begin
+          term = format.decode(io)
+          queue << RxInboundAccepted.new(term)
+        rescue e : Net::Format::DecodeError
+          queue << RxInboundRejected.new(e)
+        end
       end
 
       socket.on_binary do |payload|
-        queue << RxReceived.new(Term::Blob.new(payload))
+        io = IO::Memory.new(payload)
+        begin
+          term = format.decode(io)
+          queue << RxInboundAccepted.new(term)
+        rescue e : Net::Format::DecodeError
+          queue << RxInboundRejected.new(e)
+        end
       end
 
       socket.on_close do |code, detail|
@@ -150,11 +230,11 @@ class ::Ww::Rack::Worldboard
       socket.run
     rescue e : Exception
       Log.error(exception: e) { "uncaught exception" }
-      queue << RxCrashed.new(e.message || "internal error")
+      queue << RxCrashed.new(e)
     end
 
     private def self.msgloop(id : EntityId, control : ControlQueue, spec : SocketSpec, observations : AtomicQueue) : Nil
-      Log.trace { "#{id}: msgloop" }
+      Log.trace { "#{id}: connect" }
 
       begin
         case conn = spec.conn
@@ -188,7 +268,7 @@ class ::Ww::Rack::Worldboard
       Log.debug { "#{id}: up" }
 
       rx = WaitGroup.new
-      rx.spawn { rxloop(control, socket) }
+      rx.spawn { rxloop(control, spec.decoder.format, socket) }
 
       begin
         loop do
@@ -197,29 +277,29 @@ class ::Ww::Rack::Worldboard
 
           case msg
           in RxStarted
-          in RxStopped, RxCrashed, DismissMessage
+          in RxStopped, DismissMessage
             break
-          in RxReceived
-            begin
-              term = Net::Format.decode(spec.decoder.format, msg.payload)
-            rescue e : Net::Format::DecodeError
-              observations << ClientInboundRejected.new(id, e)
-            else
-              observations << ClientInboundAccepted.new(id, term)
-            end
+          in RxCrashed
+            raise msg.cause
+          in RxInboundAccepted
+            observations << ClientInboundAccepted.new(id, msg.term)
+          in RxInboundRejected
+            observations << ClientInboundRejected.new(id, msg.cause)
           in OutboundMessage
             begin
               if socket.is_a?(HTTP::WebSocket)
-                socket.stream do |io|
-                  Net::Format.encode(io, spec.encoder.format, msg.term)
+                socket.stream do |dst|
+                  spec.encoder.format.encode(dst, msg.term)
                 end
               else
-                Net::Format.encode(socket, spec.encoder.format, msg.term)
+                NetFramer.encode(socket) do |dst|
+                  spec.encoder.format.encode(dst, msg.term)
+                end
               end
             rescue e : Net::Format::EncodeError
-              observations << ClientOutboundRejected.new(id, msg.term, e)
+              observations << OutboundMessageRejected.new(id, msg.term, e)
             else
-              observations << ClientOutboundAccepted.new(id, msg.term)
+              observations << OutboundMessageAccepted.new(id, msg.term)
             end
           end
         end
@@ -231,9 +311,17 @@ class ::Ww::Rack::Worldboard
           Log.trace { "#{id}: closed, renew=true, down" }
           observations << ClientDn.new(id, "connection closed")
         end
+      rescue e : IO::Error
+        if spec.renew
+          Log.trace { "#{id}: crashed, renew=true, unavailable" }
+          observations << ClientUnavailable.new(id)
+        else
+          Log.trace { "#{id}: crashed, renew=true, down" }
+          observations << ClientDn.new(id, e.message || "connection error")
+        end
       rescue e : Exception
         Log.error(exception: e) { "#{id}: uncaught exception" }
-        observations << ClientDn.new(id, e.message || "connection closed due to an internal error")
+        observations << ClientDn.new(id, e.message || "connection closed due to an implementation error")
       ensure
         # This should close the rxloop.
         socket.close rescue nil
@@ -242,12 +330,7 @@ class ::Ww::Rack::Worldboard
       end
     end
 
-    def self.spawn(
-      observations : AtomicQueue(Observation),
-      spec : SocketSpec,
-      attempt : UInt32 = 0u32,
-      inbounds : InboundQueue = InboundQueue.new,
-    ) : StreamClientEntity
+    def self.spawn(observations : AtomicQueue(Observation), spec : SocketSpec, attempt : UInt32 = 0u32) : StreamClientEntity
       id = EntityId.new
       control = ControlQueue.new
 
@@ -256,7 +339,7 @@ class ::Ww::Rack::Worldboard
         msgloop(id, control, spec, observations)
       end
 
-      new(id, control, dismissal, spec, attempt, inbounds)
+      new(id, control, dismissal, spec, attempt)
     end
 
     def pending? : Bool
@@ -264,35 +347,14 @@ class ::Ww::Rack::Worldboard
     end
 
     def deadline? : Time::Instant?
-      return unless backoff = @state.as?(Backoff)
-
-      backoff.deadline
-    end
-
-    def inbound? : ClientInboundAccepted | ClientInboundRejected?
-      if observation = @inbound
-        return observation
-      end
-
-      return unless observation = @inbounds.shift?
-
-      @inbound = observation
-      @inbound
+      @state.as?(ClientCooldown).try(&.deadline)
     end
 
     def turnover(observations : AtomicQueue) : Entity
-      @inbound = nil
+      return self unless cooldown = @state.as?(ClientCooldown)
+      return self unless cooldown.finished?
 
-      unless backoff = @state.as?(Backoff)
-        return self
-      end
-
-      now = Time.instant
-      if now < backoff.deadline
-        return self
-      end
-
-      StreamClientEntity.spawn(observations, @spec, backoff.attempt + 1, @inbounds)
+      StreamClientEntity.spawn(observations, @spec, cooldown.attempt + 1)
     end
 
     def dismiss : WaitGroup
@@ -323,26 +385,13 @@ class ::Ww::Rack::Worldboard
         return self
       end
 
-      now = Time.instant
-
-      if prev = @state.as?(Connecting)
-        exp = Math.min(MIN_RECONNECT_DELAY * 2**prev.attempt, MAX_RECONNECT_DELAY)
-        delay = exp * (0.5..1.0).sample(@rng) # Jitter
-        @state = Backoff.new(prev.attempt + 1, now + delay)
+      if connecting = @state.as?(Connecting)
+        @state = ClientCooldown.new(connecting.attempt, @rng)
         return self
       end
 
-      # Delete entity. Note that this drops all unhandled inbound messages.
+      # Delete entity to restart.
       nil
-    end
-
-    def rewrite(observation : ClientInboundAccepted | ClientInboundRejected) : Entity?
-      unless @id == observation.id
-        return self
-      end
-
-      @inbounds << observation
-      self
     end
 
     def rewrite(observation : Observation) : Entity?
@@ -355,429 +404,186 @@ class ::Ww::Rack::Worldboard
   end
 end
 
-module ::Ww::Rack::Net
-  module Format
-    extend self
+class ::Ww::Rack::Worldboard
+  defrecord HttpConn, host : String, port : UInt32
+  defrecord HttpsConn, host : String, port : UInt32
 
-    alias Any = Binary | Plaintext | RawJSON | TermJSON | TermML | TermPrettyML
+  defrecord HttpSpec,
+    conn : HttpConn | HttpsConn,
+    key : Term,
+    encoder : Net::Format::Encoder,
+    decoder : Net::Format::Decoder
 
-    defrecord Binary
-    defrecord Plaintext
-    defrecord RawJSON
-    defrecord TermJSON
-    defrecord TermML
-    defrecord TermPrettyML
+  class HttpClientEntity
+    Log = ::Log.for(self)
 
-    def recognize?(term : Term) : Any?
-      # |@ rack.[network].format
-      #
-      # |@summary
-      # Description of how to (de)serialize terms.
-      Term.case(term) do
-        # |@ rack.[network].format
-        #
-        # |@pattern
-        # binary
-        #
-        # |@block
-        # Arbitrary binary payloads (blob terms), e.g. `⟬de ad be ef⟭`.
-        #
-        # It is possible to *send* (but not receive) strings with `format: binary`. In
-        # that case, the string's UTF-8 byte representation is sent. If you want to send
-        # *and* receive strings, consider using `text`.
-        #
-        # NOTE: For transports that do not support content-type (TCP, UNIX, WebSockets etc.),
-        # the blob's media type will be stripped before the blob is sent.
-        matchpi %{binary} do
-          Binary.new
-        end
+    alias ControlQueue = BlockingQueue(OutboundRequest | DismissMessage)
 
-        # |@ rack.[network].format
-        #
-        # |@pattern
-        # text
-        #
-        # |@block
-        # Send and receive string terms, transmitted over the wire as UTF-8.
-        # E.g. `"hello world"`.
-        matchpi %{text} do
-          Plaintext.new
-        end
+    defrecord OutboundRequest, request : Term
 
-        # |@ rack.[network].format
-        #
-        # |@pattern
-        # json
-        #
-        # |@block
-        # (De)serializes terms into raw JSON. Note that not all term map to JSON exactly.
-        # So some serialization is only one-way.
-        #
-        # For example, the term `(+ 1 2 x: 100 y: 200)` is serialized by `format: json`
-        # to `{"0": "+", "1": 1, "2": 2, "x": 100, "y": 200}`, which in turn deserializes
-        # to the term `{"0": "+", "1": 1, "2": 2, "x": 100, "y": 200}`.
-        #
-        # So use `format: json `only as a last resort or in highly controlled circumstances.
-        # As an example of the latter, consider the term `{"x": 100, "y": 200}`. It (de)serializes
-        # nicely. If you can restrict yourself to using such kinds of well-serializable terms at
-        # the boundaries of your programs, feel free to use raw `format: json`. Otherwise,
-        # prefer `format: termjson`, in which we serialize terms into JSON objects properly
-        # tagged with types etc.
-        matchpi %{json} do
-          RawJSON.new
-        end
+    alias State = Connecting | ClientCooldown | Up | Dn
 
-        # |@ rack.[network].format
-        #
-        # |@pattern
-        # termjson
-        #
-        # |@block
-        # (De)serializes terms into typed JSON. Basically, represents terms as an "AST"
-        # of sorts.
-        matchpi %{termjson} do
-          TermJSON.new
-        end
+    defrecord Connecting, attempt : UInt32
+    defrecord Up, attempt : UInt32
+    defrecord Dn, detail : String
 
-        # |@ rack.[network].format
-        #
-        # |@pattern
-        # ml
-        #
-        # |@block
-        # Uses a compact, restricted subset of WwML to (de)serialize terms
-        # transparently for you.
-        #
-        # Compact ML includes the following parts of the WwML grammar:
-        # - Number literals such as `100`, `1.23`, `≈100`, `1/2`.
-        # - String literals such as `"hello"`.
-        # - Symbol literals such as `xyz`, `⸍qux⸝`.
-        # - Boolean literals `true` and `false`.
-        # - Dictionary terms of the general form:  `()`, `(+ 1 2)`, `(+ 1 2 x: 100 y: 200)`,
-        #   etc. Even pairsonly dictionaries are represented this way: `(x: 100 y: 200)`.
-        #
-        # NOTE: Right now, this still uses the full-blown WwML parser; which means
-        # `ml` is vulnerable to all sorts of things; in the future, we plan to use
-        # a smaller, faster, better fortified parser for this, since we expect `format: ml`
-        # to be Internet-facing in some scenarios.
-        matchpi %{ml} do
-          TermML.new
-        end
+    getter id : EntityId
+    getter spec : HttpSpec
+    getter state : State
 
-        # |@ rack.[network].format
-        #
-        # |@pattern
-        # prettyml
-        #
-        # |@block
-        # Uses WwML to encode (pretty print) the term, with all the shorthands and
-        # associated slowness. May produce multiline output. For example, `±x`
-        # is serialized as `(%let x _number)` when using `ml`, but with `prettyml`,
-        # it is serialized as `±x`.
-        #
-        # Use this for debugging / visualization only. `prettyml` is not guaranteed
-        # to be fast -- not to parse, nor to pretty print.
-        matchpi %{prettyml} do
-          TermPrettyML.new
-        end
-
-        otherwise { }
-      end
+    # :nodoc:
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @spec, attempt : UInt32)
+      @rng = Random::PCG32.new # for backoff jitter
+      @state = Connecting.new(attempt)
     end
 
-    class EncodeError < Exception
-    end
+    private def self.msgloop(id : EntityId, control : ControlQueue, spec : HttpSpec, observations : AtomicQueue) : Nil
+      Log.trace { "#{id}: connect" }
 
-    def encode(io : IO, format : Binary, term : Term) : Nil
-      unless payload = term.as_blob? || term.as_s?
-        raise EncodeError.new("encoder: `binary` format expects a blob or string payload")
+      begin
+        case conn = spec.conn
+        in HttpConn
+          client = HTTP::Client.new(conn.host, conn.port.to_i, tls: nil)
+        in HttpsConn
+          tls_context = OpenSSL::SSL::Context::Client.new
+          client = HTTP::Client.new(conn.host, conn.port.to_i, tls: tls_context)
+        end
+        client.connect_timeout = 30.seconds
+      rescue e : IO::Error | OpenSSL::Error
+        Log.trace(exception: e) { "#{id}: unavailable" }
+        observations << ClientUnavailable.new(id)
+        return
+      rescue e : Exception
+        Log.error(exception: e) { "#{id}: uncaught exception, down" }
+        observations << ClientDn.new(id, e.message || "could not connect")
+        return
       end
 
-      io.write(payload.to_slice) # Raw bytes or UTF-8 bytes.
-    end
+      observations << ClientUp.new(id)
 
-    def encode(io : IO, format : Plaintext, term : Term) : Nil
-      unless payload = term.as_s?
-        raise EncodeError.new("encoder: `plaintext` format expects a string payload")
-      end
+      Log.debug { "#{id}: up" }
 
-      io.write(payload.to_slice) # UTF-8 bytes.
-    end
+      begin
+        loop do
+          msg = control.shift
 
-    def encode(io : IO, format : RawJSON, term : Term) : Nil
-      raise "raw json"
-    end
+          case msg
+          in OutboundRequest
+            request = HttpRequestLanguage.decode?(msg.request, HTTP::Request)
+            if request.nil?
+              observations << OutboundRequestRejected.new(id, msg.request, "malformed request")
+              next
+            end
 
-    def encode(io : IO, format : TermJSON, term : Term) : Nil
-      raise "term json"
-    end
-
-    def encode(io : IO, format : TermML, term : Term) : Nil
-      raise "term ml"
-    end
-
-    def encode(io : IO, format : TermPrettyML, term : Term) : Nil
-      raise "term pretty ml"
-    end
-
-    class DecodeError < Exception
-    end
-
-    def decode(format : Binary, payload : Term::Blob) : Term
-      Term.of(payload)
-    end
-
-    def decode(format : Plaintext, payload : Term::Blob) : Term
-      unless payload.utf8?
-        raise DecodeError.new("decoder: `plaintext` format expects text encoded with UTF-8")
-      end
-
-      # FIXME: Converting it to_string here seems fairly expensive. It looks like
-      # an avoidable allocation.
-      Term.of(payload.to_string)
-    end
-
-    def decode(format : RawJSON, payload : Term::Blob) : Term
-      raise "raw json"
-    end
-
-    def decode(format : TermJSON, payload : Term::Blob) : Term
-      raise "term json"
-    end
-
-    def decode(format : TermML, payload : Term::Blob) : Term
-      raise "term ml"
-    end
-
-    def decode(format : TermPrettyML, payload : Term::Blob) : Term
-      raise "term pretty ml"
-    end
-
-    struct Encoder
-      getter src : Term
-      getter format : Format::Any
-      getter policy : Policy
-
-      def initialize(@src, @format, @policy)
-      end
-
-      enum Policy
-        Clog
-        Discard
-      end
-
-      # Recognizes an encoder policy *term*.
-      def self.policy?(term : Term) : Policy?
-        # |@ rack.[network].encoder.policy
-        #
-        # |@summary
-        # The ways in which to manifest encoding failure.
-        Term.case(term) do
-          # |@ rack.[network].encoder.policy
-          #
-          # |@pattern
-          # clog
-          #
-          # |@block
-          # Messages that were encoded successfully proceed to the remote endpoint.
-          # Messages that failed to encode stay in place without further progress.
-          matchpi %{clog} do
-            Policy::Clog
+            begin
+              client.exec(request) do |response|
+                responseQ = HttpResponseLanguage.encode(response)
+                observations << OutboundRequestAccepted.new(id, msg.request, responseQ)
+              end
+            rescue e : IO::Error | OpenSSL::Error
+              Log.trace(exception: e) { "connection error" }
+              break # Possibly reconnect
+            end
+          in DismissMessage
+            break
           end
-
-          # |@ rack.[network].encoder.policy
-          #
-          # |@pattern
-          # discard
-          #
-          # |@block
-          # Messages that were encoded successfully proceed to the remote endpoint.
-          # Messages that were not are dropped.
-          matchpi %{discard} do
-            Policy::Discard
-          end
-
-          otherwise { }
-        end
-      end
-    end
-
-    # Recognizes an encoder specification *term*.
-    def encoder?(term : Term) : Encoder?
-      # |@ rack.[network].encoder
-      #
-      # |@summary
-      # Description of an encoder.
-      #
-      # |@block
-      # An encoder uses a *format* to convert a Wirewright term to an arbitrary byte
-      # payload (blob).
-      Term.case(term) do
-        # |@ rack.[network].encoder
-        #
-        # |@pattern
-        # @src_
-        #
-        # |@block
-        # Shorthand for `(@src_ text)`. E.g., instead of writing `(@x text)`, you
-        # can simply write `@x`.
-        matchpi %{@_} do
-          format = Plaintext.new
-          Encoder.new(term, format, policy: :clog)
         end
 
-        # |@ rack.[network].encoder
-        #
-        # |@pattern
-        # (format_ @src_ ⍊ policy_⋮ clog)
-        #
-        # |@key format rack.[network].format
-        # The format to use. E.g., `ml`, `text`.
-        #
-        # |@key policy rack.[network].encoder.policy
-        # How encode failure should mainifest.
-        #
-        # |@block
-        # Constructs an *encoder* given its format and its failure mode.
-        matchpi %{(formatQ_ @src_ ⍊ policy: (%optional clog policyQ_))} do
-          return unless format = Format.recognize?(formatQ)
-          return unless policy = Encoder.policy?(policyQ)
-
-          Encoder.new(src, format, policy)
-        end
-
-        otherwise { }
+        Log.trace { "#{id}: crashed, unavailable" }
+        observations << ClientUnavailable.new(id)
+      rescue e : IO::Error | OpenSSL::Error
+        Log.trace { "#{id}: crashed, unavailable" }
+        observations << ClientUnavailable.new(id)
+      rescue e : Exception
+        Log.error(exception: e) { "#{id}: uncaught exception" }
+        observations << ClientDn.new(id, e.message || "connection closed due to an implementation error")
       end
     end
 
-    struct Decoder
-      getter dst : Term
-      getter format : Format::Any
-      getter policy : Policy
+    def self.spawn(observations : AtomicQueue(Observation), spec : HttpSpec, attempt : UInt32 = 0u32) : HttpClientEntity
+      id = EntityId.new
+      control = ControlQueue.new
 
-      def initialize(@dst, @format, @policy)
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) HttpClientEntity") do
+        msgloop(id, control, spec, observations)
       end
 
-      enum Policy
-        Discard
-        Wrap
+      new(id, control, dismissal, spec, attempt)
+    end
+
+    def pending? : Bool
+      # FIXME: actually it's not pending if the msgloop is free and we're
+      # not at send()
+      true
+    end
+
+    def deadline? : Time::Instant?
+      @state.as?(ClientCooldown).try(&.deadline)
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      return self unless cooldown = @state.as?(ClientCooldown)
+
+      now = Time.instant
+      return self if now < cooldown.deadline
+
+      # Respawn to make another attempt at connecting to the server.
+      HttpClientEntity.spawn(observations, @spec, cooldown.attempt + 1)
+    end
+
+    def dismiss : WaitGroup
+      @control << DismissMessage.new
+      @dismissal
+    end
+
+    def rewrite(observation : ClientUp) : Entity?
+      return self unless @id == observation.id
+
+      if state = @state.as?(Connecting)
+        @state = Up.new(state.attempt)
+      else
+        @state = Up.new(0u32)
       end
 
-      # Recognizes a decoder policy *term*.
-      def self.policy?(term : Term) : Policy?
-        # |@ rack.[network].decoder.policy
-        #
-        # |@summary
-        # The ways decoding can fail.
-        Term.case(term) do
-          # |@ rack.[network].decoder.policy
-          #
-          # |@pattern
-          # discard
-          #
-          # |@block
-          # Messages that were decoded successfully are passed through. Messages
-          # that were not are dropped.
-          matchpi %{discard} do
-            Policy::Discard
-          end
+      self
+    end
 
-          # |@ rack.[network].decoder.policy
-          #
-          # |@pattern
-          # wrap
-          #
-          # |@block
-          # Messages are wrapped in a result type: `(ok msg_)` if decoded successfully,
-          # where *msg* is the decoded message; or `(err detail_string)`, where *detail*
-          # should explain why decoding failed.
-          matchpi %{wrap} do
-            Policy::Wrap
-          end
+    def rewrite(observation : ClientDn) : Entity?
+      return self unless @id == observation.id
 
-          otherwise { }
-        end
+      @state = Dn.new(observation.detail)
+      self
+    end
+
+    def rewrite(observation : ClientUnavailable) : Entity?
+      return self unless @id == observation.id
+
+      if connecting = @state.as?(Connecting) || @state.as?(Up)
+        @state = ClientCooldown.new(connecting.attempt, @rng)
+        return self
       end
+
+      # Delete entity to restart.
+      nil
     end
 
-    # Recognizes a decoder specification *term*.
-    def decoder?(term : Term) : Decoder?
-      # |@ rack.[network].decoder
-      #
-      # |@summary
-      # Description of a decoder.
-      #
-      # |@block
-      # A decoder uses a *format* to convert an arbitrary byte payload (blob) to
-      # a Wirewright term.
-      Term.case(term) do
-        # |@ rack.[network].decoder
-        #
-        # |@pattern
-        # @dst_
-        #
-        # |@block
-        # Shorthand for `(@dst_ text)`. E.g., instead of writing `(@x text)`, you
-        # can simply write `@x`.
-        matchpi %{@_} do
-          format = Plaintext.new
-          Decoder.new(term, format, policy: :discard)
-        end
+    def rewrite(observation : OutboundRequestAccepted) : Entity?
+      return self unless @id == observation.id
 
-        # |@ rack.[network].decoder
-        #
-        # |@pattern
-        # (format_ @dst_ ⍊ policy_⋮ discard)
-        #
-        # |@key format rack.[network].format
-        # The format to use. E.g., `ml`, `text`.
-        #
-        # |@key policy rack.[network].decoder.policy
-        # How decode failure should mainifest.
-        #
-        # |@block
-        # Constructs a *decoder* given the desired format and its failure mode.
-        matchpi %{(formatQ_ @dst_ ⍊ policy: (%optional discard policyQ_))} do
-          return unless format = Format.recognize?(formatQ)
-          return unless policy = Decoder.policy?(policyQ)
-
-          Decoder.new(dst, format, policy)
-        end
-
-        otherwise { }
+      if state = @state.as?(Up)
+        @state = Up.new(0u32)
       end
-    end
-  end
 
-  class Server
-    include IGnd
-
-    getter original : Term
-    getter pool : Term
-    getter decoder : Format::Decoder
-    getter transport : Transport
-    getter encoder : Format::Encoder
-    getter template : Term::Dict
-
-    def initialize(@original, @pool, @decoder, @transport, @encoder, @template)
+      self
     end
 
-    def self.signature : NodeSignature
-      NodeSignature::SigNetServer
+    def rewrite(observation : Observation) : Entity?
+      self
     end
 
-    def merge_policy : MergePolicy
-      MergeDiff.new(0u32)
-    end
-
-    def each_edge(& : Term ->) : Nil
-      yield @encoder.src
-      yield @decoder.dst
-
-      case key = @transport.key
-      in Term
-      in EdgeKey then yield key.edge
-      end
+    def send(request : Term) : Nil
+      @control << OutboundRequest.new(request)
     end
   end
 end
