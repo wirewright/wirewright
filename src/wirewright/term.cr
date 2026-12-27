@@ -955,7 +955,7 @@ module Ww
     end
 
     {% if flag?(:docs) %}
-      # Returns a 64-bit hash of *term*.
+      # Returns the 64-bit hash of *term*.
       #
       # NOTE: This is a non-cryptographic hash. It is not meant to be used in
       # adversarial scenarios. I also cannot attest to its quality as I'm not
@@ -964,7 +964,8 @@ module Ww
       end
     {% end %}
 
-    # Returns the combined digest of *terms*. The digest is an extended `hashcode`.
+    # Returns the combined digest of *terms*. The digest is intended to be
+    # a longer `hashcode`.
     #
     # TODO: Right now this simply wraps `hashcode`. We must use a stronger/
     # longer hash.
@@ -979,6 +980,15 @@ module Ww
     # :ditto:
     def self.of_digest(*terms : Any | Term) : Term
       of(digest(*terms))
+    end
+
+    # :ditto:
+    def self.hexdigest(*terms : Any | Term) : String
+      digest = hashcode(terms[0])
+      terms.each(within: 1..) do |term|
+        digest = Int.mix(digest, hashcode(term))
+      end
+      digest.to_s(base: 16, precision: 32)
     end
 
     # Compares two term instances. Comparison is performed on the `TermType` first,

@@ -9804,9 +9804,14 @@ end
 # entity
 
 class Ww::Rack::Worldboard
-  # FIXME: module?
-  alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseMachine |
-                 FsMachine | StreamClientMachine | HttpClientMachine
+  module Entity
+    abstract def id : EntityId
+    abstract def pending? : Bool
+    abstract def deadline? : Time::Instant?
+    abstract def turnover(observations : AtomicQueue) : Entity
+    abstract def dismiss : WaitGroup
+    abstract def rewrite(observation : Observation) : Entity?
+  end
 
   struct EntityId
     # :nodoc:
@@ -9826,18 +9831,16 @@ class Ww::Rack::Worldboard
 
   # Entity type associated with the `rack.resource` node.
   class ResourceEntity
+    include Entity
+
     alias ControlQueue = BlockingQueue(InvalidateMessage | DismissMessage)
 
+    getter id : EntityId
     getter query : ResourceService::Query
     getter? response : Term?
 
     # :nodoc:
-    def initialize(
-      @id : EntityId,
-      @control : ControlQueue,
-      @dismissal : WaitGroup,
-      @query, @response,
-    )
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @query, @response)
     end
 
     private def self.msgloop(id : EntityId, control : ControlQueue, query : ResourceService::Query, observations : AtomicQueue) : Nil
@@ -9968,18 +9971,16 @@ class Ww::Rack::Worldboard
 
   # Entity type associated with the *reading* variant of the `rack.path` node.
   class PathReadingEntity
+    include Entity
+
     alias ControlQueue = BlockingQueue(InvalidateMessage | DismissMessage)
 
+    getter id : EntityId
     getter path : NormalPath
     getter? reading : Term?
 
     # :nodoc:
-    def initialize(
-      @id : EntityId,
-      @control : ControlQueue,
-      @dismissal : WaitGroup,
-      @path,
-    )
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @path)
     end
 
     private def self.msgloop(id : EntityId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
@@ -10071,18 +10072,16 @@ class Ww::Rack::Worldboard
 
   # Entity type associated with the *report* variant of the `rack.path` node.
   class PathReportEntity
+    include Entity
+
     alias ControlQueue = BlockingQueue(InvalidateMessage | DismissMessage)
 
+    getter id : EntityId
     getter path : NormalPath
     getter? report : Term?
 
     # :nodoc:
-    def initialize(
-      @id : EntityId,
-      @control : ControlQueue,
-      @dismissal : WaitGroup,
-      @path, @report,
-    )
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @path, @report)
     end
 
     private def self.msgloop(id : EntityId, control : ControlQueue, path : NormalPath, observations : AtomicQueue) : Nil
@@ -10407,6 +10406,8 @@ end
 
 class Ww::Rack::Worldboard
   class DatabaseMachine
+    include Entity
+
     alias ControlQueue = BlockingQueue(StmtBatch | DismissMessage)
 
     defrecord StmtBatch, stmts : Set(Term)
@@ -10712,6 +10713,8 @@ end
 
 class ::Ww::Rack::Worldboard
   class FsMachine
+    include Entity
+
     alias ControlQueue = BlockingQueue(CommandBatch | DismissMessage)
 
     defrecord CommandBatch, commands : Set(Term)
@@ -11466,7 +11469,7 @@ module ::Ww::Rack::Net
       replies : Place::Occupied?
 
     def self.advance(epoch : ContextEpoch, hg : Hypergraph, txns : Array(Txn)) : Nil
-      overview = {} of Worldboard::StreamClientMachine => Array(Submission)
+      overview = {} of Worldboard::ClientMachine => Array(Submission)
       overview.compare_by_identity
 
       hg.each(SocketClient) do |client|
@@ -11493,7 +11496,8 @@ module ::Ww::Rack::Net
 
         case transport.link
         in Net::HandoffLink
-          raise "handoff client"
+          machine = epoch.worldboard.single?(Worldboard::HandoffClientMachine, spec: spec)
+          machine ||= epoch.worldboard.spawn(Worldboard::HandoffClientMachine, spec)
         in Net::StreamLink
           machine = epoch.worldboard.single?(Worldboard::StreamClientMachine, spec: spec)
           machine ||= epoch.worldboard.spawn(Worldboard::StreamClientMachine, spec)
@@ -13262,6 +13266,32 @@ module ::Ww::Rack::Net::Format
   end
 end
 
+class ::Ww::Rack::Worldboard
+  struct Cooldown
+    MIN_DURATION = 300.milliseconds
+    MAX_DURATION = 30.seconds
+
+    getter attempt : UInt32
+    getter deadline : Time::Instant
+
+    # :nodoc:
+    def initialize(@attempt, @deadline)
+    end
+
+    def self.new(attempt : UInt32, rng : Random) : Cooldown
+      exp = Math.min(MIN_DURATION * 2**attempt, MAX_DURATION)
+      now = Time.instant
+      delay = exp * (0.5..1.0).sample(rng) # Jitter
+      new(attempt + 1, now + delay)
+    end
+
+    def finished? : Bool
+      now = Time.instant
+      @deadline < now
+    end
+  end
+end
+
 # worldboard/stream_client_machine
 
 # worldboard/handoff_client_machine
@@ -13279,6 +13309,8 @@ class ::Ww::Rack::Worldboard
     ofmt : Net::Format::Any
 
   class HttpClientMachine
+    include Entity
+
     Log = ::Log.for(self)
 
     alias ControlQueue = BlockingQueue(OutboundRequestSet | DismissMessage)
