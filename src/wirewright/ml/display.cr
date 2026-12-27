@@ -351,59 +351,12 @@ module Ww::ML
 
   # :nodoc:
   def compact(io : IO, term : Term::Blob) : Nil
-    io << '⟬'
+    term.read do |src|
+      segment_count = 0u64
 
-    byte_io = term.to_io
-    segment_count = 0u64
+      io << '⟬'
 
-    if term.utf8?
-      state = BlobPrintState::Outer
-
-      byte_io.each_char do |chr|
-        case chr
-        when '\a' then escape_seq = "\\a"
-        when '\b' then escape_seq = "\\b"
-        when '\e' then escape_seq = "\\e"
-        when '\t' then escape_seq = "\\t"
-        when '\n' then escape_seq = "\\n"
-        when '\f' then escape_seq = "\\f"
-        when '\r' then escape_seq = "\\r"
-        when '‸'  then escape_seq = "20 e2 80 b8"
-        end
-
-        if escape_seq
-          case state
-          in .outer?
-          in .utf8?
-            io << "‸ "
-            state = BlobPrintState::Outer
-            segment_count += 1
-          end
-
-          io << escape_seq
-          next
-        end
-
-        case state
-        in .outer?
-          io << ' ' if segment_count > 0
-          io << '‸'
-          state = BlobPrintState::Utf8
-          segment_count += 1
-        in .utf8?
-        end
-
-        io << chr
-      end
-
-      case state
-      in .outer?
-      in .utf8?
-        io << '‸'
-        state = BlobPrintState::Outer
-      end
-    else
-      byte_io.each_byte do |byte|
+      src.each_byte do |byte|
         io << ' ' if segment_count > 0
 
         digit0 = byte >> 4
@@ -413,13 +366,65 @@ module Ww::ML
 
         segment_count += 1
       end
+
+      if classif = term.classif?
+        io << " ⁑ " << classif
+      end
+
+      io << '⟭'
     end
 
-    if classif = term.classif?
-      io << " ⁑ " << classif
-    end
+    # if term.utf8?
+    #   state = BlobPrintState::Outer
 
-    io << '⟭'
+    #   byte_io.each_char do |chr|
+    #     case chr
+    #     when '‸'  then escape_seq = "20 e2 80 b8"
+    #     when '\a' then escape_seq = "\\a"
+    #     when '\b' then escape_seq = "\\b"
+    #     when '\e' then escape_seq = "\\e"
+    #     when '\t' then escape_seq = "\\t"
+    #     when '\n' then escape_seq = "\\n"
+    #     when '\f' then escape_seq = "\\f"
+    #     when '\r' then escape_seq = "\\r"
+    #     when .printable?
+    #     else
+    #     end
+
+    #     if escape_seq
+    #       case state
+    #       in .outer?
+    #       in .utf8?
+    #         io << "‸ "
+    #         state = BlobPrintState::Outer
+    #         segment_count += 1
+    #       end
+
+    #       io << escape_seq
+    #       next
+    #     end
+
+    #     case state
+    #     in .outer?
+    #       io << ' ' if segment_count > 0
+    #       io << '‸'
+    #       state = BlobPrintState::Utf8
+    #       segment_count += 1
+    #     in .utf8?
+    #     end
+
+    #     io << chr
+    #   end
+
+    #   case state
+    #   in .outer?
+    #   in .utf8?
+    #     io << '‸'
+    #     state = BlobPrintState::Outer
+    #   end
+    # else
+    # end
+
   end
 
   # https://github.com/crystal-lang/crystal/blob/a3178c32b00565fff87ec3375882bfd42a7cb11c/src/slice.cr#L794-L796

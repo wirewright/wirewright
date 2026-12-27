@@ -781,14 +781,14 @@ module Ww::HttpRequestLanguage
 
               form.fields.each do |name, bucket|
                 bucket.each do |field|
-                  src = field.data.to_io
-
-                  case field
-                  in MultipartData
-                    builder.field(name, src, field.headers)
-                  in MultipartFile
-                    metadata = HTTP::FormData::FileMetadata.new(filename: field.filename)
-                    builder.file(name, src, metadata, field.headers)
+                  field.data.read do |src|
+                    case field
+                    in MultipartData
+                      builder.field(name, src, field.headers)
+                    in MultipartFile
+                      metadata = HTTP::FormData::FileMetadata.new(filename: field.filename)
+                      builder.file(name, src, metadata, field.headers)
+                    end
                   end
                 end
               end
@@ -807,7 +807,9 @@ module Ww::HttpRequestLanguage
         headers["User-Agent"] ||= ::Ww::USER_AGENT
 
         uri = URI.new(path: resource.path, query: resource.params)
-        HTTP::Request.new(method.to(String).upcase, uri.to_s, headers, body.to_io)
+        body.read do |io|
+          HTTP::Request.new(method.to(String).upcase, uri.to_s, headers, io)
+        end
       end
 
       otherwise { }

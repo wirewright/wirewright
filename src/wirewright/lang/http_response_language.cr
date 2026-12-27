@@ -742,7 +742,9 @@ module Ww::HttpResponseLanguage
       end
 
       # Finally, write the body.
-      IO.copy(src: body.content.to_io, dst: response)
+      body.content.read do |src|
+        IO.copy(src, dst: response)
+      end
     end
   end
 end

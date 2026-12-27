@@ -345,23 +345,24 @@ module Ww::Scenery
         map = {} of String => Char
         lineno = 1
 
-        io = blob.to_io
-        io.each_line do |line|
-          parts = line.split(' ', limit: 2, remove_empty: true)
-          unless parts.size == 2
-            acc << Diagnostic.of("line #{lineno} does not contain a codepoint definition")
-            next
-          end
+        blob.read do |io|
+          io.each_line do |line|
+            parts = line.split(' ', limit: 2, remove_empty: true)
+            unless parts.size == 2
+              acc << Diagnostic.of("line #{lineno} does not contain a codepoint definition")
+              next
+            end
 
-          name, hexcode = parts
-          unless codepoint = hexcode.to_i?(base: 16)
-            acc << Diagnostic.of("codepoint on line #{lineno} is not a valid hex number")
-            next
-          end
+            name, hexcode = parts
+            unless codepoint = hexcode.to_i?(base: 16)
+              acc << Diagnostic.of("codepoint on line #{lineno} is not a valid hex number")
+              next
+            end
 
-          map[name] = codepoint.chr
-        ensure
-          lineno += 1
+            map[name] = codepoint.chr
+          ensure
+            lineno += 1
+          end
         end
 
         Outcome.ok(CodepointsMap.new(map, blob.digest))

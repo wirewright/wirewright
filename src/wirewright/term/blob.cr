@@ -205,8 +205,8 @@ module Ww
       ::Unicode.valid?(to_slice)
     end
 
-    def to_io : IO
-      IO::Memory.new(to_slice)
+    def read(&)
+      yield IO::Memory.new(to_slice)
     end
 
     def inspect(io)

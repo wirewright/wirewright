@@ -329,7 +329,9 @@ module Ww
         tmp_path = tmp_file.path
 
         begin
-          IO.copy(src: blob.to_io, dst: tmp_file)
+          blob.read do |src|
+            IO.copy(src, dst: tmp_file)
+          end
           tmp_file.fsync
         ensure
           tmp_file.close

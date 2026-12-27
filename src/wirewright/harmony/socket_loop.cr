@@ -237,28 +237,30 @@ class Ww::Harmony
       defrecord Ready
 
       def receive?(payload : Term::Blob) : Frame?
-        io = payload.to_io
-
-        header = io.gets(delimiter: ' ', limit: 8)
-        case header
-        when "DATA "
-          # TODO: We should eventually be able to pass the IO to `Blob` as-is.
-          Data.new(Term::Blob.new(io.getb_to_end))
-        when "ACCEPTED"
-          # assert io at end
-          Accepted.new
-        when "DECLINED"
-          # assert io at end
-          Declined.new
-        when "READY"
-          # assert io at end
-          Ready.new
+        payload.read do |io|
+          header = io.gets(delimiter: ' ', limit: 8)
+          case header
+          when "DATA "
+            # TODO: We should eventually be able to pass the IO to `Blob` as-is.
+            Data.new(Term::Blob.new(io.getb_to_end))
+          when "ACCEPTED"
+            # assert io at end
+            Accepted.new
+          when "DECLINED"
+            # assert io at end
+            Declined.new
+          when "READY"
+            # assert io at end
+            Ready.new
+          end
         end
       end
 
       def send(io, frame : Data) : Nil
-        io << "DATA "
-        IO.copy(src: frame.payload.to_io, dst: io)
+        frame.payload.read do |src|
+          io << "DATA "
+          IO.copy(src, dst: io)
+        end
       end
 
       def send(io, frame : Accepted) : Nil
