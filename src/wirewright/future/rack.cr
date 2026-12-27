@@ -7931,144 +7931,7 @@ module ::Ww::Rack
 
     Database.advance(epoch, hg, txns)
 
-    # hg.each(Net::SocketClient) do |client|
-    #   node = client.node
-
-    #   next unless dst = hg.occupied_place?(client.addr, node.decoder.edge)
-    #   next unless dstq = dst.value.as_d?
-
-    #   case transport = node.transport
-    #   in Net::SocketClient::TcpTransport
-    #     conn = Worldboard::TcpConn.new(transport.host, transport.port)
-    #   in Net::SocketClient::UnixTransport
-    #     conn = Worldboard::UnixConn.new(transport.path)
-    #   in Net::SocketClient::WsTransport
-    #     conn = Worldboard::WsConn.new(transport.host, transport.port, transport.path)
-    #   in Net::SocketClient::WssTransport
-    #     conn = Worldboard::WssConn.new(transport.host, transport.port, transport.path)
-    #   end
-
-    #   case key = transport.key
-    #   in Term
-    #   in Net::EdgeKey
-    #     next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
-    #   end
-
-    #   spec = Worldboard::SocketSpec.new(conn, key, transport.renew, node.encoder, node.decoder)
-
-    #   case transport.link
-    #   in Net::HandoffLink
-    #     raise "handoff client"
-    #   in Net::StreamLink
-    #     entity = epoch.worldboard.single?(Worldboard::StreamClientEntity, spec: spec)
-    #     entity ||= epoch.worldboard.spawn(Worldboard::StreamClientEntity, spec)
-    #   end
-
-    #   # FIXME: we should not use `next`s here, since that would lead to
-    #   # loss of messages!!!
-    #   case state = entity.state
-    #   in Worldboard::StreamClientEntity::Connecting,
-    #      Worldboard::Cooldown
-    #     txns << txn(client, {2, :connecting})
-    #     next
-    #   in Worldboard::StreamClientEntity::Dn
-    #     txns << txn(client, {2, {:dn, state.detail}})
-    #     next
-    #   in Worldboard::StreamClientEntity::Up
-    #   end
-
-    #   src = hg.occupied_place?(client.addr, node.encoder.edge)
-
-    #   # Initiate a message send, if possible.
-    #   #
-    #   # NOTE: If they replace M0 in @src with M1 in-place, the M0 will still
-    #   # likely be delivered, though we would rather not give any public
-    #   # guarantees.
-    #   pass do
-    #     next if src.nil?
-
-    #     digest = Term.digest(src.value)
-    #     next if digest == client.node.sending?
-
-    #     entity.send(src.value)
-
-    #     txns << txn(client, {2, {:sending, digest}})
-    #     next
-    #   end
-
-    #   mod = [] of Txn
-
-    #   # Handle source-side observations.
-    #   pass do
-    #     if src.nil?
-    #       mod << txn(client, {2, :up})
-    #       next
-    #     end
-
-    #     srcO = epoch.worldboard.observation?(
-    #       Worldboard::OutboundMessageAccepted,
-    #       Worldboard::OutboundMessageRejected,
-    #       id: entity.id,
-    #       message: src.value,
-    #     )
-
-    #     case srcO
-    #     in Nil
-    #     in Worldboard::OutboundMessageAccepted
-    #       mod << src.write(Term.rep)
-    #       mod << txn(client, {2, :up})
-    #     in Worldboard::OutboundMessageRejected
-    #       case node.encoder.policy
-    #       in .clog?
-    #       in .discard?
-    #         mod << src.write(Term.rep)
-    #         mod << txn(client, {2, :up})
-    #       end
-    #     end
-    #   end
-
-    #   # Handle destination-side observations.
-    #   pass do
-    #     next unless dst
-
-    #     dstOs = epoch.worldboard.observations(
-    #       Worldboard::ClientInboundAccepted,
-    #       Worldboard::ClientInboundRejected,
-    #       id: entity.id,
-    #     )
-
-    #     next if dstOs.empty?
-
-    #     dstOs.each do |dstO|
-    #       case dstO
-    #       in Worldboard::ClientInboundAccepted
-    #         case node.decoder.policy
-    #         in .discard?
-    #           term = dstO.message
-    #         in .wrap?
-    #           term = Term.of(:ok, dstO.message)
-    #         in .close?
-    #           raise "not handled"
-    #         end
-    #         dstq = dstq.append(term)
-    #       in Worldboard::ClientInboundRejected
-    #         case node.decoder.policy
-    #         in .discard?
-    #         in .wrap?
-    #           term = Term.of(:err, dstO.cause.message || "inbound message rejected")
-    #           dstq = dstq.append(term)
-    #         in .close?
-    #           raise "not handled"
-    #         end
-    #       end
-    #     end
-
-    #     mod << dst.write(Term.rep_of(dstq))
-    #   end
-
-    #   txns << txn(mod)
-    # end
-
+    Net::SocketClient.advance(epoch, hg, txns)
     Net::HttpClient.advance(epoch, hg, txns)
   end
 
@@ -9896,7 +9759,7 @@ class Ww::Rack::Worldboard
                       PathReadingLost | PathReportChanged | PathReportLost | DatabaseUp |
                       DatabaseDn | DatabaseReady | DatabaseLost | DatabaseResult | Spawned | Dismissed |
                       FsUp | FsLost | FsResponse | FsReady | ClientUp | ClientDn | ClientUnavailable |
-                      ClientReady | OutboundMessageAccepted | OutboundMessageRejected |
+                      ClientReady | ClientOutboundAccepted | ClientOutboundRejected |
                       ClientInboundAccepted | ClientInboundRejected | ClientRequestCompleted |
                       ClientRequestRejected
 
@@ -9928,11 +9791,11 @@ class Ww::Rack::Worldboard
   defrecord ClientUnavailable, id : EntityId
   defrecord ClientReady, id : EntityId
 
-  defrecord OutboundMessageAccepted, id : EntityId, message : Term
-  defrecord OutboundMessageRejected, id : EntityId, message : Term, cause : Net::Format::EncodeError
+  defrecord ClientOutboundAccepted, id : EntityId, message : Term
+  defrecord ClientOutboundRejected, id : EntityId, message : Term, detail : String
 
   defrecord ClientInboundAccepted, id : EntityId, message : Term
-  defrecord ClientInboundRejected, id : EntityId, cause : Net::Format::DecodeError
+  defrecord ClientInboundRejected, id : EntityId, detail : String
 
   defrecord ClientRequestCompleted, id : EntityId, request : Term, response : Term
   defrecord ClientRequestRejected, id : EntityId, request : Term, detail : String
@@ -9943,7 +9806,7 @@ end
 class Ww::Rack::Worldboard
   # FIXME: module?
   alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseMachine |
-                 FsMachine | StreamClientEntity | HttpClientMachine
+                 FsMachine | StreamClientMachine | HttpClientMachine
 
   struct EntityId
     # :nodoc:
@@ -11597,6 +11460,157 @@ module ::Ww::Rack::Net
       NodeSignature::SigNetClient
     end
 
+    defrecord Submission,
+      client : NodeRef(SocketClient),
+      message : Place::Occupied?,
+      replies : Place::Occupied?
+
+    def self.advance(epoch : ContextEpoch, hg : Hypergraph, txns : Array(Txn)) : Nil
+      overview = {} of Worldboard::StreamClientMachine => Array(Submission)
+      overview.compare_by_identity
+
+      hg.each(SocketClient) do |client|
+        node = client.node
+
+        case transport = node.transport
+        in Net::SocketClient::TcpTransport
+          conn = Worldboard::TcpConn.new(transport.host, transport.port)
+        in Net::SocketClient::UnixTransport
+          conn = Worldboard::UnixConn.new(transport.path)
+        in Net::SocketClient::WsTransport
+          conn = Worldboard::WsConn.new(transport.host, transport.port, transport.path)
+        in Net::SocketClient::WssTransport
+          conn = Worldboard::WssConn.new(transport.host, transport.port, transport.path)
+        end
+
+        case key = transport.key
+        in Term
+        in Net::EdgeKey
+          next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
+        end
+
+        spec = Worldboard::SocketSpec.new(conn, key, transport.renew, node.encoder, node.decoder)
+
+        case transport.link
+        in Net::HandoffLink
+          raise "handoff client"
+        in Net::StreamLink
+          machine = epoch.worldboard.single?(Worldboard::StreamClientMachine, spec: spec)
+          machine ||= epoch.worldboard.spawn(Worldboard::StreamClientMachine, spec)
+        end
+
+        message = hg.occupied_place?(client.addr, node.encoder.edge)
+        replies = hg.occupied_place?(client.addr, node.decoder.edge)
+
+        submissions = overview.put_if_absent(machine) { [] of Submission }
+        submission = Submission.new(client, message, replies)
+        submissions << submission
+      end
+
+      overview.each do |machine, submissions|
+        observations = epoch.worldboard.observations(
+          Worldboard::ClientInboundAccepted,
+          Worldboard::ClientInboundRejected,
+          Worldboard::ClientOutboundAccepted,
+          Worldboard::ClientOutboundRejected,
+          id: machine.id,
+        )
+
+        messages = Set(Term).new
+        outstanding_messages = Set(Term).new
+
+        submissions.each do |submission|
+          next unless message = submission.message
+
+          messages << message.value
+
+          handled = observations.any? do |observation|
+            next unless observation.is_a?(Worldboard::ClientOutboundAccepted) || observation.is_a?(Worldboard::ClientOutboundRejected)
+            next unless observation.message == message.value
+            true
+          end
+
+          next if handled
+
+          outstanding_messages << message.value
+        end
+
+        machine.step(messages, outstanding_messages)
+
+        submissions.each do |submission|
+          itxn = Rack.txn
+          otxn = Rack.txn
+          outputs = [] of Term
+          readout = machine.readout
+
+          # Prepare *outputs*, the inbound message array.
+          observations.each do |observation|
+            case observation
+            when Worldboard::ClientInboundAccepted
+              case submission.client.node.policy
+              in .clog?, .discard?, .close?
+                outputs << observation.message
+              in .wrap?
+                outputs << Term.of(:ok, observation.message)
+              end
+            when Worldboard::ClientInboundRejected
+              case submission.client.node.policy
+              in .discard?
+              in .clog?, .close?
+                # Change the readout of this specific `client` node to close it. Others
+                # aren't going to be affected.
+                readout = Term.of(:dn, observation.detail)
+              in .wrap?
+                outputs << Term.of(:err, observation.detail)
+              end
+            end
+          end
+
+          # Prepare the input (message) transaction.
+          pass do
+            next unless message = submission.message
+
+            observation = observations.find do |observation|
+              case observation
+              when Worldboard::ClientOutboundAccepted,
+                   Worldboard::ClientOutboundRejected
+                observation.message == message.value
+              end
+            end
+
+            case observation
+            when Nil
+            when Worldboard::ClientOutboundAccepted
+              itxn = message.write(Term.rep)
+            when Worldboard::ClientOutboundRejected
+              case submission.client.node.policy
+              in .clog?
+              in .discard?
+                itxn = message.write(Term.rep)
+              in .wrap?
+                outputs << Term.of(:err, observation.detail)
+              in .close?
+                # Change the readout of this specific `client` node to close it. Others
+                # aren't going to be affected.
+                readout = Term.of(:dn, observation.detail)
+              end
+            end
+          end
+
+          # Prepare the output (replies queue) transaction.
+          pass do
+            next unless replies = submission.replies
+            next unless replyq = replies.value.as_d?
+
+            replyq = replyq.transaction(&.concat(outputs))
+            otxn = replies.write(Term.rep_of(replyq))
+          end
+
+          txns << Rack.txn(Rack.txn(submission.client, {2, readout}), itxn, otxn)
+        end
+      end
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
@@ -11633,7 +11647,7 @@ module ::Ww::Rack::Net
       overview = {} of Worldboard::HttpClientMachine => Array(Net::HttpSubmission::Any)
       overview.compare_by_identity
 
-      hg.each(Net::HttpClient) do |client|
+      hg.each(HttpClient) do |client|
         node = client.node
 
         case transport = node.transport
@@ -13309,7 +13323,7 @@ class ::Ww::Rack::Worldboard
 
         loop do
           msg = control.shift
-          Log.trace { msg }
+          Log.trace { "#{id}: #{msg}" }
 
           case msg
           in OutboundRequestSet
@@ -13425,9 +13439,7 @@ class ::Ww::Rack::Worldboard
 
     def turnover(observations : AtomicQueue) : Entity
       return self unless cooldown = @state.as?(Cooldown)
-
-      now = Time.instant
-      return self if now < cooldown.deadline
+      return self unless cooldown.finished?
 
       # Respawn to make another attempt at connecting to the server.
       HttpClientMachine.spawn(observations, @spec, cooldown.attempt + 1)

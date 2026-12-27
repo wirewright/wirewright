@@ -3,28 +3,29 @@
 #
 # ```text
 # stream
-#   <alg> <frame>*
+#   <alg> <chunk frame>* <inline frame>
+#   <alg> <chunk frame>* <sized frame>
 #
 # alg
 #   0x00
-#     Uncompressed stream
+#     Underlying (concatenated) data is uncompressed
 #   0x01
-#     Gzip-compressed frame stream
+#     Underlying (concatenated) data is Gzip-compressed
 #
 # frame
 #   <inline frame>
 #   <sized frame>
-#   <chk frame>
+#   <chunk frame>
 #
 # inline frame
 #   <len8> <bytes(len8)>
-#     len8 in 0..253; short or final frame
+#     len8 in 0..253
 #
 # sized frame
 #   0xFE <len16> <bytes(len16)>
 #     len16 in 0..65535 (big-endian UInt16)
 #
-# chk frame
+# chunk frame
 #   0xFF <bytes(16384)>
 #     Fixed-size payload with no length prefix
 # ```
@@ -38,7 +39,7 @@ module Ww::NetFramer
 
   enum Opcode : UInt8
     SIZED = 254u8
-    CHK   = 255u8
+    CHUNK = 255u8
   end
 
   enum CompressionAlgorithm : UInt8
@@ -57,9 +58,12 @@ module Ww::NetFramer
       @buffer = uninitialized UInt8[FRAME_BYTESIZE]
       @offset = 0u32
       @size = 0u32
+      @finished = false
     end
 
     private def more! : Nil
+      return if @finished
+
       size = 0u32
 
       pass do
@@ -67,6 +71,7 @@ module Ww::NetFramer
 
         if opv < Opcode::SIZED.value
           size = opv.to_u32
+          @finished = true
           next
         end
 
@@ -78,7 +83,8 @@ module Ww::NetFramer
           if size > FRAME_BYTESIZE
             raise Error.new("SIZED bytesize limit exceeded")
           end
-        in .chk?
+          @finished = true
+        in .chunk?
           size = FRAME_BYTESIZE.to_u32
         end
       end
@@ -121,11 +127,11 @@ module Ww::NetFramer
     end
 
     # :nodoc:
-    def chk : Nil
+    def chunk : Nil
       chunk = submit
       assert chunk.size == FRAME_BYTESIZE
 
-      IO::ByteFormat::BigEndian.encode(Opcode::CHK.value, @sink)
+      IO::ByteFormat::BigEndian.encode(Opcode::CHUNK.value, @sink)
       @sink.write(chunk)
     end
 
@@ -156,7 +162,7 @@ module Ww::NetFramer
 
       until slice.empty?
         if @size == FRAME_BYTESIZE
-          chk
+          chunk
         end
 
         spare = FRAME_BYTESIZE - @size
@@ -191,13 +197,19 @@ module Ww::NetFramer
       writer(sink) { |io| yield io }
     in .gzip_fast?
       IO::ByteFormat::BigEndian.encode(CompressionAlgorithm::Gzip.value, sink)
-      Compress::Gzip::Writer.open(sink, level: Compress::Gzip::BEST_SPEED) do |gzip|
-        writer(gzip) { |io| yield io }
+
+      writer(sink) do |io|
+        Compress::Gzip::Writer.open(io, level: Compress::Gzip::BEST_SPEED) do |gzip|
+          yield gzip
+        end
       end
     in .gzip_best?
       IO::ByteFormat::BigEndian.encode(CompressionAlgorithm::Gzip.value, sink)
-      Compress::Gzip::Writer.open(sink, level: Compress::Gzip::BEST_COMPRESSION) do |gzip|
-        writer(gzip) { |io| yield io }
+
+      writer(sink) do |io|
+        Compress::Gzip::Writer.open(io, level: Compress::Gzip::BEST_COMPRESSION) do |gzip|
+          yield gzip
+        end
       end
     end
   end
@@ -221,8 +233,10 @@ module Ww::NetFramer
       in .none?
         reader(src) { |io| yield io }
       in .gzip?
-        Compress::Gzip::Reader.open(src) do |gzip|
-          reader(gzip) { |io| yield io }
+        reader(src) do |io|
+          Compress::Gzip::Reader.open(io) do |gzip|
+            yield gzip
+          end
         end
       end
 

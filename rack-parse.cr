@@ -1,7 +1,6 @@
 require "benchmark"
 require "./src/wirewright"
 
-# - implement stream client using overview
 # - implement handoff client
 #   Rack-level backpressure on message delivery
 #   how to reuse most stuff?
@@ -125,7 +124,7 @@ class ::Ww::Rack::Worldboard
     end
 
     def self.new(attempt : UInt32, rng : Random) : Cooldown
-      exp = Math.min(MIN_DURATION*2**attempt, MAX_DURATION)
+      exp = Math.min(MIN_DURATION * 2**attempt, MAX_DURATION)
       now = Time.instant
       delay = exp * (0.5..1.0).sample(rng) # Jitter
       new(attempt + 1, now + delay)
@@ -133,16 +132,17 @@ class ::Ww::Rack::Worldboard
 
     def finished? : Bool
       now = Time.instant
-      now < @deadline
+      @deadline < now
     end
   end
 
-  class StreamClientEntity
+  class StreamClientMachine
     Log = ::Log.for(self)
 
-    alias ControlQueue = BlockingQueue(OutboundMessage | DismissMessage | RxMessage)
+    alias ControlQueue = BlockingQueue(ControlMessage)
+    alias ControlMessage = OutboundMessageBatch | DismissMessage | RxMessage
 
-    defrecord OutboundMessage, term : Term
+    defrecord OutboundMessageBatch, terms : Set(Term)
 
     alias RxMessage = RxStarted | RxStopped | RxCrashed | RxInboundAccepted | RxInboundRejected
 
@@ -156,47 +156,48 @@ class ::Ww::Rack::Worldboard
     getter spec : SocketSpec
     getter state : State
 
-    alias State = Connecting | Cooldown | Up | Dn
+    alias State = Connecting | Cooldown | Up | Dn | Busy
 
     defrecord Connecting, attempt : UInt32
     defrecord Up
     defrecord Dn, detail : String
+    defrecord Busy
 
     # :nodoc:
     def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @spec, attempt : UInt32)
       @rng = Random::PCG32.new # for backoff jitter
       @state = Connecting.new(attempt)
+      @rejected_messages = Set(Term).new
     end
 
+    # Receive loop for a standard socket.
     private def self.rxloop(queue : ControlQueue, format : Net::Format::Any, socket : Socket) : Nil
-      Log.trace { "rxloop: started" }
       queue << RxStarted.new
 
       loop do
-        begin
-          eoi = NetFramer.decode?(socket, timeout: 3.seconds) do |src|
-            begin
-              term = format.decode(src)
-              queue << RxInboundAccepted.new(term)
-            rescue e : Net::Format::DecodeError
-              queue << RxInboundRejected.new(e)
-            end
+        eoi = NetFramer.decode?(socket, timeout: 3.seconds) do |src|
+          begin
+            term = format.decode(src)
+            queue << RxInboundAccepted.new(term)
+          rescue e : Net::Format::DecodeError
+            queue << RxInboundRejected.new(e)
           end
-        rescue e : IO::TimeoutError
-          Log.debug(exception: e) { "rxloop: decode timed out" }
         end
 
         break if eoi
       end
 
       queue << RxStopped.new("connection closed by the other side")
+    rescue e : IO::Error
+      Log.debug(exception: e) { "rxloop: i/o error" }
+      queue << RxCrashed.new(e)
     rescue e : Exception
       Log.error(exception: e) { "rxloop: uncaught exception" }
       queue << RxCrashed.new(e)
     end
 
+    # Receive loop for an HTTP WebSocket.
     private def self.rxloop(queue : ControlQueue, format : Net::Format::Any, socket : HTTP::WebSocket) : Nil
-      Log.trace { "rxloop: started" }
       queue << RxStarted.new
 
       socket.on_message do |string|
@@ -225,11 +226,17 @@ class ::Ww::Rack::Worldboard
 
       socket.run
     rescue e : Exception
-      Log.error(exception: e) { "uncaught exception" }
+      Log.error(exception: e) { "rxloop: uncaught exception" }
       queue << RxCrashed.new(e)
     end
 
-    private def self.msgloop(id : EntityId, control : ControlQueue, spec : SocketSpec, observations : AtomicQueue) : Nil
+    private def self.msgloop(
+      id : EntityId,
+      control : ControlQueue,
+      spec : SocketSpec,
+      observations : AtomicQueue,
+      & : Socket | HTTP::WebSocket, ControlMessage ->
+    ) : Nil
       Log.trace { "#{id}: connect" }
 
       begin
@@ -250,7 +257,7 @@ class ::Ww::Rack::Worldboard
           socket.nagle = false
         end
       rescue e : Socket::ConnectError
-        Log.trace(exception: e) { "#{id}: unavailable" }
+        Log.debug(exception: e) { "#{id}: unavailable" }
         observations << ClientUnavailable.new(id)
         return
       rescue e : Exception
@@ -269,77 +276,99 @@ class ::Ww::Rack::Worldboard
       begin
         loop do
           msg = control.shift
-          Log.debug { "#{id}: #{msg}" }
+          Log.trace { "#{id}: #{msg}" }
 
-          case msg
-          in RxStarted
-          in RxStopped, DismissMessage
-            break
-          in RxCrashed
-            raise msg.cause
-          in RxInboundAccepted
-            observations << ClientInboundAccepted.new(id, msg.term)
-          in RxInboundRejected
-            observations << ClientInboundRejected.new(id, msg.cause)
-          in OutboundMessage
-            begin
-              if socket.is_a?(HTTP::WebSocket)
-                socket.stream do |dst|
-                  spec.encoder.format.encode(dst, msg.term)
-                end
-              else
-                NetFramer.encode(socket) do |dst|
-                  spec.encoder.format.encode(dst, msg.term)
-                end
-              end
-            rescue e : Net::Format::EncodeError
-              observations << OutboundMessageRejected.new(id, msg.term, e)
-            else
-              observations << OutboundMessageAccepted.new(id, msg.term)
-            end
-          end
-        end
-
-        if spec.renew
-          Log.trace { "#{id}: closed, renew=true, unavailable" }
-          observations << ClientUnavailable.new(id)
-        else
-          Log.trace { "#{id}: closed, renew=true, down" }
-          observations << ClientDn.new(id, "connection closed")
+          yield socket, msg
         end
       rescue e : IO::Error
-        if spec.renew
-          Log.trace { "#{id}: crashed, renew=true, unavailable" }
-          observations << ClientUnavailable.new(id)
-        else
-          Log.trace { "#{id}: crashed, renew=true, down" }
-          observations << ClientDn.new(id, e.message || "connection error")
-        end
       rescue e : Exception
         Log.error(exception: e) { "#{id}: uncaught exception" }
         observations << ClientDn.new(id, e.message || "connection closed due to an implementation error")
+        return
       ensure
         # This should close the rxloop.
         socket.close rescue nil
         # Wait for it (or not if it's already closed or if it crashed).
         rx.wait
       end
+
+      if spec.renew
+        Log.trace { "#{id}: closed or crashed, renew=true, unavailable" }
+        observations << ClientUnavailable.new(id)
+      else
+        Log.trace { "#{id}: closed or crashed, renew=false, down" }
+        observations << ClientDn.new(id, e.try(&.message) || "connection closed")
+      end
     end
 
-    def self.spawn(observations : AtomicQueue(Observation), spec : SocketSpec, attempt : UInt32 = 0u32) : StreamClientEntity
+    private def self.msgloop(id : EntityId, control : ControlQueue, spec : SocketSpec, observations : AtomicQueue) : Nil
+      msgloop(id, control, spec, observations) do |socket, msg|
+        case msg
+        in RxStarted
+        in RxStopped, DismissMessage
+          raise IO::EOFError.new
+        in RxCrashed
+          raise msg.cause
+        in RxInboundAccepted
+          observations << ClientInboundAccepted.new(id, msg.term)
+        in RxInboundRejected
+          observations << ClientInboundRejected.new(id, msg.cause.message || "inbound decode error")
+        in OutboundMessageBatch
+          msg.terms.each do |term|
+            case socket
+            when HTTP::WebSocket
+              socket.stream do |dst|
+                spec.encoder.format.encode(dst, term)
+              end
+            else
+              NetFramer.encode(socket) do |dst|
+                spec.encoder.format.encode(dst, term)
+              end
+            end
+
+            observations << ClientOutboundAccepted.new(id, term)
+          rescue e : Net::Format::EncodeError
+            observations << ClientOutboundRejected.new(id, term, e.message || "outbound encode error")
+            # Re-raise as IO::Error. This will in turn close the underlying socket and
+            # terminate the client. We are this harsh because we can't keep sending
+            # outbound messages after the encoder has failed: we may be hanging off
+            # of a partial write, so if we send more outbound messages, we'll break
+            # everything completely.
+            raise IO::Error.new("outbound encode error")
+          end
+
+          observations << ClientReady.new(id)
+        end
+      end
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), spec : SocketSpec, attempt : UInt32 = 0u32) : StreamClientMachine
       id = EntityId.new
       control = ControlQueue.new
 
       dismissal = WaitGroup.new
-      dismissal.spawn(name: "(Worldboard) StreamClientEntity") do
+      dismissal.spawn(name: "(Worldboard) StreamClientMachine") do
         msgloop(id, control, spec, observations)
       end
 
       new(id, control, dismissal, spec, attempt)
     end
 
+    def readout : Term
+      case state = @state
+      in Connecting, Cooldown
+        Term.of(:connecting)
+      in Up
+        Term.of(:up)
+      in Dn
+        Term.of(:dn, state.detail)
+      in Busy
+        Term.of(:busy)
+      end
+    end
+
     def pending? : Bool
-      true # Sockets can receive stuff at any moment
+      true # Sockets can receive stuff any moment
     end
 
     def deadline? : Time::Instant?
@@ -350,7 +379,7 @@ class ::Ww::Rack::Worldboard
       return self unless cooldown = @state.as?(Cooldown)
       return self unless cooldown.finished?
 
-      StreamClientEntity.spawn(observations, @spec, cooldown.attempt + 1)
+      StreamClientMachine.spawn(observations, @spec, cooldown.attempt + 1)
     end
 
     def dismiss : WaitGroup
@@ -359,27 +388,21 @@ class ::Ww::Rack::Worldboard
     end
 
     def rewrite(observation : ClientUp) : Entity?
-      unless @id == observation.id
-        return self
-      end
+      return self unless @id == observation.id
 
       @state = Up.new
       self
     end
 
     def rewrite(observation : ClientDn) : Entity?
-      unless @id == observation.id
-        return self
-      end
+      return self unless @id == observation.id
 
       @state = Dn.new(observation.detail)
       self
     end
 
     def rewrite(observation : ClientUnavailable) : Entity?
-      unless @id == observation.id
-        return self
-      end
+      return self unless @id == observation.id
 
       if connecting = @state.as?(Connecting)
         @state = Cooldown.new(connecting.attempt, @rng)
@@ -390,12 +413,41 @@ class ::Ww::Rack::Worldboard
       nil
     end
 
+    def rewrite(observation : ClientReady) : Entity?
+      return self unless @id == observation.id
+
+      assert @state.is_a?(Busy)
+      @state = Up.new
+
+      self
+    end
+
+    def rewrite(observation : ClientOutboundRejected) : Entity?
+      return self unless @id == observation.id
+
+      @rejected_messages << observation.message
+      self
+    end
+
     def rewrite(observation : Observation) : Entity?
       self
     end
 
-    def send(term : Term) : Nil
-      @control << OutboundMessage.new(term)
+    def step(messages : Set(Term), outstanding_messages : Set(Term)) : Nil
+      # Forget messages that the circuit got rid of.
+      @rejected_messages &= messages
+
+      # Don't execute accepted and rejected messages.
+      outstanding_messages -= @rejected_messages
+      return if outstanding_messages.empty?
+
+      # TODO: Right now, we don't add or remove messages to the batch that is
+      # already running. Instead, we wait until the batch finishes. Thus we only
+      # need to handle added messages. This is a very naive implementation.
+      return unless @state.is_a?(Up)
+
+      @control << OutboundMessageBatch.new(outstanding_messages)
+      @state = Busy.new
     end
   end
 end
