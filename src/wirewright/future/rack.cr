@@ -2726,8 +2726,8 @@ module ::Ww::Rack
 
   defcase Fs,
     original : Term,
-    query : Term,
-    reply : Term,
+    command : Term,
+    response : Term,
     includes: {IGnd}
 
   class Fs
@@ -2735,13 +2735,77 @@ module ::Ww::Rack
       NodeSignature::SigFs
     end
 
+    module Submission
+      alias Any = None | Some
+
+      defrecord None, fs : NodeRef(Fs)
+      defrecord Some, fs : NodeRef(Fs), command : Place::Occupied, response : Place::Empty
+    end
+
+    def self.advance(epoch : ContextEpoch, hg : Hypergraph, txns : Array(Txn)) : Nil
+      overview = {} of Worldboard::FsMachine => Array(Submission::Any)
+      overview.compare_by_identity
+
+      hg.each(Fs) do |fs|
+        machine = epoch.worldboard.single?(Worldboard::FsMachine)
+        machine ||= epoch.worldboard.spawn(Worldboard::FsMachine)
+
+        submission = pass do
+          next unless command = hg.occupied_place?(fs.addr, fs.node.command)
+          next unless response = hg.empty_place?(fs.addr, fs.node.response)
+
+          Submission::Some.new(fs, command, response)
+        end
+        submission ||= Submission::None.new(fs)
+
+        submissions = overview.put_if_absent(machine) { [] of Submission::Any }
+        submissions << submission
+      end
+
+      overview.each do |machine, submissions|
+        observations = epoch.worldboard.observations(Worldboard::FsResponse, id: machine.id)
+
+        commands = Set(Term).new
+
+        submissions.each do |submission|
+          next unless submission.is_a?(Submission::Some)
+          next if observations.any? { |observation| observation.command == submission.command.value }
+
+          commands << submission.command.value
+        end
+
+        machine.step(commands)
+
+        submissions.each do |submission|
+          readout = machine.readout
+
+          reply = Rack.txn
+
+          pass do
+            next unless submission.is_a?(Submission::Some)
+            next unless observation = observations.find { |observation| observation.command == submission.command.value }
+
+            reply = Rack.txn(
+              submission.command.write(Term.rep),
+              submission.response.write(Term.rep(observation.response)),
+            )
+          end
+
+          txns << Rack.txn(
+            Rack.txn(submission.fs, {2, readout}),
+            reply,
+          )
+        end
+      end
+    end
+
     def merge_policy : MergePolicy
       MergeDiff.new(0u32)
     end
 
     def each_edge(& : Term ->) : Nil
-      yield query
-      yield reply
+      yield command
+      yield response
     end
   end
 
@@ -3597,6 +3661,70 @@ module ::Ww::Rack
 
     def self.signature : NodeSignature
       NodeSignature::SigDatabase
+    end
+
+    module Submission
+      alias Any = None | Some
+
+      defrecord None, db : NodeRef(Database)
+      defrecord Some, db : NodeRef(Database), stmt : Place::Occupied, response : Place::Empty
+    end
+
+    def self.advance(epoch : ContextEpoch, hg : Hypergraph, txns : Array(Txn)) : Nil
+      overview = {} of Worldboard::DatabaseMachine => Array(Submission::Any)
+      overview.compare_by_identity
+
+      hg.each(Database) do |db|
+        machine = epoch.worldboard.single?(Worldboard::DatabaseMachine)
+        machine ||= epoch.worldboard.spawn(Worldboard::DatabaseMachine, db.node.uri)
+
+        submission = pass do
+          next unless stmt = hg.occupied_place?(db.addr, db.node.stmt)
+          next unless response = hg.empty_place?(db.addr, db.node.response)
+
+          Submission::Some.new(db, stmt, response)
+        end
+        submission ||= Submission::None.new(db)
+
+        submissions = overview.put_if_absent(machine) { [] of Submission::Any }
+        submissions << submission
+      end
+
+      overview.each do |machine, submissions|
+        observations = epoch.worldboard.observations(Worldboard::DatabaseResult, id: machine.id)
+
+        stmts = Set(Term).new
+
+        submissions.each do |submission|
+          next unless submission.is_a?(Submission::Some)
+          next if observations.any? { |observation| observation.stmt == submission.stmt.value }
+
+          stmts << submission.stmt.value
+        end
+
+        machine.step(stmts)
+
+        submissions.each do |submission|
+          readout = machine.readout
+
+          reply = Rack.txn
+
+          pass do
+            next unless submission.is_a?(Submission::Some)
+            next unless observation = observations.find { |observation| observation.stmt == submission.stmt.value }
+
+            reply = Rack.txn(
+              submission.stmt.write(Term.rep),
+              submission.response.write(Term.rep(observation.result)),
+            )
+          end
+
+          txns << Rack.txn(
+            Rack.txn(submission.db, {2, readout}),
+            reply,
+          )
+        end
+      end
     end
 
     def merge_policy : MergePolicy
@@ -5216,10 +5344,10 @@ module ::Ww::Rack
       #   - starting
       #   - executing
       #   - ready
-      matchpi %{[fs (@query_ -> @reply_) _?]} do
+      matchpi %{[fs (@command_ -> @response_) _?]} do
         continue if recognizer.editing?(original)
 
-        Fs.new(original, query, reply)
+        Fs.new(original, command, response)
       end
 
       matchpi %{[sequencer periodQ_ _*]} do
@@ -5609,29 +5737,26 @@ module ::Ww::Rack
       # Allow the circuit to use an errorless `dn` to disable the socket. Also
       # ignore clients that are currently down for other reasons.
       matchpi(
-        %{[client (_ -> _ -> _) dn]},
-        %{[client (_ -> _ -> _) (dn _string)]},
+        %{[client [_ -> _ -> _] dn]},
+        %{[client [_ -> _ -> _] (dn _string)]},
       ) do
         Inert.new(original)
       end
 
-      matchpi %{[client (encoderQ_ -> transportQ_ -> decoderQ_) _?]} do
+      matchpi %{[client (encoderQ_ -> transportQ_ -> decoderQ_ ⍊ policy: (%optional clog policyQ_)) _?]} do
         transport = Net::SocketClient.transport?(transportQ) ||
                     Net::HttpClient.transport?(transportQ)
 
         continue if transport.nil?
         continue unless encoder = Net::Format.encoder?(encoderQ)
         continue unless decoder = Net::Format.decoder?(decoderQ)
-
-        sending = Term.matchpiT?(original, %{[_ _ (sending digest_string)]}) do
-          digest
-        end
+        continue unless policy = Net::Format.policy?(policyQ)
 
         case transport
         in Net::SocketClient::Transport
-          Net::SocketClient.new(original, encoder, transport, decoder, sending)
+          Net::SocketClient.new(original, encoder, transport, decoder, policy)
         in Net::HttpClient::Transport
-          Net::HttpClient.new(original, encoder, transport, decoder, sending)
+          Net::HttpClient.new(original, encoder, transport, decoder, policy)
         end
       end
 
@@ -7560,42 +7685,7 @@ module ::Ww::Rack
       txns << EdgeTemplate.writeback(hg, situated, reply)
     end
 
-    hg.each(Fs) do |fs|
-      # We initialize the Fs regardless of whether there is a statement.
-
-      unless fs_entity = epoch.worldboard.single?(Worldboard::FsEntity)
-        fs_entity = epoch.worldboard.spawn(Worldboard::FsEntity)
-      end
-
-      case state = fs_entity.state
-      in Worldboard::FsEntity::Starting
-        txns << txn(fs, {2, :starting})
-        next
-      in Worldboard::FsEntity::Up
-        query = hg.occupied_place?(fs.addr, fs.node.query)
-        reply = hg.empty_place?(fs.addr, fs.node.reply)
-
-        if query.nil? || reply.nil?
-          txns << txn(fs, {2, :ready})
-          next
-        end
-
-        txns << txn(fs, {2, :executing})
-      end
-
-      unless cmd_entity = epoch.worldboard.single?(Worldboard::FsCommandEntity, fs: fs_entity.id, query: query.value)
-        epoch.worldboard.spawn(Worldboard::FsCommandEntity, fs_entity.id, query.value)
-        next
-      end
-
-      next unless result = cmd_entity.reply?
-
-      txns << txn(
-        txn(fs, {2, :ready}),
-        query.write(Term.rep),
-        reply.write(Term.rep(result)),
-      )
-    end
+    Fs.advance(epoch, hg, txns)
 
     hg.each(Timing::Sequencer) do |sequencer|
       # Maintain a set of active periods. Note that it *is* possible to get these from
@@ -7839,234 +7929,147 @@ module ::Ww::Rack
       txns << txn(path_report, {2, cwd})
     end
 
-    hg.each(Database) do |db|
-      # We initialize the DatabaseEntity regardless of whether there is a statement.
+    Database.advance(epoch, hg, txns)
 
-      unless db_entity = epoch.worldboard.single?(Worldboard::DatabaseEntity, uri: db.node.uri)
-        epoch.worldboard.spawn(Worldboard::DatabaseEntity, db.node.uri)
-        txns << txn(db, {2, :connecting})
-        next
-      end
+    # hg.each(Net::SocketClient) do |client|
+    #   node = client.node
 
-      case state = db_entity.state
-      in Worldboard::DatabaseEntity::Pending
-        txns << txn(db, {2, :connecting})
-        next
-      in Worldboard::DatabaseEntity::Dn
-        txns << txn(db, {2, {:dn, state.detail}})
-        next
-      in Worldboard::DatabaseEntity::Up
-        stmt = hg.occupied_place?(db.addr, db.node.stmt)
-        response = hg.empty_place?(db.addr, db.node.response)
+    #   next unless dst = hg.occupied_place?(client.addr, node.decoder.edge)
+    #   next unless dstq = dst.value.as_d?
 
-        if stmt.nil? || response.nil?
-          txns << txn(db, {2, :up})
-          next
-        end
+    #   case transport = node.transport
+    #   in Net::SocketClient::TcpTransport
+    #     conn = Worldboard::TcpConn.new(transport.host, transport.port)
+    #   in Net::SocketClient::UnixTransport
+    #     conn = Worldboard::UnixConn.new(transport.path)
+    #   in Net::SocketClient::WsTransport
+    #     conn = Worldboard::WsConn.new(transport.host, transport.port, transport.path)
+    #   in Net::SocketClient::WssTransport
+    #     conn = Worldboard::WssConn.new(transport.host, transport.port, transport.path)
+    #   end
 
-        # Distinguish between with-running/scheduled-statement kind of up and
-        # ready-for-next-statement kind of up.
-        txns << txn(db, {2, :executing})
-      end
+    #   case key = transport.key
+    #   in Term
+    #   in Net::EdgeKey
+    #     next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
+    #   end
 
-      unless stmt_entity = epoch.worldboard.single?(Worldboard::DatabaseStmtEntity, db: db_entity.id, stmt: stmt.value)
-        epoch.worldboard.spawn(Worldboard::DatabaseStmtEntity, db_entity.id, stmt.value)
-        next
-      end
+    #   spec = Worldboard::SocketSpec.new(conn, key, transport.renew, node.encoder, node.decoder)
 
-      next unless result = stmt_entity.result?
+    #   case transport.link
+    #   in Net::HandoffLink
+    #     raise "handoff client"
+    #   in Net::StreamLink
+    #     entity = epoch.worldboard.single?(Worldboard::StreamClientEntity, spec: spec)
+    #     entity ||= epoch.worldboard.spawn(Worldboard::StreamClientEntity, spec)
+    #   end
 
-      txns << txn(
-        txn(db, {2, :up}),
-        stmt.write(Term.rep),
-        response.write(Term.rep(result)),
-      )
-    end
+    #   # FIXME: we should not use `next`s here, since that would lead to
+    #   # loss of messages!!!
+    #   case state = entity.state
+    #   in Worldboard::StreamClientEntity::Connecting,
+    #      Worldboard::Cooldown
+    #     txns << txn(client, {2, :connecting})
+    #     next
+    #   in Worldboard::StreamClientEntity::Dn
+    #     txns << txn(client, {2, {:dn, state.detail}})
+    #     next
+    #   in Worldboard::StreamClientEntity::Up
+    #   end
 
-    hg.each(Net::SocketClient) do |client|
-      node = client.node
+    #   src = hg.occupied_place?(client.addr, node.encoder.edge)
 
-      next unless dst = hg.occupied_place?(client.addr, node.decoder.dst)
-      next unless dstq = dst.value.as_d?
+    #   # Initiate a message send, if possible.
+    #   #
+    #   # NOTE: If they replace M0 in @src with M1 in-place, the M0 will still
+    #   # likely be delivered, though we would rather not give any public
+    #   # guarantees.
+    #   pass do
+    #     next if src.nil?
 
-      case transport = node.transport
-      in Net::SocketClient::TcpTransport
-        conn = Worldboard::TcpConn.new(transport.host, transport.port)
-      in Net::SocketClient::UnixTransport
-        conn = Worldboard::UnixConn.new(transport.path)
-      in Net::SocketClient::WsTransport
-        conn = Worldboard::WsConn.new(transport.host, transport.port, transport.path)
-      in Net::SocketClient::WssTransport
-        conn = Worldboard::WssConn.new(transport.host, transport.port, transport.path)
-      end
+    #     digest = Term.digest(src.value)
+    #     next if digest == client.node.sending?
 
-      case key = transport.key
-      in Term
-      in Net::EdgeKey
-        next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
-      end
+    #     entity.send(src.value)
 
-      spec = Worldboard::SocketSpec.new(conn, key, transport.renew, node.encoder, node.decoder)
+    #     txns << txn(client, {2, {:sending, digest}})
+    #     next
+    #   end
 
-      case transport.link
-      in Net::CallLink
-        raise "call client"
-      in Net::HandoffLink
-        raise "handoff client"
-      in Net::StreamLink
-        entity = epoch.worldboard.single?(Worldboard::StreamClientEntity, spec: spec)
-        entity ||= epoch.worldboard.spawn(Worldboard::StreamClientEntity, spec)
-      end
+    #   mod = [] of Txn
 
-      # FIXME: we should not use `next`s here, since that would lead to
-      # loss of messages!!!
-      case state = entity.state
-      in Worldboard::StreamClientEntity::Connecting,
-         Worldboard::ClientCooldown
-        txns << txn(client, {2, :connecting})
-        next
-      in Worldboard::StreamClientEntity::Dn
-        txns << txn(client, {2, {:dn, state.detail}})
-        next
-      in Worldboard::StreamClientEntity::Up
-      end
+    #   # Handle source-side observations.
+    #   pass do
+    #     if src.nil?
+    #       mod << txn(client, {2, :up})
+    #       next
+    #     end
 
-      src = hg.occupied_place?(client.addr, node.encoder.src)
+    #     srcO = epoch.worldboard.observation?(
+    #       Worldboard::OutboundMessageAccepted,
+    #       Worldboard::OutboundMessageRejected,
+    #       id: entity.id,
+    #       message: src.value,
+    #     )
 
-      # Initiate a message send, if possible.
-      #
-      # NOTE: If they replace M0 in @src with M1 in-place, the M0 will still
-      # likely be delivered, though we would rather not give any public
-      # guarantees.
-      pass do
-        next if src.nil?
+    #     case srcO
+    #     in Nil
+    #     in Worldboard::OutboundMessageAccepted
+    #       mod << src.write(Term.rep)
+    #       mod << txn(client, {2, :up})
+    #     in Worldboard::OutboundMessageRejected
+    #       case node.encoder.policy
+    #       in .clog?
+    #       in .discard?
+    #         mod << src.write(Term.rep)
+    #         mod << txn(client, {2, :up})
+    #       end
+    #     end
+    #   end
 
-        digest = Term.digest(src.value)
-        next if digest == client.node.sending?
+    #   # Handle destination-side observations.
+    #   pass do
+    #     next unless dst
 
-        entity.send(src.value)
+    #     dstOs = epoch.worldboard.observations(
+    #       Worldboard::ClientInboundAccepted,
+    #       Worldboard::ClientInboundRejected,
+    #       id: entity.id,
+    #     )
 
-        txns << txn(client, {2, {:sending, digest}})
-        next
-      end
+    #     next if dstOs.empty?
 
-      mod = [] of Txn
+    #     dstOs.each do |dstO|
+    #       case dstO
+    #       in Worldboard::ClientInboundAccepted
+    #         case node.decoder.policy
+    #         in .discard?
+    #           term = dstO.message
+    #         in .wrap?
+    #           term = Term.of(:ok, dstO.message)
+    #         in .close?
+    #           raise "not handled"
+    #         end
+    #         dstq = dstq.append(term)
+    #       in Worldboard::ClientInboundRejected
+    #         case node.decoder.policy
+    #         in .discard?
+    #         in .wrap?
+    #           term = Term.of(:err, dstO.cause.message || "inbound message rejected")
+    #           dstq = dstq.append(term)
+    #         in .close?
+    #           raise "not handled"
+    #         end
+    #       end
+    #     end
 
-      # Handle source-side observations.
-      pass do
-        if src.nil?
-          mod << txn(client, {2, :up})
-          next
-        end
+    #     mod << dst.write(Term.rep_of(dstq))
+    #   end
 
-        srcO = epoch.worldboard.observation?(
-          Worldboard::OutboundMessageAccepted,
-          Worldboard::OutboundMessageRejected,
-          id: entity.id,
-          message: src.value,
-        )
+    #   txns << txn(mod)
+    # end
 
-        case srcO
-        in Nil
-        in Worldboard::OutboundMessageAccepted
-          mod << src.write(Term.rep)
-          mod << txn(client, {2, :up})
-        in Worldboard::OutboundMessageRejected
-          case node.encoder.policy
-          in .clog?
-          in .discard?
-            mod << src.write(Term.rep)
-            mod << txn(client, {2, :up})
-          end
-        end
-      end
-
-      # Handle destination-side observations.
-      pass do
-        next unless dst
-
-        dstOs = epoch.worldboard.observations(
-          Worldboard::ClientInboundAccepted,
-          Worldboard::ClientInboundRejected,
-          id: entity.id,
-        )
-
-        next if dstOs.empty?
-
-        dstOs.each do |dstO|
-          case dstO
-          in Worldboard::ClientInboundAccepted
-            case node.decoder.policy
-            in .discard?
-              term = dstO.message
-            in .wrap?
-              term = Term.of(:ok, dstO.message)
-            end
-            dstq = dstq.append(term)
-          in Worldboard::ClientInboundRejected
-            case node.decoder.policy
-            in .discard?
-            in .wrap?
-              term = Term.of(:err, dstO.cause.message || "inbound message rejected")
-              dstq = dstq.append(term)
-            end
-          end
-        end
-
-        mod << dst.write(Term.rep_of(dstq))
-      end
-
-      txns << txn(mod)
-    end
-
-    hg.each(Net::HttpClient) do |client|
-      node = client.node
-
-      case transport = node.transport
-      in Net::HttpClient::HttpTransport
-        conn = Worldboard::HttpConn.new(transport.host, transport.port)
-      in Net::HttpClient::HttpsTransport
-        conn = Worldboard::HttpsConn.new(transport.host, transport.port)
-      end
-
-      case key = transport.key
-      in Term
-      in Net::EdgeKey
-        next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
-      end
-
-      spec = Worldboard::HttpSpec.new(conn, key, node.encoder, node.decoder)
-
-      entity = epoch.worldboard.single?(Worldboard::HttpClientEntity, spec: spec)
-      entity ||= epoch.worldboard.spawn(Worldboard::HttpClientEntity, spec)
-
-      # FIXME: we should not use `next`s here, since that would lead to
-      # loss of responses!!!
-      case state = entity.state
-      in Worldboard::HttpClientEntity::Connecting,
-         Worldboard::ClientCooldown
-        txns << txn(client, {2, :connecting})
-        next
-      in Worldboard::HttpClientEntity::Dn
-        txns << txn(client, {2, {:dn, state.detail}})
-        next
-      in Worldboard::HttpClientEntity::Up
-      end
-
-      src = hg.occupied_place?(client.addr, node.encoder.src)
-
-      # Initiate a request, if possible.
-      pass do
-        next if src.nil?
-
-        digest = Term.digest(src.value)
-        next if digest == node.sending?
-
-        entity.send(src.value)
-
-        txns << txn(client, {2, {:sending, digest}})
-      end
-    end
+    Net::HttpClient.advance(epoch, hg, txns)
   end
 
   # Performs one _t_ermspace _step_ on *world*. Returns the resulting world.
@@ -9891,10 +9894,11 @@ class Ww::Rack::Worldboard
   alias Observation = PathService::Notification | HTTPService::Notification |
                       ResourceResponseChanged | ResourceLost | PathReadingChanged |
                       PathReadingLost | PathReportChanged | PathReportLost | DatabaseUp |
-                      DatabaseDn | DatabaseLost | DatabaseStmtResult | Spawned | Dismissed |
-                      FsUp | FsLost | FsReply | ClientUp | ClientDn | ClientUnavailable |
-                      OutboundMessageAccepted | OutboundMessageRejected | ClientInboundAccepted |
-                      ClientInboundRejected | OutboundRequestRejected | OutboundRequestAccepted
+                      DatabaseDn | DatabaseReady | DatabaseLost | DatabaseResult | Spawned | Dismissed |
+                      FsUp | FsLost | FsResponse | FsReady | ClientUp | ClientDn | ClientUnavailable |
+                      ClientReady | OutboundMessageAccepted | OutboundMessageRejected |
+                      ClientInboundAccepted | ClientInboundRejected | ClientRequestCompleted |
+                      ClientRequestRejected
 
   defrecord ResourceResponseChanged, id : EntityId, response : Term
   defrecord ResourceLost, id : EntityId
@@ -9906,13 +9910,15 @@ class Ww::Rack::Worldboard
   defrecord PathReportLost, id : EntityId
 
   defrecord DatabaseUp, id : EntityId
+  defrecord DatabaseReady, id : EntityId
   defrecord DatabaseDn, id : EntityId, detail : String
   defrecord DatabaseLost, id : EntityId
-  defrecord DatabaseStmtResult, id : EntityId, stmt : Term, result : Term
+  defrecord DatabaseResult, id : EntityId, stmt : Term, result : Term
 
   defrecord FsUp, id : EntityId
+  defrecord FsReady, id : EntityId
   defrecord FsLost, id : EntityId
-  defrecord FsReply, id : EntityId, query : Term, reply : Term
+  defrecord FsResponse, id : EntityId, command : Term, response : Term
 
   defrecord Spawned, entity : Entity
   defrecord Dismissed, entity : Entity
@@ -9920,24 +9926,24 @@ class Ww::Rack::Worldboard
   defrecord ClientUp, id : EntityId
   defrecord ClientDn, id : EntityId, detail : String
   defrecord ClientUnavailable, id : EntityId
+  defrecord ClientReady, id : EntityId
 
   defrecord OutboundMessageAccepted, id : EntityId, message : Term
   defrecord OutboundMessageRejected, id : EntityId, message : Term, cause : Net::Format::EncodeError
 
-  defrecord OutboundRequestAccepted, id : EntityId, request : Term, response : Term
-  defrecord OutboundRequestRejected, id : EntityId, request : Term, detail : String
-
   defrecord ClientInboundAccepted, id : EntityId, message : Term
   defrecord ClientInboundRejected, id : EntityId, cause : Net::Format::DecodeError
+
+  defrecord ClientRequestCompleted, id : EntityId, request : Term, response : Term
+  defrecord ClientRequestRejected, id : EntityId, request : Term, detail : String
 end
 
 # entity
 
 class Ww::Rack::Worldboard
   # FIXME: module?
-  alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseEntity |
-                 DatabaseStmtEntity | FsEntity | FsCommandEntity | StreamClientEntity |
-                 HttpClientEntity
+  alias Entity = ResourceEntity | PathReadingEntity | PathReportEntity | DatabaseMachine |
+                 FsMachine | StreamClientEntity | HttpClientMachine
 
   struct EntityId
     # :nodoc:
@@ -10537,16 +10543,17 @@ class SQLite3::ResultSet
 end
 
 class Ww::Rack::Worldboard
-  class DatabaseEntity
-    alias ControlQueue = BlockingQueue(StmtMessage | DismissMessage)
+  class DatabaseMachine
+    alias ControlQueue = BlockingQueue(StmtBatch | DismissMessage)
 
-    defrecord StmtMessage, stmt : Term
+    defrecord StmtBatch, stmts : Set(Term)
 
-    alias State = Up | Dn | Pending
+    alias State = Up | Dn | Starting | Busy
 
-    defrecord Up, running : Set(Term)
+    defrecord Up
     defrecord Dn, detail : String
-    defrecord Pending
+    defrecord Starting
+    defrecord Busy
 
     getter id : EntityId
     getter uri : URI
@@ -10554,7 +10561,7 @@ class Ww::Rack::Worldboard
 
     # :nodoc:
     def initialize(@id : EntityId, @uri, @control : ControlQueue, @dismissal : WaitGroup)
-      @state = Pending.new
+      @state = Starting.new
     end
 
     private def self.msgloop(id : EntityId, uri : URI, control : ControlQueue, observations : AtomicQueue) : Nil
@@ -10568,18 +10575,25 @@ class Ww::Rack::Worldboard
       observations << DatabaseUp.new(id)
 
       begin
-        loop do
-          case msg = control.shift
-          in StmtMessage
-            execute(id, db, msg.stmt, observations)
-          in DismissMessage
-            return # Closed
+        begin
+          loop do
+            case msg = control.shift
+            in StmtBatch
+              msg.stmts.each do |stmt|
+                execute(id, db, stmt, observations)
+              end
+
+              observations << DatabaseReady.new(id)
+            in DismissMessage
+              return # Closed
+            end
           end
+        rescue e : DB::Error | ArgumentError
         end
-      rescue e : DB::Error | ArgumentError
-        observations << DatabaseDn.new(id, e.message || "internal error") # (keeps database, doesn't reconnect)
-      else
+
         observations << DatabaseLost.new(id) # (removes database, possibly reconnects)
+      rescue e : Exception
+        observations << DatabaseDn.new(id, e.message || "internal error") # (keeps database, doesn't reconnect)
       ensure
         db.close rescue nil
       end
@@ -10716,7 +10730,7 @@ class Ww::Rack::Worldboard
       end
       result ||= Term.of(:err, "unrecognized statement")
 
-      observations << DatabaseStmtResult.new(id, stmtQ, result)
+      observations << DatabaseResult.new(id, stmtQ, result)
     end
 
     # Runs *stmt* against *db*. Blocks until completion.
@@ -10745,24 +10759,30 @@ class Ww::Rack::Worldboard
       Term.of(:err, e.message || "internal error")
     end
 
-    def self.spawn(observations : AtomicQueue(Observation), uri : URI) : DatabaseEntity
+    def self.spawn(observations : AtomicQueue(Observation), uri : URI) : DatabaseMachine
       id = EntityId.new
       control = ControlQueue.new
 
       dismissal = WaitGroup.new
-      dismissal.spawn(name: "(Worldboard) DatabaseEntity(#{uri})") do
+      dismissal.spawn(name: "(Worldboard) DatabaseMachine(#{uri})") do
         msgloop(id, uri, control, observations)
       end
 
       new(id, uri, control, dismissal)
     end
 
+    def readout : Term
+      case @state
+      in Up       then Term.of(:up)
+      in Dn       then Term.of(:dn)
+      in Busy     then Term.of(:busy)
+      in Starting then Term.of(:starting)
+      end
+    end
+
     # `db` nodes don't generally prevent the circuit from terminating.
     def pending? : Bool
-      return true if @state.is_a?(Pending)
-      return false unless up = @state.as?(Up)
-
-      up.running.present?
+      !@state.is_a?(Up)
     end
 
     def deadline? : Time::Instant?
@@ -10783,7 +10803,7 @@ class Ww::Rack::Worldboard
         return self
       end
 
-      @state = Up.new(running: Set(Term).new)
+      @state = Up.new
       self
     end
 
@@ -10806,107 +10826,38 @@ class Ww::Rack::Worldboard
       nil # delete entity
     end
 
-    def rewrite(observation : Spawned) : Entity?
-      return self unless entity = observation.entity.as?(DatabaseStmtEntity)
-      return self unless entity.db == @id
+    def rewrite(observation : DatabaseReady) : Entity?
+      return self unless @id == observation.id
 
-      return self unless up = @state.as?(Up)
-      return self unless up.running.add?(entity.stmt)
-
-      @control << StmtMessage.new(entity.stmt)
-      self
-    end
-
-    # NOTE: When a DatabaseStmtEntity is dismissed, we simply wait for it to complete,
-    # and delete it through the following.
-
-    def rewrite(observation : DatabaseStmtResult) : Entity?
-      return self unless observation.id == @id
-
-      return self unless up = @state.as?(Up)
-      return self unless up.running.delete(observation.stmt)
-
+      @state = Up.new
       self
     end
 
     def rewrite(observation : Observation) : Entity?
       self
     end
-  end
 
-  class DatabaseStmtEntity
-    getter db : EntityId
-    getter stmt : Term
-    getter? result : Term?
+    def step(stmts : Set(Term)) : Nil
+      return if stmts.empty?
+      return unless @state.is_a?(Up)
 
-    # :nodoc:
-    def initialize(@db, @stmt)
-    end
-
-    def self.spawn(observations : AtomicQueue(Observation), db : EntityId, stmt : Term)
-      new(db, stmt)
-    end
-
-    def pending? : Bool
-      true
-    end
-
-    def deadline? : Time::Instant?
-    end
-
-    def dismiss : WaitGroup
-      WaitGroup.new(0)
-    end
-
-    def turnover(observations : AtomicQueue) : Entity
-      self
-    end
-
-    def rewrite(observation : DatabaseStmtResult) : Entity?
-      unless {@db, @stmt} == {observation.id, observation.stmt}
-        return self
-      end
-
-      @result = observation.result
-      self
-    end
-
-    def rewrite(observation : DatabaseUp) : Entity?
-      unless @db == observation.id
-        return self
-      end
-
-      # When the database spins up (and assuming that for some reason the statement
-      # was created before the database...), we take the easy way and just re-create
-      # the statement so the database sees it being spawned and sends it to
-      # the database fiber.
-      nil
-    end
-
-    def rewrite(observation : DatabaseDn | DatabaseLost) : Entity?
-      unless @db == observation.id
-        return self
-      end
-
-      nil # delete entity
-    end
-
-    def rewrite(observation : Observation) : Entity?
-      self
+      @control << StmtBatch.new(stmts)
+      @state = Busy.new
     end
   end
 end
 
 class ::Ww::Rack::Worldboard
-  class FsEntity
-    alias ControlQueue = BlockingQueue(RequestMessage | DismissMessage)
+  class FsMachine
+    alias ControlQueue = BlockingQueue(CommandBatch | DismissMessage)
 
-    defrecord RequestMessage, request : Term
+    defrecord CommandBatch, commands : Set(Term)
 
-    alias State = Up | Starting
+    alias State = Up | Starting | Busy
 
     defrecord Starting
     defrecord Up
+    defrecord Busy
 
     getter id : EntityId
     getter state : State
@@ -10924,13 +10875,17 @@ class ::Ww::Rack::Worldboard
           case msg = control.shift
           in DismissMessage
             return # Closed
-          in RequestMessage
-            reply = Err.new("invalid request")
-            if request = request?(msg.request)
-              reply = execute(request)
+          in CommandBatch
+            msg.commands.each do |commandQ|
+              response = Err.new("invalid command")
+              if command = command?(commandQ)
+                response = execute(command)
+              end
+
+              observations << FsResponse.new(id, commandQ, transcribe(response))
             end
 
-            observations << FsReply.new(id, msg.request, transcribe(reply))
+            observations << FsReady.new(id)
           end
         end
       ensure
@@ -10938,7 +10893,7 @@ class ::Ww::Rack::Worldboard
       end
     end
 
-    alias Request = CreateFile | CreateDir | CreateDirIfMissing | DeleteFile | DeleteFileIfExists |
+    alias Command = CreateFile | CreateDir | CreateDirIfMissing | DeleteFile | DeleteFileIfExists |
                     DeleteDir | DeleteDirIfExists | Move | CreateTmpFile | OverwriteFile | AppendFile |
                     ReadTextFile | ReadBinaryFile
 
@@ -10956,13 +10911,13 @@ class ::Ww::Rack::Worldboard
     defrecord ReadTextFile, path : NormalPath
     defrecord ReadBinaryFile, path : NormalPath
 
-    def self.request?(term : Term) : Request?
-      # |@ rack.fs.request
+    def self.command?(term : Term) : Command?
+      # |@ rack.fs.command
       #
       # |@summary
-      # Requests that you can make to the file system.
+      # Commands to the file system.
       Term.case(term) do
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [create file path_string]
@@ -10974,7 +10929,7 @@ class ::Ww::Rack::Worldboard
           CreateFile.new(path)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [create dir path_string]
@@ -10986,7 +10941,7 @@ class ::Ww::Rack::Worldboard
           CreateDir.new(path)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [create dir if missing path_string]
@@ -10997,7 +10952,7 @@ class ::Ww::Rack::Worldboard
           CreateDirIfMissing.new(path)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [delete file path_string]
@@ -11009,7 +10964,7 @@ class ::Ww::Rack::Worldboard
           DeleteFile.new(path)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [delete file if exists path_string]
@@ -11020,7 +10975,7 @@ class ::Ww::Rack::Worldboard
           DeleteFileIfExists.new(path)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # (delete dir path_string ⍊ recursive⋮ false)
@@ -11035,7 +10990,7 @@ class ::Ww::Rack::Worldboard
           DeleteDir.new(path, recursive.true?)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # (delete dir if exists path_string ⍊ recursive⋮ false)
@@ -11050,7 +11005,7 @@ class ::Ww::Rack::Worldboard
           DeleteDirIfExists.new(path, recursive.true?)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [move src_string to dst_string]
@@ -11062,7 +11017,7 @@ class ::Ww::Rack::Worldboard
           Move.new(src, dst)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [create temporary file in parent_string]
@@ -11078,7 +11033,7 @@ class ::Ww::Rack::Worldboard
           CreateTmpFile.new(parent)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [overwrite file path_string content_blob]
@@ -11093,7 +11048,7 @@ class ::Ww::Rack::Worldboard
           OverwriteFile.new(path, content)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [append to file path_string content_blob]
@@ -11108,7 +11063,7 @@ class ::Ww::Rack::Worldboard
           AppendFile.new(path, content)
         end
 
-        # |@ rack.fs.request
+        # |@ rack.fs.command
         #
         # |@pattern
         # [read text file path_string]
@@ -11144,7 +11099,7 @@ class ::Ww::Rack::Worldboard
       # |@ rack.fs.response
       #
       # |@summary
-      # The possible responses to a request.
+      # The possible responses to a command.
       case response
       in Present
         # |@ rack.fs.response
@@ -11209,143 +11164,151 @@ class ::Ww::Rack::Worldboard
       end
     end
 
-    def self.execute(task : CreateFile) : Response
-      FileUtils.touch(task.path.unwrap)
-      Present.new(task.path)
+    def self.execute(command : CreateFile) : Response
+      FileUtils.touch(command.path.unwrap)
+      Present.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : CreateDir) : Response
-      FileUtils.mkdir(task.path.unwrap)
-      Present.new(task.path)
+    def self.execute(command : CreateDir) : Response
+      FileUtils.mkdir(command.path.unwrap)
+      Present.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : CreateDirIfMissing) : Response
-      FileUtils.mkdir(task.path.unwrap)
-      Present.new(task.path)
+    def self.execute(command : CreateDirIfMissing) : Response
+      FileUtils.mkdir(command.path.unwrap)
+      Present.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : DeleteFile) : Response
-      FileUtils.rm(task.path.unwrap)
-      Absent.new(task.path)
+    def self.execute(command : DeleteFile) : Response
+      FileUtils.rm(command.path.unwrap)
+      Absent.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : DeleteFileIfExists) : Response
-      FileUtils.rm_f(task.path.unwrap)
-      Absent.new(task.path)
+    def self.execute(command : DeleteFileIfExists) : Response
+      FileUtils.rm_f(command.path.unwrap)
+      Absent.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : DeleteDir) : Response
-      if task.recursive
-        FileUtils.rm_r(task.path.unwrap)
+    def self.execute(command : DeleteDir) : Response
+      if command.recursive
+        FileUtils.rm_r(command.path.unwrap)
       else
-        FileUtils.rmdir(task.path.unwrap)
+        FileUtils.rmdir(command.path.unwrap)
       end
 
-      Absent.new(task.path)
+      Absent.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : DeleteDirIfExists) : Response
+    def self.execute(command : DeleteDirIfExists) : Response
       begin
-        if task.recursive
-          FileUtils.rm_r(task.path.unwrap)
+        if command.recursive
+          FileUtils.rm_r(command.path.unwrap)
         else
-          FileUtils.rmdir(task.path.unwrap)
+          FileUtils.rmdir(command.path.unwrap)
         end
       rescue File::NotFoundError
       end
 
-      Absent.new(task.path)
+      Absent.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : Move) : Response
-      FileUtils.mv(task.src.unwrap, task.dst.unwrap)
-      Moved.new(task.src, task.dst)
+    def self.execute(command : Move) : Response
+      FileUtils.mv(command.src.unwrap, command.dst.unwrap)
+      Moved.new(command.src, command.dst)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : CreateTmpFile) : Response
-      name = File.tempname(prefix: "ww", suffix: nil, dir: task.parent.unwrap.to_s)
+    def self.execute(command : CreateTmpFile) : Response
+      name = File.tempname(prefix: "ww", suffix: nil, dir: command.parent.unwrap.to_s)
       File.touch(name)
-      Present.new(NormalPath[task.parent / name])
+      Present.new(NormalPath[command.parent / name])
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : OverwriteFile) : Response
-      case content = task.content
+    def self.execute(command : OverwriteFile) : Response
+      case content = command.content
       in Term::Str # Assume UTF-8 / text
-        File.write(task.path.unwrap, content.to(String), mode: "w")
+        File.write(command.path.unwrap, content.to(String), mode: "w")
       in Term::Blob # Assume binary data
-        File.open(task.path.unwrap, mode: "wb", &.write(content.to_slice))
+        File.open(command.path.unwrap, mode: "wb", &.write(content.to_slice))
       end
 
-      Wrote.new(task.path)
+      Wrote.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : AppendFile) : Response
-      case content = task.content
+    def self.execute(command : AppendFile) : Response
+      case content = command.content
       in Term::Str # Assume UTF-8 / text
-        File.write(task.path.unwrap, content.to(String), mode: "a")
+        File.write(command.path.unwrap, content.to(String), mode: "a")
       in Term::Blob # Assume binary data
-        File.open(task.path.unwrap, mode: "ab", &.write(content.to_slice))
+        File.open(command.path.unwrap, mode: "ab", &.write(content.to_slice))
       end
 
-      Wrote.new(task.path)
+      Wrote.new(command.path)
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : ReadTextFile) : Response
-      File.open(task.path.unwrap, "r") do |src|
-        Read.new(task.path, Term[src.gets_to_end])
+    def self.execute(command : ReadTextFile) : Response
+      File.open(command.path.unwrap, "r") do |src|
+        Read.new(command.path, Term[src.gets_to_end])
       end
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.execute(task : ReadBinaryFile) : Response
-      File.open(task.path.unwrap, "r") do |src|
+    def self.execute(command : ReadBinaryFile) : Response
+      File.open(command.path.unwrap, "r") do |src|
         content = Term::Blob.build do |dst|
           IO.copy(src, dst)
         end
 
-        Read.new(task.path, Term[content])
+        Read.new(command.path, Term[content])
       end
     rescue e : File::Error | IO::Error
       Err.new(e.message || "internal error")
     end
 
-    def self.spawn(observations : AtomicQueue(Observation)) : FsEntity
+    def self.spawn(observations : AtomicQueue(Observation)) : FsMachine
       id = EntityId.new
       control = ControlQueue.new
 
       dismissal = WaitGroup.new
-      dismissal.spawn(name: "(Worldboard) FsEntity##{id}") do
+      dismissal.spawn(name: "(Worldboard) FsMachine##{id}") do
         msgloop(id, control, observations)
       end
 
       new(id, control, dismissal)
     end
 
+    def readout : Term
+      case @state
+      in Up       then Term.of(:up)
+      in Busy     then Term.of(:busy)
+      in Starting then Term.of(:starting)
+      end
+    end
+
     def pending? : Bool
-      @state.is_a?(Starting)
+      !@state.is_a?(Up)
     end
 
     def deadline? : Time::Instant?
@@ -11362,85 +11325,29 @@ class ::Ww::Rack::Worldboard
     end
 
     def rewrite(observation : FsUp) : Entity?
-      unless @id == observation.id
-        return self
-      end
+      return self unless @id == observation.id
 
       @state = Up.new
       self
     end
 
-    def rewrite(observation : Spawned) : Entity?
-      return self unless entity = observation.entity.as?(FsCommandEntity)
-      return self unless entity.fs == @id
-      return self unless @state.is_a?(Up)
+    def rewrite(observation : FsReady) : Entity?
+      return self unless @id == observation.id
 
-      @control << RequestMessage.new(entity.query)
+      @state = Up.new
       self
-    end
-
-    # NOTE: When we have FsLost, this means the underlying fiber is already dead,
-    # so we don't have to dismiss().
-    def rewrite(observation : FsLost) : Entity?
-      unless @id == observation.id
-        return self
-      end
-
-      nil # delete entity
     end
 
     def rewrite(observation : Observation) : Entity?
       self
     end
-  end
 
-  class FsCommandEntity
-    getter fs : EntityId
-    getter query : Term
-    getter? reply : Term?
+    def step(commands : Set(Term)) : Nil
+      return if commands.empty?
+      return unless @state.is_a?(Up)
 
-    # :nodoc:
-    def initialize(@fs, @query)
-    end
-
-    def self.spawn(observations : AtomicQueue(Observation), fs : EntityId, query : Term)
-      new(fs, query)
-    end
-
-    def pending? : Bool
-      true
-    end
-
-    def deadline? : Time::Instant?
-    end
-
-    def dismiss : WaitGroup
-      WaitGroup.new(0)
-    end
-
-    def turnover(observations : AtomicQueue) : Entity
-      self
-    end
-
-    def rewrite(observation : FsReply) : Entity?
-      unless {@fs, @query} == {observation.id, observation.query}
-        return self
-      end
-
-      @reply = observation.reply
-      self
-    end
-
-    def rewrite(observation : FsUp | FsLost) : Entity?
-      unless @fs == observation.id
-        return self
-      end
-
-      nil # delete or reinsert
-    end
-
-    def rewrite(observation : Observation) : Entity?
-      self
+      @control << CommandBatch.new(commands)
+      @state = Busy.new
     end
   end
 end
@@ -11494,9 +11401,8 @@ module ::Ww::Rack::Net
     end
   end
 
-  alias Link = CallLink | HandoffLink | StreamLink
+  alias Link = HandoffLink | StreamLink
 
-  defrecord CallLink
   defrecord HandoffLink
   defrecord StreamLink
 
@@ -11511,17 +11417,6 @@ module ::Ww::Rack::Net
     # *link* determines how individual payloads are transmitted over
     # the selected transport (WebSockets, TCP, etc.)
     Term.case(term) do
-      # |@ rack.[network].link
-      #
-      # |@pattern
-      # call
-      #
-      # |@block
-      # Uses the *call protocol* to transmit the payload.
-      matchpi %{call} do
-        CallLink.new
-      end
-
       # |@ rack.[network].link
       #
       # |@pattern
@@ -11693,9 +11588,9 @@ module ::Ww::Rack::Net
     getter encoder : Format::Encoder
     getter transport : Transport
     getter decoder : Format::Decoder
-    getter? sending : Term::Str? # FIXME: Term::Digest
+    getter policy : Format::Policy
 
-    def initialize(@original, @encoder, @transport, @decoder, @sending)
+    def initialize(@original, @encoder, @transport, @decoder, @policy)
     end
 
     def self.signature : NodeSignature
@@ -11707,8 +11602,8 @@ module ::Ww::Rack::Net
     end
 
     def each_edge(& : Term ->) : Nil
-      yield @encoder.src
-      yield @decoder.dst
+      yield @encoder.edge
+      yield @decoder.edge
 
       case key = @transport.key
       in Term
@@ -11725,13 +11620,123 @@ module ::Ww::Rack::Net
     getter encoder : Format::Encoder
     getter transport : Transport
     getter decoder : Format::Decoder
-    getter? sending : Term::Str? # FIXME: Term::Digest
+    getter policy : Format::Policy
 
-    def initialize(@original, @encoder, @transport, @decoder, @sending)
+    def initialize(@original, @encoder, @transport, @decoder, @policy)
     end
 
     def self.signature : NodeSignature
       NodeSignature::SigNetClient
+    end
+
+    def self.advance(epoch : ContextEpoch, hg : Hypergraph, txns : Array(Txn)) : Nil
+      overview = {} of Worldboard::HttpClientMachine => Array(Net::HttpSubmission::Any)
+      overview.compare_by_identity
+
+      hg.each(Net::HttpClient) do |client|
+        node = client.node
+
+        case transport = node.transport
+        in Net::HttpClient::HttpTransport
+          conn = Worldboard::HttpConn.new(transport.host, transport.port)
+        in Net::HttpClient::HttpsTransport
+          conn = Worldboard::HttpsConn.new(transport.host, transport.port)
+        end
+
+        case key = transport.key
+        in Term
+        in Net::EdgeKey
+          next unless key = hg.occupied_place?(client.addr, key.edge).try(&.value)
+        end
+
+        spec = Worldboard::HttpSpec.new(conn, key, node.encoder.format, node.decoder.format)
+
+        machine = epoch.worldboard.single?(Worldboard::HttpClientMachine, spec: spec)
+        machine ||= epoch.worldboard.spawn(Worldboard::HttpClientMachine, spec)
+
+        submissions = overview.put_if_absent(machine) { [] of Net::HttpSubmission::Any }
+
+        submission = pass do
+          next unless request = hg.occupied_place?(client.addr, node.encoder.edge)
+          next unless response = hg.empty_place?(client.addr, node.decoder.edge)
+
+          Net::HttpSubmission::Some.new(client, request, response)
+        end
+        submission ||= Net::HttpSubmission::None.new(client)
+
+        submissions << submission
+      end
+
+      overview.each do |machine, submissions|
+        observations = epoch.worldboard.observations(
+          Worldboard::ClientRequestCompleted,
+          Worldboard::ClientRequestRejected,
+          id: machine.id,
+        )
+
+        requests = Set(Term).new
+        outstanding_requests = Set(Term).new
+
+        submissions.each do |submission|
+          next unless submission.is_a?(Net::HttpSubmission::Some)
+
+          requests << submission.request.value
+          next if observations.any? { |observation| observation.request == submission.request.value }
+
+          outstanding_requests << submission.request.value
+        end
+
+        machine.step(requests, outstanding_requests)
+
+        submissions.each do |submission|
+          readout = machine.readout
+
+          reply = Rack.txn
+
+          pass do
+            next unless submission.is_a?(Net::HttpSubmission::Some)
+            next unless observation = observations.find { |observation| observation.request == submission.request.value }
+
+            case observation
+            in Worldboard::ClientRequestCompleted
+              # Happy path
+              case submission.client.node.policy
+              in .clog?, .discard?, .close?
+                reply = Rack.txn(
+                  submission.request.write(Term.rep),
+                  submission.response.write(Term.rep(observation.response)),
+                )
+              in .wrap?
+                reply = Rack.txn(
+                  submission.request.write(Term.rep),
+                  submission.response.write(Term.rep(Term.of(:ok, observation.response))),
+                )
+              end
+            in Worldboard::ClientRequestRejected
+              # Sad path
+              case submission.client.node.policy
+              in .clog?
+              in .discard?
+                reply = Rack.txn(submission.request.write(Term.rep))
+              in .wrap?
+                reply = Rack.txn(
+                  submission.request.write(Term.rep),
+                  submission.response.write(Term.rep(Term.of(:err, observation.detail))),
+                )
+              in .close?
+                # Change the readout of this specific `client` node to close it. Others
+                # aren't going to be affected.
+                readout = Term.of(:dn, observation.detail)
+              end
+            end
+          end
+
+          txns << Rack.txn(
+            Rack.txn(submission.client, {2, readout}),
+            reply,
+          )
+        end
+      end
     end
 
     def merge_policy : MergePolicy
@@ -11739,14 +11744,23 @@ module ::Ww::Rack::Net
     end
 
     def each_edge(& : Term ->) : Nil
-      yield @encoder.src
-      yield @decoder.dst
+      yield @encoder.edge
+      yield @decoder.edge
 
       case key = @transport.key
       in Term
       in EdgeKey then yield key.edge
       end
     end
+  end
+
+  # Represents a submission made by an `HttpClient` to its corresponding HTTP
+  # client machine.
+  module HttpSubmission
+    alias Any = None | Some
+
+    defrecord None, client : NodeRef(HttpClient)
+    defrecord Some, client : NodeRef(HttpClient), request : Place::Occupied, response : Place::Empty
   end
 
   # |@ rack.client.transport
@@ -12482,8 +12496,8 @@ module ::Ww::Rack::Net
         otherwise do
           return unless transport = transport?(term)
 
-          decoder = Format::Decoder.new(Term.of(:edge, :in), Format::Plaintext.new, policy: :discard)
-          encoder = Format::Encoder.new(Term.of(:edge, :out), Format::Plaintext.new, policy: :clog)
+          decoder = Format::Decoder.new(Term.of(:edge, :in), Format::Plaintext.new)
+          encoder = Format::Encoder.new(Term.of(:edge, :out), Format::Plaintext.new)
           ServerSpec.new(decoder, transport, encoder)
         end
       end
@@ -13063,57 +13077,81 @@ module ::Ww::Rack::Net::Format
   end
 end
 
+# format/policy
+
+module ::Ww::Rack::Net::Format
+  enum Policy
+    Clog
+    Discard
+    Wrap
+    Close
+  end
+
+  # Recognizes a policy *term*.
+  def self.policy?(term : Term) : Policy?
+    # |@ rack.[network].policy
+    #
+    # |@summary
+    # The ways in which to manifest format encoding/decoding failure.
+    Term.case(term) do
+      # |@ rack.[network].policy
+      #
+      # |@pattern
+      # clog
+      #
+      # |@block
+      # Messages that were encoded (and whose responses were decoded) successfully
+      # proceed to the remote endpoint. Messages that failed to encode (or whose responses
+      # failed to decode) stay in place, denying upstream progress.
+      matchpi %{clog} do
+        Policy::Clog
+      end
+
+      # |@ rack.[network].policy
+      #
+      # |@pattern
+      # discard
+      #
+      # |@block
+      # Messages that were encoded or decoded successfully proceed to the remote
+      # endpoint. Messages that were not are dropped.
+      matchpi %{discard} do
+        Policy::Discard
+      end
+
+      # |@ rack.[network].policy
+      #
+      # |@pattern
+      # wrap
+      #
+      # |@block
+      # Messages are wrapped in a result type: `(ok msg_)` if decoded successfully,
+      # where *msg* is the decoded message; or `(err detail_string)`, where *detail*
+      # should explain why decoding failed.
+      matchpi %{wrap} do
+        Policy::Wrap
+      end
+
+      # |@ rack.[network].policy
+      #
+      # |@pattern
+      # close
+      #
+      # |@block
+      # Closes the connection if decoding fails.
+      matchpi %{close} do
+        Policy::Close
+      end
+
+      otherwise { }
+    end
+  end
+end
+
 # format/encoder
 
 module ::Ww::Rack::Net::Format
-  struct Encoder
-    getter src : Term
-    getter format : Format::Any
-    getter policy : Policy
-
-    def initialize(@src, @format, @policy)
-    end
-
-    enum Policy
-      Clog
-      Discard
-    end
-
-    # Recognizes an encoder policy *term*.
-    def self.policy?(term : Term) : Policy?
-      # |@ rack.[network].encoder.policy
-      #
-      # |@summary
-      # The ways in which to manifest encoding failure.
-      Term.case(term) do
-        # |@ rack.[network].encoder.policy
-        #
-        # |@pattern
-        # clog
-        #
-        # |@block
-        # Messages that were encoded successfully proceed to the remote endpoint.
-        # Messages that failed to encode stay in place without further progress.
-        matchpi %{clog} do
-          Policy::Clog
-        end
-
-        # |@ rack.[network].encoder.policy
-        #
-        # |@pattern
-        # discard
-        #
-        # |@block
-        # Messages that were encoded successfully proceed to the remote endpoint.
-        # Messages that were not are dropped.
-        matchpi %{discard} do
-          Policy::Discard
-        end
-
-        otherwise { }
-      end
-    end
-  end
+  defrecord Encoder, edge : Term, format : Any
 
   # Recognizes an encoder specification *term*.
   def encoder?(term : Term) : Encoder?
@@ -13129,34 +13167,30 @@ module ::Ww::Rack::Net::Format
       # |@ rack.[network].encoder
       #
       # |@pattern
-      # @src_
+      # @edge_
       #
       # |@block
-      # Shorthand for `(@src_ text)`. E.g., instead of writing `(@x text)`, you
+      # Shorthand for `(@edge_ text)`. E.g., instead of writing `(@x text)`, you
       # can simply write `@x`.
       matchpi %{@_} do
         format = Plaintext.new
-        Encoder.new(term, format, policy: :clog)
+        Encoder.new(term, format)
       end
 
       # |@ rack.[network].encoder
       #
       # |@pattern
-      # (format_ @src_ ⍊ policy_⋮ clog)
+      # (format_ @edge_)
       #
       # |@key format rack.[network].format
       # The format to use. E.g., `ml`, `text`.
       #
-      # |@key policy rack.[network].encoder.policy
-      # How encode failure should mainifest.
-      #
       # |@block
-      # Constructs an *encoder* given its format and its failure mode.
-      matchpi %{(formatQ_ @src_ ⍊ policy: (%optional clog policyQ_))} do
+      # Constructs an *encoder* for the given format.
+      matchpi %{(formatQ_ @edge_)} do
         return unless format = Format.recognize?(formatQ)
-        return unless policy = Encoder.policy?(policyQ)
 
-        Encoder.new(src, format, policy)
+        Encoder.new(edge, format)
       end
 
       otherwise { }
@@ -13167,55 +13201,7 @@ end
 # format/decoder
 
 module ::Ww::Rack::Net::Format
-  struct Decoder
-    getter dst : Term
-    getter format : Format::Any
-    getter policy : Policy
-
-    def initialize(@dst, @format, @policy)
-    end
-
-    enum Policy
-      Discard
-      Wrap
-    end
-
-    # Recognizes a decoder policy *term*.
-    def self.policy?(term : Term) : Policy?
-      # |@ rack.[network].decoder.policy
-      #
-      # |@summary
-      # The ways decoding can fail.
-      Term.case(term) do
-        # |@ rack.[network].decoder.policy
-        #
-        # |@pattern
-        # discard
-        #
-        # |@block
-        # Messages that were decoded successfully are passed through. Messages
-        # that were not are dropped.
-        matchpi %{discard} do
-          Policy::Discard
-        end
-
-        # |@ rack.[network].decoder.policy
-        #
-        # |@pattern
-        # wrap
-        #
-        # |@block
-        # Messages are wrapped in a result type: `(ok msg_)` if decoded successfully,
-        # where *msg* is the decoded message; or `(err detail_string)`, where *detail*
-        # should explain why decoding failed.
-        matchpi %{wrap} do
-          Policy::Wrap
-        end
-
-        otherwise { }
-      end
-    end
-  end
+  defrecord Decoder, edge : Term, format : Any
 
   # Recognizes a decoder specification *term*.
   def decoder?(term : Term) : Decoder?
@@ -13231,37 +13217,307 @@ module ::Ww::Rack::Net::Format
       # |@ rack.[network].decoder
       #
       # |@pattern
-      # @dst_
+      # @edge_
       #
       # |@block
-      # Shorthand for `(@dst_ text)`. E.g., instead of writing `(@x text)`, you
+      # Shorthand for `(@edge_ text)`. E.g., instead of writing `(@x text)`, you
       # can simply write `@x`.
       matchpi %{@_} do
         format = Plaintext.new
-        Decoder.new(term, format, policy: :discard)
+        Decoder.new(term, format)
       end
 
       # |@ rack.[network].decoder
       #
       # |@pattern
-      # (format_ @dst_ ⍊ policy_⋮ discard)
+      # (format_ @edge_)
       #
       # |@key format rack.[network].format
       # The format to use. E.g., `ml`, `text`.
       #
-      # |@key policy rack.[network].decoder.policy
-      # How decode failure should mainifest.
-      #
       # |@block
-      # Constructs a *decoder* given the desired format and its failure mode.
-      matchpi %{(formatQ_ @dst_ ⍊ policy: (%optional discard policyQ_))} do
+      # Constructs a *decoder* for the desired format.
+      matchpi %{(formatQ_ @edge_)} do
         return unless format = Format.recognize?(formatQ)
-        return unless policy = Decoder.policy?(policyQ)
 
-        Decoder.new(dst, format, policy)
+        Decoder.new(edge, format)
       end
 
       otherwise { }
+    end
+  end
+end
+
+# worldboard/stream_client_machine
+
+# worldboard/handoff_client_machine
+
+# worldboard/http_client_machine
+
+class ::Ww::Rack::Worldboard
+  defrecord HttpConn, host : String, port : UInt32
+  defrecord HttpsConn, host : String, port : UInt32
+
+  defrecord HttpSpec,
+    conn : HttpConn | HttpsConn,
+    key : Term,
+    ifmt : Net::Format::Any,
+    ofmt : Net::Format::Any
+
+  class HttpClientMachine
+    Log = ::Log.for(self)
+
+    alias ControlQueue = BlockingQueue(OutboundRequestSet | DismissMessage)
+
+    defrecord OutboundRequestSet, requests : Set(Term)
+
+    alias State = Connecting | Cooldown | Up | Dn | Busy
+
+    defrecord Connecting, attempt : UInt32
+    defrecord Up, attempt : UInt32
+    defrecord Busy, attempt : UInt32
+    defrecord Dn, detail : String
+
+    getter id : EntityId
+    getter spec : HttpSpec
+
+    @state : State
+
+    # :nodoc:
+    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @spec, attempt : UInt32)
+      @rng = Random::PCG32.new # for backoff jitter
+      @state = Connecting.new(attempt)
+      @rejected_requests = Set(Term).new
+    end
+
+    private def self.msgloop(id : EntityId, control : ControlQueue, spec : HttpSpec, observations : AtomicQueue) : Nil
+      Log.trace { "#{id}: connect" }
+
+      begin
+        case conn = spec.conn
+        in HttpConn
+          client = HTTP::Client.new(conn.host, conn.port.to_i, tls: nil)
+        in HttpsConn
+          tls_context = OpenSSL::SSL::Context::Client.new
+          client = HTTP::Client.new(conn.host, conn.port.to_i, tls: tls_context)
+        end
+        client.connect_timeout = 30.seconds
+
+        observations << ClientUp.new(id)
+
+        Log.debug { "#{id}: up" }
+
+        loop do
+          msg = control.shift
+          Log.trace { msg }
+
+          case msg
+          in OutboundRequestSet
+            # TODO: execute requests from the set in parallel.
+            msg.requests.each do |original_requestQ|
+              requestQ = original_requestQ
+
+              Term.case(requestQ) do
+                # Encode request body with the encoder provided in the spec.
+                matchpi %{[_symbol _ body_]} do
+                  blob = Term::Blob.build do |io|
+                    spec.ifmt.encode(io, body)
+                  end
+
+                  requestQ = Term.morph(requestQ, {2, blob})
+                end
+
+                otherwise { }
+              end
+
+              unless request = HttpRequestLanguage.decode?(requestQ, HTTP::Request)
+                observations << ClientRequestRejected.new(id, original_requestQ, "malformed request")
+                next
+              end
+
+              client.exec(request) do |response|
+                responseQ = HttpResponseLanguage.encode(response)
+
+                # Decode the response body using the decoder provided in the spec.
+                Term.case(responseQ) do
+                  matchpiT %{[_ [attachment bodyQ_blob]]} do
+                    bodyQ.read do |io|
+                      body = spec.ofmt.decode(io)
+                      responseQ = Term.morph(responseQ, {1, 1, body})
+                    end
+                  end
+
+                  matchpiT %{[_ [file _string bodyQ_blob]]} do
+                    bodyQ.read do |io|
+                      body = spec.ofmt.decode(io)
+                      responseQ = Term.morph(responseQ, {1, 2, body})
+                    end
+                  end
+
+                  matchpiT %{[_ bodyQ_blob]} do
+                    bodyQ.read do |io|
+                      body = spec.ofmt.decode(io)
+                      responseQ = Term.morph(responseQ, {1, body})
+                    end
+                  end
+
+                  otherwise { }
+                end
+
+                observations << ClientRequestCompleted.new(id, original_requestQ, responseQ)
+              end
+            rescue e : Net::Format::EncodeError
+              observations << ClientRequestRejected.new(id, original_requestQ, e.message || "request encode error")
+            rescue e : Net::Format::DecodeError
+              observations << ClientRequestRejected.new(id, original_requestQ, e.message || "response decode error")
+            end
+
+            # Signal that we're ready for the next batch of requests.
+            observations << ClientReady.new(id)
+          in DismissMessage
+            break
+          end
+        end
+      rescue IO::Error | OpenSSL::Error
+      end
+
+      Log.trace { "#{id}: crashed or closed, unavailable" }
+      observations << ClientUnavailable.new(id)
+    rescue e : Exception
+      Log.error(exception: e) { "#{id}: uncaught exception" }
+      observations << ClientDn.new(id, e.message || "connection closed due to an implementation error")
+    end
+
+    def self.spawn(observations : AtomicQueue(Observation), spec : HttpSpec, attempt : UInt32 = 0u32) : HttpClientMachine
+      id = EntityId.new
+      control = ControlQueue.new
+
+      dismissal = WaitGroup.new
+      dismissal.spawn(name: "(Worldboard) HttpClientMachine") do
+        msgloop(id, control, spec, observations)
+      end
+
+      new(id, control, dismissal, spec, attempt)
+    end
+
+    def readout : Term
+      case state = @state
+      in Connecting, Cooldown
+        Term.of(:connecting)
+      in Up
+        Term.of(:up)
+      in Dn
+        Term.of(:dn, state.detail)
+      in Busy
+        Term.of(:busy)
+      end
+    end
+
+    def pending? : Bool
+      # HTTP is request-response, so if there's no request, we're not going to
+      # hold the circuit.
+      !@state.is_a?(Up)
+    end
+
+    def deadline? : Time::Instant?
+      @state.as?(Cooldown).try(&.deadline)
+    end
+
+    def turnover(observations : AtomicQueue) : Entity
+      return self unless cooldown = @state.as?(Cooldown)
+
+      now = Time.instant
+      return self if now < cooldown.deadline
+
+      # Respawn to make another attempt at connecting to the server.
+      HttpClientMachine.spawn(observations, @spec, cooldown.attempt + 1)
+    end
+
+    def dismiss : WaitGroup
+      @control << DismissMessage.new
+      @dismissal
+    end
+
+    def rewrite(observation : ClientUp) : Entity?
+      return self unless @id == observation.id
+
+      if state = @state.as?(Connecting)
+        @state = Up.new(state.attempt)
+      else
+        @state = Up.new(0u32)
+      end
+
+      self
+    end
+
+    def rewrite(observation : ClientDn) : Entity?
+      return self unless @id == observation.id
+
+      @state = Dn.new(observation.detail)
+      self
+    end
+
+    def rewrite(observation : ClientUnavailable) : Entity?
+      return self unless @id == observation.id
+
+      case state = @state
+      in Connecting, Up, Busy
+        @state = Cooldown.new(state.attempt, @rng)
+      in Dn, Cooldown
+      end
+
+      self
+    end
+
+    def rewrite(observation : ClientReady) : Entity?
+      return self unless @id == observation.id
+
+      # Reset the attempts counter only after the first successful request
+      # batch. Crystal's HTTP doesn't always preconnect (if it ever does...)
+      # so we can't catch connection error before we send the first request.
+      # If we send it unsuccessfully due to lack of connection, we want to keep
+      # the counter for backoff. Only if we succeed do we want to reset backoff.
+      # This is unlike other client types, which preconnect, and thus can reset
+      # the counter immediately upon a successful connection.
+      assert @state.is_a?(Busy)
+      @state = Up.new(attempt: 0u32)
+
+      self
+    end
+
+    def rewrite(observation : ClientRequestRejected) : Entity?
+      return self unless @id == observation.id
+
+      @rejected_requests << observation.request
+      self
+    end
+
+    def rewrite(observation : Observation) : Entity?
+      self
+    end
+
+    # Announces *outstanding requests* for the next epoch.
+    #
+    # *requests* should provide the set of all requests known to the caller.
+    # *outsanding requests* are then requests the caller has not received
+    # a response for yet.
+    def step(requests : Set(Term), outstanding_requests : Set(Term)) : Nil
+      # Forget requests that the circuit got rid of.
+      @rejected_requests &= requests
+
+      # Don't execute accepted and rejected requests.
+      outstanding_requests -= @rejected_requests
+      return if outstanding_requests.empty?
+
+      # TODO: Right now, we don't add or remove requests to the batch that is
+      # already running. Instead, we wait until the batch finishes. Thus we only
+      # need to handle added requests. This is a very naive implementation.
+      # Ideally we want to launch/cancel parallel requests here based
+      # on changes to the request set.
+      return unless up = @state.as?(Up)
+
+      @control << OutboundRequestSet.new(outstanding_requests)
+      @state = Busy.new(up.attempt)
     end
   end
 end

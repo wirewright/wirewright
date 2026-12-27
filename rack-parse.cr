@@ -1,14 +1,10 @@
 require "benchmark"
 require "./src/wirewright"
 
-# - (very hard) client
-#   - (hard) http, https client
-#   - (hard) handoff link
-#     Rack-level backpressure on message delivery
-#     how to reuse most stuff?
-#   - (hard) call link
-#     Rack-level backpressure on message delivery + blocking request-response
-#     how to reuse most stuff?
+# - implement stream client using overview
+# - implement handoff client
+#   Rack-level backpressure on message delivery
+#   how to reuse most stuff?
 #
 # - (very hard) server
 #
@@ -91,8 +87,8 @@ module ::Ww::Rack::Net
     end
 
     def each_edge(& : Term ->) : Nil
-      yield @encoder.src
-      yield @decoder.dst
+      yield @encoder.edge
+      yield @decoder.edge
 
       case key = @transport.key
       in Term
@@ -117,7 +113,7 @@ class ::Ww::Rack::Worldboard
     encoder : Net::Format::Encoder,
     decoder : Net::Format::Decoder
 
-  struct ClientCooldown
+  struct Cooldown
     MIN_DURATION = 300.milliseconds
     MAX_DURATION = 30.seconds
 
@@ -128,7 +124,7 @@ class ::Ww::Rack::Worldboard
     def initialize(@attempt, @deadline)
     end
 
-    def self.new(attempt : UInt32, rng : Random) : ClientCooldown
+    def self.new(attempt : UInt32, rng : Random) : Cooldown
       exp = Math.min(MIN_DURATION*2**attempt, MAX_DURATION)
       now = Time.instant
       delay = exp * (0.5..1.0).sample(rng) # Jitter
@@ -160,7 +156,7 @@ class ::Ww::Rack::Worldboard
     getter spec : SocketSpec
     getter state : State
 
-    alias State = Connecting | ClientCooldown | Up | Dn
+    alias State = Connecting | Cooldown | Up | Dn
 
     defrecord Connecting, attempt : UInt32
     defrecord Up
@@ -347,11 +343,11 @@ class ::Ww::Rack::Worldboard
     end
 
     def deadline? : Time::Instant?
-      @state.as?(ClientCooldown).try(&.deadline)
+      @state.as?(Cooldown).try(&.deadline)
     end
 
     def turnover(observations : AtomicQueue) : Entity
-      return self unless cooldown = @state.as?(ClientCooldown)
+      return self unless cooldown = @state.as?(Cooldown)
       return self unless cooldown.finished?
 
       StreamClientEntity.spawn(observations, @spec, cooldown.attempt + 1)
@@ -386,7 +382,7 @@ class ::Ww::Rack::Worldboard
       end
 
       if connecting = @state.as?(Connecting)
-        @state = ClientCooldown.new(connecting.attempt, @rng)
+        @state = Cooldown.new(connecting.attempt, @rng)
         return self
       end
 
@@ -400,190 +396,6 @@ class ::Ww::Rack::Worldboard
 
     def send(term : Term) : Nil
       @control << OutboundMessage.new(term)
-    end
-  end
-end
-
-class ::Ww::Rack::Worldboard
-  defrecord HttpConn, host : String, port : UInt32
-  defrecord HttpsConn, host : String, port : UInt32
-
-  defrecord HttpSpec,
-    conn : HttpConn | HttpsConn,
-    key : Term,
-    encoder : Net::Format::Encoder,
-    decoder : Net::Format::Decoder
-
-  class HttpClientEntity
-    Log = ::Log.for(self)
-
-    alias ControlQueue = BlockingQueue(OutboundRequest | DismissMessage)
-
-    defrecord OutboundRequest, request : Term
-
-    alias State = Connecting | ClientCooldown | Up | Dn
-
-    defrecord Connecting, attempt : UInt32
-    defrecord Up, attempt : UInt32
-    defrecord Dn, detail : String
-
-    getter id : EntityId
-    getter spec : HttpSpec
-    getter state : State
-
-    # :nodoc:
-    def initialize(@id, @control : ControlQueue, @dismissal : WaitGroup, @spec, attempt : UInt32)
-      @rng = Random::PCG32.new # for backoff jitter
-      @state = Connecting.new(attempt)
-    end
-
-    private def self.msgloop(id : EntityId, control : ControlQueue, spec : HttpSpec, observations : AtomicQueue) : Nil
-      Log.trace { "#{id}: connect" }
-
-      begin
-        case conn = spec.conn
-        in HttpConn
-          client = HTTP::Client.new(conn.host, conn.port.to_i, tls: nil)
-        in HttpsConn
-          tls_context = OpenSSL::SSL::Context::Client.new
-          client = HTTP::Client.new(conn.host, conn.port.to_i, tls: tls_context)
-        end
-        client.connect_timeout = 30.seconds
-      rescue e : IO::Error | OpenSSL::Error
-        Log.trace(exception: e) { "#{id}: unavailable" }
-        observations << ClientUnavailable.new(id)
-        return
-      rescue e : Exception
-        Log.error(exception: e) { "#{id}: uncaught exception, down" }
-        observations << ClientDn.new(id, e.message || "could not connect")
-        return
-      end
-
-      observations << ClientUp.new(id)
-
-      Log.debug { "#{id}: up" }
-
-      begin
-        loop do
-          msg = control.shift
-
-          case msg
-          in OutboundRequest
-            request = HttpRequestLanguage.decode?(msg.request, HTTP::Request)
-            if request.nil?
-              observations << OutboundRequestRejected.new(id, msg.request, "malformed request")
-              next
-            end
-
-            begin
-              client.exec(request) do |response|
-                responseQ = HttpResponseLanguage.encode(response)
-                observations << OutboundRequestAccepted.new(id, msg.request, responseQ)
-              end
-            rescue e : IO::Error | OpenSSL::Error
-              Log.trace(exception: e) { "connection error" }
-              break # Possibly reconnect
-            end
-          in DismissMessage
-            break
-          end
-        end
-
-        Log.trace { "#{id}: crashed, unavailable" }
-        observations << ClientUnavailable.new(id)
-      rescue e : IO::Error | OpenSSL::Error
-        Log.trace { "#{id}: crashed, unavailable" }
-        observations << ClientUnavailable.new(id)
-      rescue e : Exception
-        Log.error(exception: e) { "#{id}: uncaught exception" }
-        observations << ClientDn.new(id, e.message || "connection closed due to an implementation error")
-      end
-    end
-
-    def self.spawn(observations : AtomicQueue(Observation), spec : HttpSpec, attempt : UInt32 = 0u32) : HttpClientEntity
-      id = EntityId.new
-      control = ControlQueue.new
-
-      dismissal = WaitGroup.new
-      dismissal.spawn(name: "(Worldboard) HttpClientEntity") do
-        msgloop(id, control, spec, observations)
-      end
-
-      new(id, control, dismissal, spec, attempt)
-    end
-
-    def pending? : Bool
-      # FIXME: actually it's not pending if the msgloop is free and we're
-      # not at send()
-      true
-    end
-
-    def deadline? : Time::Instant?
-      @state.as?(ClientCooldown).try(&.deadline)
-    end
-
-    def turnover(observations : AtomicQueue) : Entity
-      return self unless cooldown = @state.as?(ClientCooldown)
-
-      now = Time.instant
-      return self if now < cooldown.deadline
-
-      # Respawn to make another attempt at connecting to the server.
-      HttpClientEntity.spawn(observations, @spec, cooldown.attempt + 1)
-    end
-
-    def dismiss : WaitGroup
-      @control << DismissMessage.new
-      @dismissal
-    end
-
-    def rewrite(observation : ClientUp) : Entity?
-      return self unless @id == observation.id
-
-      if state = @state.as?(Connecting)
-        @state = Up.new(state.attempt)
-      else
-        @state = Up.new(0u32)
-      end
-
-      self
-    end
-
-    def rewrite(observation : ClientDn) : Entity?
-      return self unless @id == observation.id
-
-      @state = Dn.new(observation.detail)
-      self
-    end
-
-    def rewrite(observation : ClientUnavailable) : Entity?
-      return self unless @id == observation.id
-
-      if connecting = @state.as?(Connecting) || @state.as?(Up)
-        @state = ClientCooldown.new(connecting.attempt, @rng)
-        return self
-      end
-
-      # Delete entity to restart.
-      nil
-    end
-
-    def rewrite(observation : OutboundRequestAccepted) : Entity?
-      return self unless @id == observation.id
-
-      if state = @state.as?(Up)
-        @state = Up.new(0u32)
-      end
-
-      self
-    end
-
-    def rewrite(observation : Observation) : Entity?
-      self
-    end
-
-    def send(request : Term) : Nil
-      @control << OutboundRequest.new(request)
     end
   end
 end
