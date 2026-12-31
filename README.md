@@ -22,6 +22,7 @@ The guides are more practically oriented and are my attempt to carefully introdu
 - [Wirewright: The Guide (Part 2) — Delay, discard, queue, path, fs, db](<guides/Guide (Part 2).md>)
 - [Wirewright: The Guide (Part 3) — Transform, view, feed](<guides/Guide (Part 3).md>)
 - [Wirewright: The Guide (Part 4) — Building interactive apps with MxRack](<guides/Guide (Part 4).md>)
+- [Wirewright: The Guide (Part 5) — Basic grouping and self-observation](<guides/Guide (Part 5).md>)
 - ... TODO ...
 
 The guides and the associated assets are stored in the `guides/` directory. They are also shipped with each Wirewright release. Guides that you see here in the repo may not necessarily work with the latest release (the latest release might not have the necessary features). Instead, refer to the guides in the specific release.

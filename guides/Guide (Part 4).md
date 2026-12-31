@@ -1,3 +1,5 @@
+In this part of the guide, we'll encounter for the first time the interactive aspect of Wirewright. We'll do so briefly, as a kind of "primer", because there's still a lot for you to learn to build more... comprehensive interactive apps. With these interactive "intermissions", I'm trying to make your experience (hopefully) less boring. In this part, it's at least possible to play with the design and layout of things. We'll build up to the *classical* counter app, and leave it there. 
+
 In the `ww-dist` directory:
 
 ```bash session
@@ -47,7 +49,7 @@ You should see a window open, containing a text that says "Hello World".
 > [!NOTE]
 > In case you want to close the window, you have to Ctrl-C `mxrack-x86_64.AppImage` in the shell. This is because window closure is something that the circuit has to handle. So MxRack doesn't terminate on window closure. In this part of the guide we won't bother handling window closure properly.
 
-Here, `window` represents an operating-system window. Now, it is a literal symbolic representation of the window. For instance, if you specify a width and a height like so:
+Here, `window` represents an operating system window. Now, it is a literal symbolic representation of the window. For instance, if you specify a width and a height like so:
 
 ```wwml
 (window width: 500 height: 400

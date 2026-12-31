@@ -83,9 +83,11 @@ Let's say we start with:
 
 This is our *complete previous frame*. When Rack is asked to compute the next frame, it forwards the question to `feed`. In effect, it asks the `feed`: given what you see in the *complete previous frame*, what should happen?
 
-To this question, `feed` readily responds. There is a dictionary in `@x` which has at least one item (and so it has a `front`). There is a list in `@y` (and so it has a `back`; any dictionary has a `back`, whether it has items or not, and even if it has pairs, it also has a `back` — remember mixed item and pair dictionaries.) The front item in our case is `1`. After reasoning through all this, `feed` concludes: what should happen is `1` should be removed from the beginning of the dict at `@x`, and appended to the dict at `@y`.
+To this question, `feed` readily responds. There is a dictionary in `@x` which has at least one item (and so it has a `front`). There is a list in `@y` (and so it has a `back`; any dictionary has a `back`, whether it has items or not, and even if it has pairs, it also has a `back` — remember mixed item and pair dictionaries). The front item in our case is `1`. After reasoning through all this, `feed` concludes: what should happen is `1` should be removed from the beginning of the dict at `@x`, and appended to the dict at `@y`.
 
-The mic is then back to Rack, which does some more thinking-and-asking. The `cell`s are asked the same question, for example; but they generally stay quiet, for they are passive or *inert* nodes. Finally, the `feed`'s proposed changes are accepted:
+The mic is then back to Rack, which does some more thinking-and-asking. The `cell`s are asked the same question, for example; but they stay quiet, for they are passive nodes — they are only meant to be looked at by other nodes, and they don't do any looking themselves.
+
+Finally, the `feed`'s proposed changes are accepted:
 
 ```wwml
 (cell @x (2 3))
@@ -204,13 +206,13 @@ Everything looks alright for the second feed, too. But look at what happens from
 | `(cell @y (1))`   | `(cell @y (1 2))`                             | `(cell @y ())`                                |
 | `(cell @z ())`    | *Not changed*                                 | `(cell @z (1))`                               |
 
-The `@x` and `@z` cells are fine. There is no conflict. But look at `@y`. From Rack's point of view, the nodes are entirely different. So it rejects *all* proposals concerning `(cell @y (1))`. Doing this causes *both* `feed`s to retract *all* of their proposals, since each `feed` either wants all of their proposals merged, or none.
+The `@x` and `@z` cells are fine. There is no conflict. But look at `@y`. From Rack's point of view, the nodes are entirely different. So it rejects *all* proposals concerning `(cell @y (1))`. Doing this causes *both* `feed`s to retract *all* of their proposals, since each `feed` either wants all of its proposals merged, or none (i.e., the proposals form a transaction).
 
 All of this results in a circuit which is effectively quiet: nobody can make any progress. So Rack announces quiescence, causing `irack` to quit.
 
 As a bit of look-ahead, when you want complex transformations like the one we attempted to do with our pair of `feed`s, you generally have two choices: use something more "surgical" and centralize all change, or define a different *merge policy* for your shared cell(s).
 
-To demonstrate this, consider the following slightly simpelr circuit. There is a conflict in it:
+To demonstrate this, consider the following slightly simpler circuit. There is a conflict in it:
 
 ```wwml
 (cell @x (1 2 3))
@@ -270,9 +272,9 @@ $
 
 Feel free to modify the circuit above by adding more numbers to `@x`. An especially interesting thing to try out is to have an odd count of numbers.
 
-The other way to achieve the same result is to make our shared `cell` (`@x`) handle conflicts better. This is done through *merge policies*. A cell's default merge policy is *exclusive*: it only accepts one modification at a time. But we have a pair of `feed`s, so they produce *two* modifications: the first feed wants to remove the first item, and the second feed wants to remove the last item of the cell's dict.
+The other way to achieve the same result is to make our shared `cell` (`@x`) handle conflicts better. This is done through *merge policies*. A cell's default merge policy is *exclusive*: it only accepts one modification per frame. But we have a pair of `feed`s, so they produce *two* modifications: the first feed wants to remove the first item, and the second feed wants to remove the last item of the cell's dict.
 
-The merge policy we are interested in here is called *arena*. I won't go into the details, because they are irrelevant at this point in the guide. But to make our original example work, you can simply make the cell's merge policy to be `arena`:
+The merge policy we are interested in here is called *arena*. I won't go into the details, because they are irrelevant at this point in the guide. But to make our original example work, you can simply set the cell's merge policy to `arena`, like so:
 
 ```wwml
 (cell (arena @x) (1 2 3 4))

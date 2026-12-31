@@ -1,4 +1,4 @@
-In this part of the guide we will cover some nodes that let you perform basic computations.
+I think it's going to be nicer if I started these guides with introductions of some sort. The previous guides started quite... abruptly. So here it is: in this part of the guide, we will cover some nodes that let you perform basic computations. It might help to imagine them as peculiar variations on the idea of "pure functions".
 
 ## `transfer`
 
@@ -46,10 +46,10 @@ The transfer node transfers terms according to its spec. The spec provides a sou
                --
 (transfer (@in n_ @out) ^n)
            ---    ----
-          input  output
+         source   destination
 ```
 
-Patterns in Wirewright are just terms. As you might remember, everything in Wirewright is terms, so that should come off with no surprise. In Wirewright, patterns are interpreted by a pattern matching engine called M1. In our case, the `transfer` node is responsible for showing the pattern to M1. (M1 is short for match one. If you're wondering, yes, there's M0 -- match zero -- which is used to implement M1. Believe it or not, M1 must also match terms -- *pattern* terms -- to do its job properly; hence there's the need for M0.)
+Patterns in Wirewright are just terms. As you might remember, everything in Wirewright is terms, so that should come with no surprise. In Wirewright, patterns are interpreted by a pattern matching engine called M1. In our case, the `transfer` node is responsible for showing the pattern to M1. (M1 is short for match one. If you're wondering, yes, there's M0 -- match zero -- which is used to implement M1. Believe it or not, M1 must also match terms -- *pattern* terms -- to do its job properly; hence there's the need for M0.)
 
 Now, the pattern in our example is `n_`. It's a symbol term. Its distinctive feature is that it ends with an underscore. The underscore tells M1 that the symbol is a *blank*. A blank like the one we have here, `n_`, matches any term. It then *captures* the term under the specified name. In our case, the name is `n`. It can be any other name: `name_`, `foo_`, `not-a-very-long-name_`, etc. Capturing is somewhat similar to capturing you might be familiar with from regular expressions. Other languages call it *binding* (think binding variables during destructuring) .
 
@@ -71,7 +71,7 @@ Templates are normally treated as literals. If you wrote `(+ 1 2)` instead of `^
 (cell @out (+ 1 2))
 ```
 
-The peculiar hat symbol, `^`, also known as the caret, tells Alloy to instead "plug" the value of `n`. `^` was picked for this purpose because of its mnemonic effect: it almost screams, "put *that* here". For instance, with `^n`, you can imagine the hat telling, put `n` here. If you had `(double ^n)`, see how the hat "points" where `n` should be placed? That's the idea:
+The peculiar hat symbol, `^`, also known as the caret, tells Alloy to instead "plug" the value of `n`. `^` was picked for this purpose because of its mnemonic effect: it almost points: "put this thing *here*". For instance, with `^n`, you can imagine the hat showing where to put `n`. If you had `(double ^n)`, see how the hat "points" where `n` should be placed? That's the idea:
 
 ```wwml
 ;; Frame 0 (seed)
@@ -114,9 +114,9 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-While `^n` tells Alloy to plug the value of *n*, as captured by the pattern, `^(...)` delegates the enclosed expression to Nitrene for evaluation. 
+Whereas `^n` tells Alloy to plug the value of *n* — as captured by the pattern, — `^(...)` delegates the enclosed expression to Nitrene for evaluation. 
 
-You're probably tired of the wonky names already, but bear with me. Nitrene is an *expression language*. Excel's formulas are an expression language. So now you roughly understand what's the idea behind Nitrene. It's a "calculator" kind of thing: a purely functional language that can do the sums, products, mins, and maxes for you, and quite a lot of other things — but currently we're only interested in the sums. It's a language in the Lisp sense of the word: it sits on top of the Lisp syntax (here, though, it's WwML syntax, which at times deviates quite a bit from Lisp/S-expressions).
+You're probably tired of the wonky names already, but bear with me. Nitrene is an *expression language*. Excel's formulas are an expression language. So now you roughly understand what's the idea behind Nitrene. It's a "calculator" kind of thing: a purely functional language that can do the sums, products, mins, and maxes for you — and quite a lot of other things. But currently we're only interested in the sums. It's a language in the Lisp sense of the word, sitting on top of the Lisp syntax (here, though, it's WwML syntax, which at times deviates quite a bit from Lisp/S-expressions).
 
 So what goes inside `^(...)` is a Nitrene expression. In our case the expression is `(* n n)`, which raises the `n` we've captured to the power of 2. There's a more idiomatic way to express this in Nitrene, using the power function `**`: `(** n 2)`. Try this yourself if you want to, maybe with different powers.
 
@@ -275,7 +275,7 @@ What happens when two transfers are looking at the same source cell, and have ov
 
 When two or more transfers have overlapping patterns, they will at least agree that the source cell should be empty. So there's no conflict there. However, a conflict may arise on the destination cell, depending on its *merge policy* (which I've briefly covered before). Importantly, the conflict *won't* arise if both transfers end up producing the same thing, and writing it to the destination cell. But if they attempt to write two different things to the same destination cell, it's up to the destination cell to handle that.
 
-Normally, and in our examples, the destination cell has the *exclusive* merge policy. This means it will reject writes to itself when there are more than one of them. This in turn rejects the transactions of both transfers, involving the clearing of the source cell, and the setting of the destination cell. If the cell has a different merge policy, though, things will be merged (or not merged!) according to that policy.
+Normally — and in our examples — the destination cell has the *exclusive* merge policy. This means it will reject writes to itself when there are more than one of them. This in turn rejects the transactions of both transfers, involving the clearing of the source cell, and the setting of the destination cell. If the cell has a different merge policy, though, things will be merged (or not merged!) according to that policy.
 
 So if both transfers end up producing the same thing, there's no conflict:
 
@@ -307,7 +307,7 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-If they were to produce different things (say, by replacing `2` with`4`), we'd get a conflict, and so, immediate quiescence:
+If they end up producing different things (say, if we replace `2` in the input cell with`4`), we'd get a conflict, and so, immediate quiescence:
 
 ```bash session
 $ ./irack --single-step seed.wwml
@@ -351,7 +351,7 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-In the above, `8` is the minimum proposed term. The patch it is part of (i.e., the patch that was proposed by the first `transfer` node) is accepted. The other patch is rejected.
+In the above, `8` is the minimum proposed term. The transaction it is part of (i.e., the patch that was proposed by the first `transfer` node) is accepted. The other transaction is rejected.
 
 `transfer` can accept two or more sources. In `seed.wwml`, write:
 
@@ -362,7 +362,7 @@ In the above, `8` is the minimum proposed term. The patch it is part of (i.e., t
 (cell @sum)
 ```
 
-Note that there's a handy shorthand for a named, number-typed blank, e.g., `a_number` — `±a`. I'm going to use it from now on since it's in my muscle memory. We can rewrite `seed.wwml` like so:
+Note that there's a handy shorthand for a named, number-typed blank, e.g., `a_number` — `±a`. I'm going to use it from now on since it's in my muscle memory; using the shorthand, we can rewrite `seed.wwml` like so:
 
 ```wwml
 (cell @a 2)
@@ -516,7 +516,9 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-Notice how the original input stays unchanged. The `@out` cell could have contained anything at all. The view node would simply write over that.
+Notice how the original input stays unchanged.
+
+The `@out` cell can contain anything at all. The view node will simply write over that.
 
 ```bash session
 $ ./irack --single-step seed.wwml
@@ -612,9 +614,63 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-Notice one curiosity: `view` lags by one frame. Conceptually, it "costs" one frame to compute the view. So if the thing you're making a view of — the source cell's content — changes *as fast*, that is, once per frame, then there's basically no way for `view` to catch up. That's just what is happening in the circuit above: the counter always outruns the view by one frame, and the view is perpetually lagging behind by one frame. If the counter changed less frequently, say, every couple of frames, then the view would show an in-sync value most of the time.
+Notice one curiosity: `view` lags by one frame. Technically, it "costs" one frame to compute the view. So if the thing you're making a view of — the source cell's content — changes *as fast*, that is, once per frame, then there's basically no way for `view` to catch up. That's just what is happening in the circuit above: the counter always outruns the view by one frame, and the view is perpetually lagging behind by one frame. If the counter changed less frequently, say, every couple of frames, then the view would show an in-sync value most of the time.
 
-Just like `transfer`, `view` can take two or more source edges:
+As a side-note, there appears to be  some philosophy behind this. Perhaps there is a relation to one aspect of observation called *computational irreducibility*. Basically, an observer (here, the `view` that outputs `@view`) can never outrun the observed system (here, the `view` that outputs `@count`) unless there's a regularity in the behavior of the latter that the former can exploit *to effectively decouple itself from observation*.
+
+Here, there is indeed a regularity. The observer `view` can "learn" what the observed `view` does — through our omniscience and manual intervention. It can learn that so "well" that it can increment the count itself. Thus,  the dependency on the results of the observed view will be effectively dissolved (the function of the observed system being in effect "embedded" or "internalized" in the observer):
+
+```wwml
+(cell @count 0)
+(view (@count ±n @count) ^(+ n 1))
+(view (@count ±n @view) ^"Count is: ⸢(+ n 1)⸣")
+(cell @view)
+```
+
+In a sense, the second `view` turns into (or includes) a (trivial) "predictor" of the behavior of the first view.
+
+```bash session
+$ ./irack --single-step seed.wwml
+# Frame 0 (seed)
+(cell @count 0)
+(view (@count ±n @count) ^(+ n 1))
+(view (@count ±n @view) ^"Count is: ⸢(+ n 1)⸣")
+(cell @view)
+<Press Enter>
+
+# Frame 1
+(cell @count 1)
+(view (@count ±n @count) ^(+ n 1))
+(view (@count ±n @view) ^"Count is: ⸢(+ n 1)⸣")
+(cell @view "Count is: 1")
+<Press Enter>
+
+# Frame 2
+(cell @count 2)
+(view (@count ±n @count) ^(+ n 1))
+(view (@count ±n @view) ^"Count is: ⸢(+ n 1)⸣")
+(cell @view "Count is: 2")
+<Press Enter>
+
+# Frame 3
+(cell @count 3)
+(view (@count ±n @count) ^(+ n 1))
+(view (@count ±n @view) ^"Count is: ⸢(+ n 1)⸣")
+(cell @view "Count is: 3")
+<Ctrl-C>
+
+$
+```
+
+So the point with computational reducibility here seems to be that there's initially a causal dependency structure: the corresponding observation must be preceded by an action of the observed system. As the observer collects observations, it may notice regularities in the behavior of the observed system. Eventually, the observer can "decouple" from the observed system to varying degrees, as it becomes less and less "surprised" by the system.
+
+That's near the extreme end of computational reducibility. On the other end there's *irreducibility*, where the dependency structure persists despite the observer's attempts to decouple. No mechanism can be internalized, which makes the observer "surprised" by the system on every step.
+
+One can thus view computational reducibilty as a continuum. One can measure the computational reducibility of a system by measuring how well a predictor can reduce its own surprise. The more reduction, the more reducible (and predictable) the system is. Failure to reduce surprise is a sign of an irreducible system — though also of the predictive capacities of the observer.
+
+The example above does feel a bit like cheating, but only because it is a very basic example, and only because the two `view`s (the observed and the observer, correspondingly) literally sit next to each other.
+
+Returning to more practical affairs concerning `view`, just like `transfer`, it can take two or more source edges:
 
 ```wwml
 (cell @a 2)
@@ -747,7 +803,7 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-There's obviously a "bug" in our circuit (though the notion of *bug*  is slightly less catastrophic in Wirewright than in traditional programming): the action is never consumed, so we keep incrementing forever. `view` nodes are of no help here. (Nor is `transfer`, for that matter, because we want to keep `@count` but consume `@action`; and also we want to modify `@count` which is not possible with `transfer`, for the latter doesn't support using the same cell as both a source and a destination.)
+There's obviously an "error" in our circuit (though the notion of *error* is slightly less catastrophic in Wirewright than in traditional programming, hence my use of quotes): the action is never consumed, so we keep incrementing forever. `view` nodes are of no help here. (Nor is `transfer`, for that matter, because we want to keep `@count` but consume `@action`; and also we want to modify `@count` which is not possible with `transfer`, for the latter doesn't support using the same cell as both a source and a destination.)
 
 We can use the `discard` node on `@action`, relying on Rack's / Wirewright's synchronous evolution:
 

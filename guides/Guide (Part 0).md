@@ -1,6 +1,6 @@
 # Wirewright: The Guide (Part 0)
 
-Thank you for being interested in Wirewright. We'll start from the very basics, and slowly build our way up to more practical / interactive programs.
+Thank you for being interested in Wirewright. In these guides, we'll start from the very basics, and slowly build our way up to more practical, interactive programs.
 
 > [!NOTE]
 > Wirewright is heavily experimental and is not even versioned properly yet. Some parts of the system are being built while they are documented. Even though *these* guides are expected to cover some of the most stable parts of the system, do not expect Wirewright to be stabile in general (yet). I am working on it.
@@ -64,15 +64,15 @@ So `seed.wwml` is a frozen snapshot of a Wirewright circuit. The circuit contain
 
 A cell designates (fences off) a place in the world to store a *term*.
 
-For now, think of terms as values. Examples of a term include *numbers*, *strings*, and *booleans* — you are probably familiar with them from other languages.
+For now, think of terms as values. Examples of terms are *numbers*, *strings*, and *booleans* — you are probably familiar with them from other languages.
 
-In our case, the first cell starts *nonempty*: it contains the number `0` in its fenced-off area.
+In our case, the first cell starts *occupied*: it contains the number `0` in its fenced-off area.
 
 The second node is an *empty cell*: its fenced-off area contains no value.
 
 The third node is `feed`. For us here, it is enough to say `feed` moves a term from one place to another; more specifically, from one cell to another. Generally, though, a feed is one of the most basic *relations* between *places*.
 
-An important condition for `feed` to work is that its *source place* is nonempty, and its *destination place* is empty. This is because you cannot move something from place A to place B if place B is already occupied!
+An important condition for `feed` to work is that its *source place* is occupied, and its *destination place* is empty. This is because you cannot move something from place A to place B if place B is already occupied!
 
 Now, what `irack` did when you ran it from the terminal is it "unfroze" or "unpaused" the snapshot of the world in `seed.wwml`.
 
@@ -84,7 +84,7 @@ When you pressed Enter, `irack` computed the next *frame* of the world — in ot
 (feed @x @y)
 ```
 
-Notice how `0` "fell" into the second cell — the `@y` cell. The `feed` node was responsible for this "fall". Its preconditions were met: a nonempty cell at `@x` , an empty cell at `@y`; so it moved the `0` from the `@x` cell to the `@y` cell.
+Notice how `0` "fell" into the second cell — the `@y` cell. The `feed` node was responsible for this "fall". Its preconditions were met: an occupied cell at `@x` , an empty cell at `@y`; so it moved the `0` from the `@x` cell to the `@y` cell.
 
 `@`-things are called *edges* in Rack, and they are *very* important. `@x` is read simply as "at x", `@foobar` as "at foobar", etc. 
 
@@ -101,7 +101,7 @@ To be a little more technical, edges specify which nodes are *adjacent* to one a
 > [!NOTE]
 > The order of nodes in the circuit does not matter.
 
-What the `feed` node does can be described as follows. It looks at the first edge `@x` and asks whether there are nonempty cells there. It then looks at the second edge `@y` and asks whether there is an empty cell there. If the answer is yes to both, and if `feed` is not confused (for example by many nonempty cells at `@x` or many empty cells at `@y`), it *proposes* a *patch* to the circuit. The patch describes how to move the value from the cell at `@x` to the cell at `@y`. Rack later accepts this patch if there are no conflicts.
+What the `feed` node does can be described as follows. It looks at the first edge `@x` and asks whether there are occupied cells there. It then looks at the second edge `@y` and asks whether there is an empty cell there. If the answer is yes to both, and if `feed` is not confused (for example by many occupied cells at `@x` or many empty cells at `@y`), it *proposes* a *patch* to the circuit. The patch describes how to move the value from the cell at `@x` to the cell at `@y`. Rack later accepts this patch if there are no conflicts.
 
 Let's go back to our circuit, `seed.wwml`:
 

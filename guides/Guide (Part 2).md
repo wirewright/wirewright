@@ -75,9 +75,9 @@ $
 
 As you can see, the `100` disappeared from `@x` in Frame 1. That is `discard`'s doing.
 
-`discard` works like any other node in Rack. To compute Frame 1 from Frame 0, Rack asks each Frame 0 node for patches, given the complete previous frame (here, Frame 0). `cell`s are inert, but `discard` is not. It looks at its edge (here, `@x`), looks at whether there are nonempty cells there, and if there are, it clears them all. Provided there are no conflicts, Rack merges the patch into Frame 1; in which we indeed see an empty (clear) `@x`.
+`discard` works like any other node in Rack. To compute Frame 1 from Frame 0, Rack asks each Frame 0 node for patches, given the complete previous frame (here, Frame 0). `cell`s are inert, but `discard` is not. It looks at its edge (here, `@x`), looks at whether there are occupied cells there, and if there are, it clears them all. Provided there are no conflicts, Rack merges the patch into Frame 1; in which we indeed see an empty (clear) `@x`.
 
-Notice how I said *nonempty cells*, plural. `discard` is one of the very few Rack nodes that are *not* confused by many cells at the same edge:
+Notice how I said *occupied cells*, plural. `discard` is one of the very few Rack nodes that are *not* confused by many cells at the same edge:
 
 ```wwml
 (cell @x 100)
@@ -202,17 +202,17 @@ You can use the *arena* merge policy to make the circuit above work:
 (feed (@xs front) (@xs back))
 ```
 
-... but, funnily enough, that is more or less beside the point. We *have* acquainted ourselves with merge policies, have we not? There are some more of them. If you are interested for some reason, visit the `rack.[merge policy]` group in the doctool. It gives more detailed explanations for *what* merge policies are and *which* merge policies exist.
+... but, funnily enough, that is more or less beside the point. We *have* acquainted ourselves with merge policies, though, have we not? There are some more of them. If you are interested for some reason, visit the `rack.[merge policy]` group in the doctool. It gives more detailed explanations for what merge policies are and which ones exist.
 
 Going back to the `queue` node — which is supposed to be far more interesting to us at the moment ­— it consists of two parts:
 
 ```text
 (queue (@front @back) (1 2 3 4 5))
        --------------  -----------
-	       header        buffer
+	       spec          buffer
 ```
 
-The `queue`'s *header* specifies the edge which you want to use to refer to the *front* of the queue. Similarly, the header requires you to name an edge for the *back* of the queue. The header can also configure other aspects of the queue's behavior; we will cover that later.
+The `queue`'s *spec* specifies the edge which you want to use to refer to the *front* of the queue. Similarly, the spec requires you to name an edge for the *back* of the queue. The spec can also configure other aspects of the queue's behavior; we will cover that later.
 
 The `queue`'s *buffer* is a dictionary term that is used to store items currently in the queue. The buffer can be any dictionary, but `queue` only cares about its *itemspart*. The following will work:
 
@@ -220,9 +220,9 @@ The `queue`'s *buffer* is a dictionary term that is used to store items currentl
 (queue (@front @back) (1 2 3 x: 100 y: 200))
 ```
 
-... but is *hopelessly* meaningless. Here, the buffer has two additional pairs `x: 100` and `y: 200`, which are simply ignored by `queue`.
+... but is, I guess, *hopelessly* meaningless. Here, the buffer has two additional pairs `x: 100` and `y: 200`, which are simply ignored by `queue`.
 
-The front of a queue behaves like a *nonempty* cell with respect to the rest of the circuit. This virtual front cell appears only when the queue's buffer is nonempty. 
+The front of a queue behaves like an occupied cell with respect to the rest of the circuit. This virtual front cell appears only when the queue's buffer is nonempty. 
 
 The back of a queue, similarly, beahves like an *always-empty* cell.
 
@@ -266,7 +266,7 @@ Or if you have, say, a queue of clients, you would write:
 
 This `@clients` example is useful in another respect: it shows how to initialize an *empty* queue.
 
-You can constrain the capacity of a queue. This can be done by specifying a `min` capacity and a `max` capacity in the queue's header.
+You can constrain the capacity of a queue. This can be done by specifying a `min` capacity and a `max` capacity in the queue's spec.
 
 The `min` capacity determines the amount of items in the buffer the queue requires to start *draining*. For example, if you say `min: 3`, this means the queue should start draining when its buffer has three or more items. By default, `min: 1`. `min: 0` (or negative, or fractional, or non-numeric, etc.) makes no sense and will render the queue inert.
 
@@ -320,7 +320,7 @@ $ ./irack --single-step seed.wwml
 $
 ```
 
-This is one of the ways you can read a file; here, a text file. This way is not the most idiomatic one, though; just look at how imperative it is! Do get a sneak peek at what is possible with a more... *structural* approach, we can use the `path...reading` node. In `seed.wwml`, write:
+This is one of the ways you can read a file; here, a text file. This way is not the most idiomatic one, though; just look at how imperative it is! To get a sneak peek at what is possible with a more... *structural* approach, we can use the `path...reading` node. In `seed.wwml`, write:
 
 ```wwml
 (path ("/tmp/hello.txt" reading))
@@ -427,7 +427,7 @@ $ touch /tmp/hello/a /tmp/hello/b
 $ mkdir /tmp/hello/c
 ```
 
-Now look at how the circuit had been evolving as we were making the changes:
+Now look at how the circuit has been evolving as we were making the changes:
 
 ```bash session
 $ ./irack seed.wwml
@@ -534,4 +534,4 @@ An important picture for symbolic machines is literally of a machine, like the o
 
 Do note that in the figure above, what I have *meant* to draw are two trays. You place your query at rest in the input tray, and it just sits there. The db node notices the query and begins its work. When it has results it takes the query from the input tray, "burns it", and puts the reply in the output tray. Then the reply just sits there until someone picks it up. The db node will also notice you picking the query up for some reason and carrying it away; in that case it will cancel whatever pending work there is pertaining to the query.
 
-The circuit can have many `db` nodes. They will all reuse the same database connection (assuming they are referring to the same database, of course; in case of SQLite3, the same database file). In fact, every "Delete" or "Update" button in an app can *contain* a `db` node, if you want that for some reason. In my own experiments with Wirewright, though, I see a natural tendency of centralizing database access. But Wirewright is one of the first, if not the first, ways to actually see how a decentralized architecture would look like (on the application level, that is). My hope is that Wirewright would allow further experimentation with software architecture, because the current state of the art... Well, let me not swear here. *It works, it works, I know*. "Don't reinvent the wheel," say the square-wheel people... (A phrase inspired by a similar take by Casey Muratori.)
+The circuit can have many `db` nodes. They will all reuse the same database connection (assuming they are referring to the same database, of course; in case of SQLite3, the same database file). In fact, every "Delete" or "Update" button in an app can *contain* a `db` node, if you want that for some reason. In my own experiments with Wirewright, though, I see a natural tendency of centralizing database access. Although I am very reluctant in making the following claim, as I am well aware of its numerous weak points — I think Wirewright is one of the first, if not the first, ways to actually see how a decentralized architecture could look like on the application level.... though I am not entirely sure what I mean by this. My hope is that Wirewright would allow further experimentation with software architecture, because the current state of the art... Well, let me not swear here. *It works, it works, I know*. "Don't reinvent the wheel," say the square-wheel people... (A phrase inspired by a similar take by Casey Muratori.)
